@@ -49,6 +49,7 @@ sources = files(
   'dummy-store.cc',
   'filetransfer-request.cc',
   'filetransfer-retry.cc',
+  'gcp-creds.cc',
   'gcs-url.cc',
   'http-binary-cache-store.cc',
   'legacy-ssh-store.cc',
@@ -87,6 +88,9 @@ if build_unit_tests
     dependency('nix-store-c'),
     dependency('nix-store-test-support'),
     dependency('sqlite3', 'sqlite', version : '>=3.6.19'),
+    # Needed by gcp-creds.cc tests (RSA keygen + signature verification). The test
+    # bodies are guarded by NIX_WITH_GCS_AUTH so this is harmless when disabled.
+    dependency('libcrypto', 'openssl', required : false),
     rapidcheck,
     # See ../libutil-test-support/meson.build
     cxx.find_library(
