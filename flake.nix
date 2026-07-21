@@ -1,7 +1,7 @@
 {
   description = "The purely functional package manager";
 
-  inputs.nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
+  inputs.nixpkgs.url = "tarball+https://tarball.internal.exa.ai/github/NixOS/nixpkgs/f68407657ad294471eb4b2e65d193df26edf729f.tar.gz";
 
   inputs.nixpkgs-regression.url = "github:NixOS/nixpkgs/215d4d0fd80ca5163643b03a33fde804a29cc1e2";
   inputs.nixpkgs-23-11.url = "github:NixOS/nixpkgs/a62e6edd6d5e1fa0329b8653c801147986f8d446";
@@ -12,8 +12,8 @@
   };
 
   # dev tooling
-  inputs.flake-parts.url = "https://flakehub.com/f/hercules-ci/flake-parts/0.1";
-  inputs.git-hooks-nix.url = "https://flakehub.com/f/cachix/git-hooks.nix/0.1.941";
+  inputs.flake-parts.url = "tarball+https://tarball.internal.exa.ai/github/hercules-ci/flake-parts/17c9d6cdfc60c64f4ee8d306f9bc0b4ccb51481e.tar.gz";
+  inputs.git-hooks-nix.url = "tarball+https://tarball.internal.exa.ai/github/cachix/git-hooks.nix/43b3c1ab9d40fb1dbb008f451988a91e375825e9.tar.gz";
   # work around https://github.com/NixOS/nix/issues/7730
   inputs.flake-parts.inputs.nixpkgs-lib.follows = "nixpkgs";
   inputs.git-hooks-nix.inputs.nixpkgs.follows = "nixpkgs";
