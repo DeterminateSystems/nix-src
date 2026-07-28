@@ -67,7 +67,7 @@ extend-glob = ["filter-source.nix", "path.nix"] # `$TEST_ROOT/filterin` test dir
 extend-words = { filterin = "filterin" }
 
 [type.allow-flakeness]
-extend-glob = ["flake.cc"] # "flakeness" of an input, used in a code comment
+extend-glob = ["lockfile-v7.cc"] # "flakeness" of an input, used in a code comment
 extend-words = { flakeness = "flakeness" }
 
 [type.allow-baZ]
