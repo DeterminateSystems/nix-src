@@ -41,6 +41,7 @@ enum struct ExperimentalFeature {
     WasmDerivations,
     Provenance,
     BakedDerivations,
+    LockFileV8,
 };
 
 extern std::set<std::string> stabilizedFeatures;
