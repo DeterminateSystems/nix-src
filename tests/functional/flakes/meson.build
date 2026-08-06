@@ -3,6 +3,7 @@ suites += {
   'deps' : [],
   'tests' : [
     'flakes.sh',
+    'flakes-v8.sh',
     'git-rev.sh',
     'develop.sh',
     'edit.sh',
