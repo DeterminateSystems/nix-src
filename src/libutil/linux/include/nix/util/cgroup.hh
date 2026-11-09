@@ -2,6 +2,8 @@
 ///@file
 
 #include <chrono>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <filesystem>
 
@@ -22,6 +24,12 @@ struct CgroupStats
      * Resident memory (anonymous + mapped file pages) in bytes.
      */
     std::optional<uint64_t> memory;
+
+    /**
+     * Cgroup statistics keyed by name: `memoryPeak`, `memorySwapPeak`, `ioReadBytes`, `ioWriteBytes`,
+     * `oomKilledProcessCount`. A statistic is absent when the kernel lacks that file or can't parse it.
+     */
+    std::map<std::string, uint64_t> resourceUsageByStatisticName;
 };
 
 /**
