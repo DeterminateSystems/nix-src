@@ -92,6 +92,18 @@
       with subtest("killing the client stops its daemon and build"):
           stop_build(build, service)
 
+      with subtest("nix build --json reports the build's resource usage"):
+          host.succeed(
+              "NIX_REMOTE=daemon nix build --auto-allocate-uids --no-link --json "
+              "--file ${./resource-usage.nix} > /tmp/resource-usage.json"
+          )
+          host.succeed("cat /tmp/resource-usage.json >&2")
+          host.succeed(
+              "jq --exit-status '.[0].resourceUsage | "
+              "(.memoryPeak > 33554432) and ((.memorySwapPeak // 0) == 0) and (.oomKilledProcessCount == 0)"
+              "' /tmp/resource-usage.json"
+          )
+
       with subtest("a crashing daemon leaves a crash report"):
           # Enable Sentry with an endpoint that keeps reports pending.
           host.succeed("echo -n file:///tmp/sentry-endpoint > /etc/nix/sentry-endpoint")
