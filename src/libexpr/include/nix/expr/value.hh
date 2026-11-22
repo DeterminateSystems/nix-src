@@ -691,6 +691,26 @@ class alignas(16)
 
     PackedPointer p1{0};
 
+    /**
+     * `p1` of a thunk is read speculatively (`force()`,
+     * `isTrivial()`) while another thread may be finishing the
+     * value. Those reads and every store to `p1` are relaxed atomic
+     * accesses. The other reads stay plain: they follow an acquire
+     * load of `p0` that saw a finished value, and a finished value's
+     * `p1` is not written again. (This includes `getInternalType()`,
+     * which may only be used on values that no other thread is
+     * modifying; see the note on `p0` above.)
+     */
+    [[gnu::always_inline]] void storeP1(PackedPointer v) noexcept
+    {
+        std::atomic_ref(p1).store(v, std::memory_order_relaxed);
+    }
+
+    [[gnu::always_inline]] PackedPointer loadP1Speculative() const noexcept
+    {
+        return std::atomic_ref(const_cast<PackedPointer &>(p1)).load(std::memory_order_relaxed);
+    }
+
     static constexpr PackedPointer discriminatorMask = (PackedPointer(1) << discriminatorBits) - 1;
 
     // FIXME: move/update
@@ -788,7 +808,7 @@ private:
     void finish(PackedPointer p0_, PackedPointer p1_)
     {
         // Note: p1 *must* be updated before p0.
-        p1 = p1_;
+        storeP1(p1_);
         p0_ = p0Atomic().exchange(p0_, std::memory_order_release);
 
         auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
@@ -1035,7 +1055,7 @@ protected:
     {
         auto w = encode(payload);
         if constexpr (std::same_as<T, Thunk> || std::same_as<T, App>) {
-            p1 = w.p1;
+            storeP1(w.p1);
             // Note: awaited values can never become a thunk, so no need
             // to check for waiters.
             p0Atomic().store(w.p0, std::memory_order_release);
@@ -1120,7 +1140,7 @@ public:
 
     inline void reset()
     {
-        p1 = 0;
+        storeP1(0);
         p0Atomic().store(0, std::memory_order_relaxed);
     }
 
