@@ -367,6 +367,11 @@ Executor::Executor(const EvalSettings & evalSettings)
 
 Executor::~Executor()
 {
+    shutdown();
+}
+
+void Executor::shutdown()
+{
     {
         auto state(state_.lock());
         quit = true;
@@ -381,7 +386,8 @@ Executor::~Executor()
     wakeupAllWorkers();
 
     for (auto & worker : workers)
-        worker->thread.join();
+        if (worker->thread.joinable())
+            worker->thread.join();
 
     /* A worker doesn't exit while it owns fibers, so no fiber stack
        can outlive this destructor. */
@@ -426,6 +432,10 @@ void Executor::createWorker()
        since they only run the scheduler loop; the actual evaluation
        happens on fibers, which have their own stacks. */
     worker->thread = std::thread([this, w]() {
+        /* Make sure that the counters of this thread are included in
+           the statistics. */
+        flushCountersAtThreadExit();
+
 #ifndef _WIN32
         /* Give the worker an alternate signal stack, so that signal
            handlers installed with `SA_ONSTACK` can run when a fiber on
@@ -935,8 +945,11 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
             .debugThrow();
 
     state.nrThunksAwaitedSlow++;
-    state.currentlyWaiting++;
-    state.maxWaiting = std::max<uint64_t>(state.maxWaiting, state.currentlyWaiting);
+    auto waiting = ++state.currentlyWaiting;
+    auto maxWaiting = state.maxWaiting.load(std::memory_order_relaxed);
+    while (maxWaiting < waiting
+           && !state.maxWaiting.compare_exchange_weak(maxWaiting, waiting, std::memory_order_relaxed))
+        ;
 
     auto now1 = std::chrono::steady_clock::now();
 

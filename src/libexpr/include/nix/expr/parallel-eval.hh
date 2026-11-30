@@ -150,6 +150,13 @@ struct Executor
 
     ~Executor();
 
+    /**
+     * Stop and join all worker threads. Work items that haven't
+     * started are failed. This is idempotent; it's called by the
+     * destructor.
+     */
+    void shutdown();
+
     void createWorker();
 
     void worker(Worker & self);

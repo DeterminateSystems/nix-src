@@ -1042,7 +1042,7 @@ Value * EvalState::getBool(bool b)
     return b ? &Value::vTrue : &Value::vFalse;
 }
 
-static Counter nrThunks;
+NIX_COUNTER(nrThunks);
 
 static inline void mkThunk(Value & v, Env & env, Expr * expr)
 {
@@ -1483,7 +1483,7 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
     /* Empty attrsets share the static Bindings::emptyBindings, which we
        must not write to: apart from being a data race, it causes false
        sharing on emptyBindings' cache line (which may also hold other hot
-       globals such as Counter::enabled) between all evaluator threads. */
+       globals) between all evaluator threads. */
     if (bindings.bindings != &Bindings::emptyBindings)
         bindings.bindings->pos = pos;
 
@@ -3267,11 +3267,15 @@ bool EvalState::fullGC()
 #endif
 }
 
-bool Counter::enabled = getEnv("NIX_SHOW_STATS").value_or("0") != "0";
+static bool showStats = getEnv("NIX_SHOW_STATS").value_or("0") != "0";
 
 void EvalState::maybePrintStats()
 {
-    if (Counter::enabled) {
+    if (showStats) {
+        /* Join the worker threads, which makes them add their
+           thread-local counter values to the global totals. */
+        executor->shutdown();
+
         // Make the final heap size more deterministic.
 #if NIX_USE_BOEHMGC
         if (!fullGC()) {

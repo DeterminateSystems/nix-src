@@ -321,12 +321,12 @@ class EvalMemory
 public:
     struct Statistics
     {
-        Counter nrEnvs;
-        Counter nrValuesInEnvs;
-        Counter nrValues;
-        Counter nrAttrsets;
-        Counter nrAttrsInAttrsets;
-        Counter nrListElems;
+        NIX_COUNTER(nrEnvs);
+        NIX_COUNTER(nrValuesInEnvs);
+        NIX_COUNTER(nrValues);
+        NIX_COUNTER(nrAttrsets);
+        NIX_COUNTER(nrAttrsInAttrsets);
+        NIX_COUNTER(nrListElems);
     };
 
     EvalMemory();
@@ -1071,11 +1071,18 @@ public:
      *
      * Performs a full memory GC before printing the statistics, so that the
      * GC statistics are more accurate.
+     *
+     * If statistics are enabled, this also shuts down the executor (so
+     * that the worker threads flush their counters), so no parallel
+     * evaluation is possible afterwards.
      */
     void maybePrintStats();
 
     /**
      * Print statistics, unconditionally, cheaply, without performing a GC first.
+     *
+     * @note Counter values from executor worker threads are only
+     * included once the executor has been shut down.
      */
     void printStatistics();
 
@@ -1139,21 +1146,27 @@ private:
      */
     std::string mkSingleDerivedPathStringRaw(const SingleDerivedPath & p);
 
-    Counter nrLookups;
-    Counter nrAvoided;
-    Counter nrOpUpdates;
-    Counter nrOpUpdateValuesCopied;
-    Counter nrListConcats;
-    Counter nrPrimOpCalls;
-    Counter nrFunctionCalls;
+    NIX_COUNTER(nrLookups);
+    NIX_COUNTER(nrAvoided);
+    NIX_COUNTER(nrOpUpdates);
+    NIX_COUNTER(nrOpUpdateValuesCopied);
+    NIX_COUNTER(nrListConcats);
+    NIX_COUNTER(nrPrimOpCalls);
+    NIX_COUNTER(nrFunctionCalls);
 
 public:
-    Counter nrThunksAwaited;
-    Counter nrThunksAwaitedSlow;
-    Counter microsecondsWaiting;
-    Counter currentlyWaiting;
-    Counter maxWaiting;
-    Counter nrSpuriousWakeups;
+    NIX_COUNTER(nrThunksAwaited);
+    NIX_COUNTER(nrThunksAwaitedSlow);
+    NIX_COUNTER(microsecondsWaiting);
+    NIX_COUNTER(nrSpuriousWakeups);
+
+    /**
+     * The number of threads currently waiting for another thread to
+     * finish a thunk, and its maximum. These are atomics rather than
+     * `Counter`s since they're not monotonic.
+     */
+    std::atomic<uint64_t> currentlyWaiting{0};
+    std::atomic<uint64_t> maxWaiting{0};
 
 private:
     const bool countCalls;
