@@ -46,9 +46,15 @@ void * EvalMemory::allocValueUninit()
 {
 #if NIX_USE_BOEHMGC
     /* Allocation cache for GC'd Value objects. Boehm GC is already a global resource, so thread_local is
-       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
-    [[gnu::tls_model("initial-exec")]] static thread_local std::shared_ptr<void *> valueAllocCache{
-        std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache.
+
+       Note: this is a plain pointer (to a cell owned by `newAllocCache()`) rather than an object with a
+       constructor, since the latter would need a guard variable that has to be checked on every
+       allocation (and that requires a call to `__tls_get_addr()`, since the `initial-exec` TLS model
+       doesn't apply to the guard). */
+    [[gnu::tls_model("initial-exec")]] static constinit thread_local void ** valueAllocCache = nullptr;
+    if (!valueAllocCache) [[unlikely]]
+        valueAllocCache = newAllocCache();
 
     /* We use the boehm batch allocator to speed up allocations of Values (of which there are many).
        GC_malloc_many returns a linked list of objects of the given size, where the first word
@@ -121,8 +127,9 @@ Env & EvalMemory::allocEnv(size_t size)
     if (size == 1) {
         /* Allocation cache for size-1 Env objects. Boehm GC is already a global resource, so thread_local is
            a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
-        [[gnu::tls_model("initial-exec")]] static thread_local std::shared_ptr<void *> env1AllocCache{
-            std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+        [[gnu::tls_model("initial-exec")]] static constinit thread_local void ** env1AllocCache = nullptr;
+        if (!env1AllocCache) [[unlikely]]
+            env1AllocCache = newAllocCache();
         /* see allocValue for explanations. */
         if (!*env1AllocCache) {
             *env1AllocCache = GC_malloc_many(sizeof(Env) + sizeof(Value *));

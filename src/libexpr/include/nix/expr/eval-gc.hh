@@ -85,6 +85,16 @@ constexpr size_t gcStackSwitchSlack = 512;
  * `coroutine-gc.hh` for how such a mismatch can come about.
  */
 void gcSaveStackPointer(struct GC_stack * stk);
+
+/**
+ * Create an allocation cache for the current thread: a cell that
+ * holds the head of a list of free objects (as returned by
+ * `GC_malloc_many()`). The cell is traced by the garbage collector,
+ * since thread-local storage isn't, and is freed when the thread
+ * exits. This is the slow path of `EvalMemory::allocValueUninit()`
+ * and `EvalMemory::allocEnv()`.
+ */
+void ** newAllocCache();
 #endif
 
 } // namespace nix
