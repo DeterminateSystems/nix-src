@@ -1162,11 +1162,11 @@ public:
 
     /**
      * The number of threads currently waiting for another thread to
-     * finish a thunk, and its maximum. These are atomics rather than
-     * `Counter`s since they're not monotonic.
+     * finish a thunk. This is an atomic rather than a `Counter` since
+     * it's not monotonic.
      */
     std::atomic<uint64_t> currentlyWaiting{0};
-    std::atomic<uint64_t> maxWaiting{0};
+    NIX_HIGH_WATER_MARK(maxWaiting);
 
 private:
     const bool countCalls;

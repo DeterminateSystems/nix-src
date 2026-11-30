@@ -141,12 +141,12 @@ struct Executor
     NIX_COUNTER(nrFiberStacksAllocated);
 
     /**
-     * These are atomics rather than `Counter`s since they're not
-     * monotonic or are maxima.
+     * This is an atomic rather than a `Counter` since it's not
+     * monotonic.
      */
     std::atomic<uint64_t> currentSuspendedFibers{0};
-    std::atomic<uint64_t> maxSuspendedFibers{0};
-    std::atomic<uint64_t> maxLiveFibers{0};
+    NIX_HIGH_WATER_MARK(maxSuspendedFibers);
+    NIX_HIGH_WATER_MARK(maxLiveFibers);
 
     static unsigned int getEvalCores(const EvalSettings & evalSettings);
 

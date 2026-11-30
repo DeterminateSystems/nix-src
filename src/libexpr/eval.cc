@@ -3339,11 +3339,8 @@ void EvalState::printStatistics()
         {"Bindings", sizeof(Bindings)},
         {"Attr", sizeof(Attr)},
     };
-    topObj["maxWaiting"] = maxWaiting.load();
     /* Overwrite the counter value (in microseconds) with seconds. */
     topObj["waitingTime"] = microsecondsWaiting / (double) 1000000;
-    topObj["maxSuspendedFibers"] = executor->maxSuspendedFibers.load();
-    topObj["maxLiveFibers"] = executor->maxLiveFibers.load();
 #if NIX_USE_BOEHMGC
     topObj["gc"] = {
         {"heapSize", heapSize},

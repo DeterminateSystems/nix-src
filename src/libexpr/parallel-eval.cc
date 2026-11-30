@@ -566,9 +566,7 @@ bool Executor::runFiber(FiberPtr fiber)
            point `fib->ctx` is fully formed. */
         auto domain = fib->suspendDomain;
         assert(domain && fib->waitingOn);
-        auto n = ++currentSuspendedFibers;
-        if (n > maxSuspendedFibers)
-            maxSuspendedFibers = n;
+        maxSuspendedFibers.update(++currentSuspendedFibers);
         domain->waiters[fib->waitingOn].push_back(std::move(fiber));
         domain->mutex.unlock();
         /* Ownership of `fib` has passed to the wait list; it may be
@@ -667,8 +665,7 @@ void Executor::worker(Worker & self)
                 item = std::move(state->queue.extract(state->queue.begin()).mapped());
                 self.nrLiveFibers++;
                 state->nrLiveFibers++;
-                if (state->nrLiveFibers > maxLiveFibers)
-                    maxLiveFibers = state->nrLiveFibers;
+                maxLiveFibers.update(state->nrLiveFibers);
                 break;
             }
 
@@ -945,11 +942,7 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
             .debugThrow();
 
     state.nrThunksAwaitedSlow++;
-    auto waiting = ++state.currentlyWaiting;
-    auto maxWaiting = state.maxWaiting.load(std::memory_order_relaxed);
-    while (maxWaiting < waiting
-           && !state.maxWaiting.compare_exchange_weak(maxWaiting, waiting, std::memory_order_relaxed))
-        ;
+    state.maxWaiting.update(++state.currentlyWaiting);
 
     auto now1 = std::chrono::steady_clock::now();
 

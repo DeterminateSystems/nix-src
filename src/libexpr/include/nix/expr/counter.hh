@@ -33,8 +33,9 @@ struct CounterName
 namespace detail {
 
 /**
- * Register a counter, given its name and functions that flush the
- * calling thread's value and return its current value. Registering a
+ * Register a statistic (a `Counter` or `HighWaterMark`), given its
+ * name and functions that flush the calling thread's value and return
+ * its current value. Registering a
  * name more than once (e.g. from several shared libraries) has no
  * effect. Returns `true`.
  */
@@ -142,16 +143,91 @@ struct Counter
 #define NIX_COUNTER(name) NIX_COUNTER_AS(name, #name)
 
 /**
- * Make the calling thread add its counter values to the global totals
- * when it exits. This must be called (once is enough) by every thread
- * that increments counters and exits before they're read. It's not
- * needed for the thread that reads the counters.
+ * A statistic that records the maximum of the values passed to
+ * `update()`. Like `Counter`, it consists of a thread-local value (the
+ * maximum seen by the calling thread) and a global value, into which
+ * a thread's maximum is merged when the thread exits (see
+ * `flushCountersAtThreadExit()`). So `update()` is cheap enough to be
+ * used on hot paths. The name is the path in the statistics, as for
+ * `Counter`. Use `NIX_HIGH_WATER_MARK(name)` to declare one.
+ */
+template<CounterName Name>
+struct HighWaterMark
+{
+    using value_type = uint64_t;
+
+    [[gnu::tls_model("initial-exec")]] static inline constinit thread_local value_type local = 0;
+
+    static inline constinit std::atomic<value_type> global{0};
+
+    /**
+     * Merge the calling thread's maximum into the global maximum. This
+     * is idempotent, so `local` doesn't need to be reset.
+     */
+    static void flush() noexcept
+    {
+        auto cur = global.load(std::memory_order_relaxed);
+        while (cur < local && !global.compare_exchange_weak(cur, local, std::memory_order_relaxed))
+            ;
+    }
+
+    /**
+     * Return the maximum of the global maximum and the calling
+     * thread's maximum.
+     */
+    static value_type get() noexcept
+    {
+        return std::max(global.load(std::memory_order_relaxed), local);
+    }
+
+    /**
+     * See `Counter::registered`.
+     */
+    static inline const bool registered = detail::registerCounter(Name.view(), &flush, &get);
+
+    constexpr HighWaterMark() noexcept
+    {
+        (void) &registered;
+    }
+
+    [[gnu::always_inline]] void update(value_type v) const noexcept
+    {
+        if (v > local) [[unlikely]]
+            local = v;
+    }
+
+    value_type load() const noexcept
+    {
+        (void) &registered;
+        return get();
+    }
+
+    operator value_type() const noexcept
+    {
+        return load();
+    }
+};
+
+/**
+ * Declare a static high-water mark named `name` that appears under the
+ * same name in the statistics.
+ */
+#define NIX_HIGH_WATER_MARK(name) \
+    static constexpr ::nix::HighWaterMark<#name> name {}
+
+/**
+ * Make the calling thread merge its statistics (counters and
+ * high-water marks) into the global values when it exits. This must be
+ * called (once is enough) by every thread that updates statistics and
+ * exits before they're read. It's not needed for the thread that reads
+ * the statistics.
  */
 void flushCountersAtThreadExit();
 
 /**
- * Return the name and current value (see `Counter::get()`) of every
- * registered counter, sorted by name.
+ * Return the name and current value (see `Counter::get()` and
+ * `HighWaterMark::get()`) of every registered statistic, sorted by
+ * name.
  */
 std::vector<std::pair<std::string_view, uint64_t>> getCounters();
 
