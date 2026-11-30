@@ -899,7 +899,7 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
     if (static_cast<PrimaryDiscriminator>(expectedP0 & discriminatorMask) == pdAwaited) {
         /* Make sure that the value is still awaited, now that we're
            holding the domain lock. */
-        auto p0_ = p0.load(std::memory_order_acquire);
+        auto p0_ = p0Atomic().load(std::memory_order_acquire);
         auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
 
         /* If the value has been finalized in the meantime (i.e. is no
@@ -911,7 +911,7 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
     } else {
         /* Mark this value as being waited on. */
         PackedPointer p0_ = expectedP0;
-        if (!p0.compare_exchange_strong(
+        if (!p0Atomic().compare_exchange_strong(
                 p0_,
                 pdAwaited | (threadId << discriminatorBits),
                 std::memory_order_acquire,
@@ -962,7 +962,7 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
             throw Interrupted("interrupted by the user");
         checkInterrupt();
 
-        auto p0_ = p0.load(std::memory_order_acquire);
+        auto p0_ = p0Atomic().load(std::memory_order_acquire);
         auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
         /* Unlike the condition variable path below, fiber wakeups
            cannot be spurious: the wait list is keyed on the exact
@@ -977,7 +977,7 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
 
     while (true) {
         domain.cv.wait(lk);
-        auto p0_ = p0.load(std::memory_order_acquire);
+        auto p0_ = p0Atomic().load(std::memory_order_acquire);
         auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
         if (pd != pdAwaited) {
             assert(pd != pdThunk && pd != pdPending);
@@ -1068,7 +1068,10 @@ void EvalState::forceValueDeepParallel(Value & vRoot, PosIdx pos, bool spawnThun
         if (depth > maxDepth)
             return;
 
-        auto type = v.type();
+        /* Note: `v` may be a thunk that other threads are forcing, so
+           use `peekType()`. If it returns something other than
+           `nThunk`, `v` is finished and can be accessed safely. */
+        auto type = v.peekType();
         if (type == nString || type == nPath || type == nNull || type == nInt || type == nFloat || type == nBool
             || type == nFailed || type == nExternal)
             return;
@@ -1107,7 +1110,7 @@ void EvalState::forceValueDeepParallel(Value & vRoot, PosIdx pos, bool spawnThun
                 return;
         }
 
-        switch (v.type()) {
+        switch (type) {
 
         case nAttrs: {
 

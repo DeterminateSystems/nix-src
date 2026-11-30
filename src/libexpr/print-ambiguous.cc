@@ -13,7 +13,7 @@ void printAmbiguous(EvalState & state, Value & v, std::ostream & str, std::set<c
 
     if (depth > state.settings.maxCallDepth)
         state.error<StackOverflowError>().atPos(v.determinePos(noPos)).debugThrow();
-    switch (v.type()) {
+    switch (v.peekType()) {
     case nInt:
         str << v.integer();
         break;

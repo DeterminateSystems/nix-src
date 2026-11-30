@@ -167,6 +167,13 @@ std::string_view showType(ValueType type, bool withArticle)
 
 std::string showType(const Value & v)
 {
+    /* Note: `v` may not have been forced, and other threads may be
+       forcing it, so we can't look at the contents of thunks
+       (e.g. to distinguish between thunks and function
+       applications). */
+    if (!v.isFinished())
+        return v.isBlackhole() ? "a black hole" : "a thunk";
+
 // Allow selecting a subset of enum values
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch-enum"
@@ -179,10 +186,6 @@ std::string showType(const Value & v)
         return fmt("the partially applied built-in function '%s'", v.primOpAppPrimOp()->name);
     case tExternal:
         return v.external()->showType();
-    case tThunk:
-        return v.isBlackhole() ? "a black hole" : "a thunk";
-    case tApp:
-        return "a function application";
     default:
         return std::string(showType(v.type()));
     }
@@ -191,6 +194,12 @@ std::string showType(const Value & v)
 
 PosIdx Value::determinePos(const PosIdx pos) const
 {
+    /* This is often called on values that haven't been forced and
+       that other threads may be forcing, so check that it's safe to
+       look at the value. */
+    if (!isFinished())
+        return pos;
+
 // Allow selecting a subset of enum values
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch-enum"
@@ -213,7 +222,7 @@ PosIdx Value::determinePos(const PosIdx pos) const
 template<>
 bool ValueStorage<sizeof(void *)>::isTrivial() const
 {
-    auto p0_ = p0.load(std::memory_order_acquire);
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
 
     auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
 
@@ -224,7 +233,7 @@ bool ValueStorage<sizeof(void *)>::isTrivial() const
            has started forcing the thunk in the meantime, since
            `finish()` overwrites `p1` before it updates `p0`. So check
            that the value is still a thunk. */
-        if (p0.load(std::memory_order_acquire) != p0_)
+        if (p0Atomic().load(std::memory_order_acquire) != p0_)
             /* The thunk is now pending, awaited or finished. */
             return true;
 

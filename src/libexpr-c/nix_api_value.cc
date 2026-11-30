@@ -195,7 +195,7 @@ ValueType nix_get_type(nix_c_context * context, const nix_value * value)
     try {
         auto & v = check_value_in(value);
         using namespace nix;
-        switch (v.type()) {
+        switch (v.peekType()) {
         case nThunk:
             return NIX_TYPE_THUNK;
         case nFailed:

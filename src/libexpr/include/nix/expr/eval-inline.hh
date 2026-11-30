@@ -154,7 +154,7 @@ template<std::size_t ptrSize>
 void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptrSize>>>::force(
     EvalState & state, PosIdx pos)
 {
-    auto p0_ = p0.load(std::memory_order_acquire);
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
 
     auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
 
@@ -165,7 +165,7 @@ void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptr
             auto p1_ = p1;
 
             // Atomically set the thunk to "pending".
-            if (!p0.compare_exchange_strong(
+            if (!p0Atomic().compare_exchange_strong(
                     p0_,
                     pdPending | (myEvalThreadId << discriminatorBits),
                     std::memory_order_acquire,
