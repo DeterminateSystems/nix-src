@@ -24,7 +24,10 @@ def main():
         "version": ["--version"],
         "eval": ["eval", "--offline", "--store", "dummy://", "--expr", "1"],
     }
-    cases = [(binary.resolve(), name) for binary in args.binaries for name in commands]
+    binaries = [binary.resolve() for binary in args.binaries]
+    if len(set(binaries)) != len(binaries):
+        parser.error("each binary must resolve to a distinct path")
+    cases = [(binary, name) for binary in binaries for name in commands]
     samples = {case: [] for case in cases}
     order = cases.copy()
     rng = random.Random(0)
