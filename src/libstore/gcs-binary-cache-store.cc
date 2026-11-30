@@ -2,6 +2,7 @@
 #include "nix/store/config.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/nar-info-disk-cache.hh"
+#include "nix/store/sqlite.hh"
 #include "nix/store/store-registration.hh"
 #include "nix/util/signals.hh"
 
