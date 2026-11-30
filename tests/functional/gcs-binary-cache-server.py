@@ -92,12 +92,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 time.sleep(0.01)
             return self.reply(503, {"error": {"code": 503, "message": "retry until interrupted"}})
 
-        if self.command == "GET" and "/o/" in url.path:
+        if self.command in ("GET", "DELETE") and "/o/" in url.path:
             bucket, name = url.path.split("/b/", 1)[1].split("/o/", 1)
             key = (bucket, urllib.parse.unquote(name))
             if key not in self.server.objects:
                 return self.reply(404, {"error": {"code": 404, "message": "object not found"}})
             data, metadata = self.server.objects[key]
+            if self.command == "DELETE":
+                if "ifGenerationMatch" in query and query["ifGenerationMatch"] != [metadata["generation"]]:
+                    return self.reply(412, {"error": {"code": 412, "message": "generation changed"}})
+                del self.server.objects[key]
+                return self.reply(204)
             if query.get("alt") != ["media"]:
                 return self.reply(200, metadata)
             checksum = metadata["md5Hash"]
@@ -105,7 +110,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if (self.server.root / "corrupt").exists() and "/nar/" in key[1]:
                 checksum = base64.b64encode(b"x" * 16).decode()
                 crc = base64.b64encode(bytes(byte ^ 255 for byte in base64.b64decode(crc))).decode()
-            headers = {"x-goog-hash": f"md5={checksum},crc32c={crc}", "x-goog-generation": "1"}
+            headers = {"x-goog-hash": f"md5={checksum},crc32c={crc}", "x-goog-generation": metadata["generation"]}
             if self.headers.get("Range"):
                 start = int(self.headers["Range"].split("=")[1].split("-")[0])
                 headers["Content-Range"] = f"bytes {start}-{len(data) - 1}/{len(data)}"
@@ -145,17 +150,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if total == "*":
                     return self.reply(308, headers={"Range": f"bytes=0-{len(data) - 1}"})
                 assert len(data) == int(total)
-            metadata.update({"name": name, "bucket": bucket, "size": str(len(data)), "generation": "1",
+            metadata.update({"name": name, "bucket": bucket, "size": str(len(data)), "generation": str(time.time_ns()),
                              "md5Hash": base64.b64encode(hashlib.md5(data).digest()).decode(), "crc32c": crc32c(data)})
-            if name.startswith("bad-upload/nar/"):
+            self.server.objects[(bucket, name)] = (bytes(data), metadata)
+            if "/nar/" in name and (self.server.root / "bad-upload-response").exists():
+                if (self.server.root / "replace-upload").exists():
+                    # Another writer publishes a good generation before the first writer can clean up.
+                    replacement = dict(metadata, generation=str(int(metadata["generation"]) + 1))
+                    self.server.objects[(bucket, name)] = (bytes(data), replacement)
+                metadata = metadata.copy()
                 metadata["md5Hash"] = base64.b64encode(b"x" * 16).decode()
                 metadata["crc32c"] = base64.b64encode(bytes(byte ^ 255 for byte in base64.b64decode(metadata["crc32c"]))).decode()
-            self.server.objects[(bucket, name)] = (bytes(data), metadata)
             return self.reply(200, metadata)
 
         return self.reply(400, {"error": {"code": 400, "message": f"unexpected request: {self.command} {self.path}"}})
 
     do_GET = handle_request
+    do_DELETE = handle_request
     do_POST = handle_request
     do_PUT = handle_request
 

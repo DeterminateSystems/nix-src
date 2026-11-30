@@ -25,14 +25,33 @@ class GCSRegressions(unittest.TestCase):
         payload = server_dir / "bad-upload-payload"
         payload.write_text("an upload whose response has the wrong checksum")
         store_path = run("nix-store", "--add", str(payload)).stdout.strip()
-        result = run("nix", "copy", "--to", "gs://test/bad-upload?compression=none", store_path, check=False)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("checksum mismatch uploading", result.stderr)
-        # Failed NAR uploads must not publish a narinfo advertising that object.
-        requests = [json.loads(line) for line in (server_dir / "requests").read_text().splitlines()]
-        names = [r["name"] for r in requests if r["method"] == "POST" and r["name"]]
-        self.assertTrue(any(name.startswith("bad-upload/nar/") for name in names))
-        self.assertFalse(any(name.startswith("bad-upload/") and name.endswith(".narinfo") for name in names))
+
+        def uploads(prefix):
+            requests = map(json.loads, (server_dir / "requests").read_text().splitlines())
+            return [r["name"] for r in requests if r["method"] == "POST" and (r["name"] or "").startswith(prefix + "/")]
+
+        for prefix, concurrent_replacement in [("bad-upload", False), ("replaced-upload", True)]:
+            with self.subTest(prefix=prefix):
+                command = ["nix", "copy", "--to", f"gs://test/{prefix}?compression=none", store_path]
+                fault = server_dir / "bad-upload-response"
+                replacement = server_dir / "replace-upload"
+                fault.touch()
+                if concurrent_replacement:
+                    replacement.touch()
+                try:
+                    result = run(*command, check=False)
+                finally:
+                    fault.unlink()
+                    replacement.unlink(missing_ok=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("checksum mismatch uploading", result.stderr)
+                self.assertFalse(any(name.endswith(".narinfo") for name in uploads(prefix)))
+
+                run(*command)
+                names = uploads(prefix)
+                # A retry uploads the NAR again unless the other writer's generation survived.
+                self.assertEqual(sum("/nar/" in name for name in names), 1 if concurrent_replacement else 2)
+                self.assertTrue(any(name.endswith(".narinfo") for name in names))
 
     def test_interrupt_stops_retries(self):
         marker = server_dir / "interrupted"

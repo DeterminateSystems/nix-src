@@ -183,9 +183,10 @@ public:
         const std::string & path, RestartableSource & source, const std::string & mimeType, uint64_t sizeHint) override
     {
         checkInterrupt();
+        const auto & bucket = config->cacheUri.authority->host;
+        auto name = config->objectName(path);
         // WriteObject uses a resumable upload and buffers only a chunk at a time.
-        auto stream =
-            client.WriteObject(config->cacheUri.authority->host, config->objectName(path), gcs::ContentType(mimeType));
+        auto stream = client.WriteObject(bucket, name, gcs::ContentType(mimeType));
         try {
             checkInterrupt();
             uint64_t size = 0;
@@ -202,13 +203,27 @@ public:
             if (size != sizeHint)
                 throw Error("unexpected size for GCS upload '%s': expected %d, got %d", path, sizeHint, size);
             stream.Close();
+            // The SDK can return metadata successfully but set badbit when its checksum disagrees.
+            if (stream.metadata() && !stream) {
+                // Close already published the object. Remove only the generation we wrote.
+                auto generation = stream.metadata()->generation();
+                if (generation > 0) {
+                    auto status = client.DeleteObject(bucket, name, gcs::IfGenerationMatch(generation));
+                    if (!status.ok() && status.code() != google::cloud::StatusCode::kNotFound
+                        && status.code() != google::cloud::StatusCode::kFailedPrecondition)
+                        throw Error(
+                            "checksum mismatch uploading '%s' to GCS binary cache '%s'; removing generation %d failed: %s",
+                            path,
+                            config->cacheUri,
+                            generation,
+                            status);
+                }
+                throw Error("checksum mismatch uploading '%s' to GCS binary cache '%s'", path, config->cacheUri);
+            }
             checkInterrupt();
             if (!stream.metadata())
                 throw Error(
                     "writing '%s' to GCS binary cache '%s': %s", path, config->cacheUri, stream.metadata().status());
-            // The SDK can return metadata successfully but set badbit when its checksum disagrees.
-            if (!stream)
-                throw Error("checksum mismatch uploading '%s' to GCS binary cache '%s'", path, config->cacheUri);
         } catch (...) {
             std::move(stream).Suspend();
             throw;
