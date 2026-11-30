@@ -6,7 +6,6 @@
 
 #include <wasmtime.hh>
 #include <boost/unordered/concurrent_flat_map.hpp>
-#include <nlohmann/json.hpp>
 
 #include <mutex>
 
@@ -204,12 +203,6 @@ struct WasmState : EvalState::Extension
             [&](auto & i) { instancePre = i.second.p; });
 
         return ref(instancePre);
-    }
-
-    void addStatistics(nlohmann::json & topObj) override
-    {
-        topObj["nrWasmGuestAllocs"] = nrWasmGuestAllocs.load();
-        topObj["wasmGuestAllocBytes"] = wasmGuestAllocBytes.load();
     }
 
     /**

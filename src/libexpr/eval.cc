@@ -3313,6 +3313,10 @@ void EvalState::printStatistics()
     if (outPath != "-")
         fs.open(outPath, std::fstream::out);
     json topObj = json::object();
+
+    for (auto & [name, value] : getCounters())
+        topObj[json::json_pointer("/" + replaceStrings(std::string(name), ".", "/"))] = value;
+
     topObj["cpuTime"] = cpuTime;
     topObj["time"] = {
         {"cpu", cpuTime},
@@ -3321,53 +3325,28 @@ void EvalState::printStatistics()
         {GC_is_incremental_mode() ? "gcNonIncrementalFraction" : "gcFraction", gcFullOnlyTime / cpuTime},
 #endif
     };
-    topObj["envs"] = {
-        {"number", memstats.nrEnvs.load()},
-        {"elements", memstats.nrValuesInEnvs.load()},
-        {"bytes", bEnvs},
-    };
-    topObj["nrExprs"] = Expr::nrExprs.load();
-    topObj["list"] = {
-        {"elements", memstats.nrListElems.load()},
-        {"bytes", bLists},
-        {"concats", nrListConcats.load()},
-    };
-    topObj["values"] = {
-        {"number", memstats.nrValues.load()},
-        {"bytes", bValues},
-    };
+    topObj["envs"]["bytes"] = bEnvs;
+    topObj["list"]["bytes"] = bLists;
+    topObj["values"]["bytes"] = bValues;
     topObj["symbols"] = {
         {"number", symbols.size()},
         {"bytes", symbols.totalSize()},
     };
-    topObj["sets"] = {
-        {"number", memstats.nrAttrsets.load()},
-        {"bytes", bAttrsets},
-        {"elements", memstats.nrAttrsInAttrsets.load()},
-    };
+    topObj["sets"]["bytes"] = bAttrsets;
     topObj["sizes"] = {
         {"Env", sizeof(Env)},
         {"Value", sizeof(Value)},
         {"Bindings", sizeof(Bindings)},
         {"Attr", sizeof(Attr)},
     };
-    topObj["nrOpUpdates"] = nrOpUpdates.load();
-    topObj["nrOpUpdateValuesCopied"] = nrOpUpdateValuesCopied.load();
-    topObj["nrThunks"] = nrThunks.load();
-    topObj["nrThunksAwaited"] = nrThunksAwaited.load();
-    topObj["nrThunksAwaitedSlow"] = nrThunksAwaitedSlow.load();
-    topObj["nrSpuriousWakeups"] = nrSpuriousWakeups.load();
     topObj["maxWaiting"] = maxWaiting.load();
+    /* Overwrite the counter value (in microseconds) with seconds. */
     topObj["waitingTime"] = microsecondsWaiting / (double) 1000000;
     topObj["nrFibersSpawned"] = executor->nrFibersSpawned.load();
     topObj["nrFiberWakeups"] = executor->nrFiberWakeups.load();
     topObj["maxSuspendedFibers"] = executor->maxSuspendedFibers.load();
     topObj["maxLiveFibers"] = executor->maxLiveFibers.load();
     topObj["nrFiberStacksAllocated"] = executor->nrFiberStacksAllocated.load();
-    topObj["nrAvoided"] = nrAvoided.load();
-    topObj["nrLookups"] = nrLookups.load();
-    topObj["nrPrimOpCalls"] = nrPrimOpCalls.load();
-    topObj["nrFunctionCalls"] = nrFunctionCalls.load();
 #if NIX_USE_BOEHMGC
     topObj["gc"] = {
         {"heapSize", heapSize},

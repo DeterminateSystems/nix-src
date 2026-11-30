@@ -321,12 +321,12 @@ class EvalMemory
 public:
     struct Statistics
     {
-        NIX_COUNTER(nrEnvs);
-        NIX_COUNTER(nrValuesInEnvs);
-        NIX_COUNTER(nrValues);
-        NIX_COUNTER(nrAttrsets);
-        NIX_COUNTER(nrAttrsInAttrsets);
-        NIX_COUNTER(nrListElems);
+        NIX_COUNTER_AS(nrEnvs, "envs.number");
+        NIX_COUNTER_AS(nrValuesInEnvs, "envs.elements");
+        NIX_COUNTER_AS(nrValues, "values.number");
+        NIX_COUNTER_AS(nrAttrsets, "sets.number");
+        NIX_COUNTER_AS(nrAttrsInAttrsets, "sets.elements");
+        NIX_COUNTER_AS(nrListElems, "list.elements");
     };
 
     EvalMemory();
@@ -1150,14 +1150,14 @@ private:
     NIX_COUNTER(nrAvoided);
     NIX_COUNTER(nrOpUpdates);
     NIX_COUNTER(nrOpUpdateValuesCopied);
-    NIX_COUNTER(nrListConcats);
+    NIX_COUNTER_AS(nrListConcats, "list.concats");
     NIX_COUNTER(nrPrimOpCalls);
     NIX_COUNTER(nrFunctionCalls);
 
 public:
     NIX_COUNTER(nrThunksAwaited);
     NIX_COUNTER(nrThunksAwaitedSlow);
-    NIX_COUNTER(microsecondsWaiting);
+    NIX_COUNTER_AS(microsecondsWaiting, "waitingTime");
     NIX_COUNTER(nrSpuriousWakeups);
 
     /**

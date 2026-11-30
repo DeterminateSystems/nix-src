@@ -5,7 +5,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace nix {
 
@@ -21,15 +23,22 @@ struct CounterName
     {
         std::copy_n(str, N, s);
     }
+
+    constexpr std::string_view view() const
+    {
+        return {s, N - 1};
+    }
 };
 
 namespace detail {
 
 /**
- * Register a function that flushes a counter's value for the calling
- * thread. Returns `true`.
+ * Register a counter, given its name and functions that flush the
+ * calling thread's value and return its current value. Registering a
+ * name more than once (e.g. from several shared libraries) has no
+ * effect. Returns `true`.
  */
-bool registerCounter(void (*flush)() noexcept);
+bool registerCounter(std::string_view name, void (*flush)() noexcept, uint64_t (*get)() noexcept);
 
 } // namespace detail
 
@@ -40,7 +49,10 @@ bool registerCounter(void (*flush)() noexcept);
  * Each `Counter<"name">` is a distinct type whose state consists of a
  * thread-local value and a global total, so all instances with the
  * same name share that state (process-wide). Names must therefore be
- * unique; use `NIX_COUNTER(name)` to declare a counter.
+ * unique. The name is the counter's path in the JSON output of
+ * `NIX_SHOW_STATS`, with dots separating nested objects (e.g.
+ * `"sets.number"`). Use `NIX_COUNTER(name)` or `NIX_COUNTER_AS(name,
+ * path)` to declare a counter.
  *
  * Incrementing a counter only touches the thread-local value. When a
  * thread exits, its values are added to the global totals, provided
@@ -71,12 +83,23 @@ struct Counter
     }
 
     /**
-     * Ensures that the counter is registered at startup if it's ever
-     * read (see `load()`). Registering it more than once (e.g. once
-     * per shared library that reads it) is harmless, since a second
-     * flush adds 0.
+     * Return the global total plus the calling thread's value.
      */
-    static inline const bool registered = detail::registerCounter(&flush);
+    static value_type get() noexcept
+    {
+        return global.load(std::memory_order_relaxed) + local;
+    }
+
+    /**
+     * Registers the counter at startup. This is instantiated (and
+     * thus initialized) because the constructor odr-uses it.
+     */
+    static inline const bool registered = detail::registerCounter(Name.view(), &flush, &get);
+
+    constexpr Counter() noexcept
+    {
+        (void) &registered;
+    }
 
     [[gnu::always_inline]] void operator++() const noexcept
     {
@@ -93,13 +116,10 @@ struct Counter
         local += n;
     }
 
-    /**
-     * Return the global total plus the calling thread's value.
-     */
     value_type load() const noexcept
     {
         (void) &registered;
-        return global.load(std::memory_order_relaxed) + local;
+        return get();
     }
 
     operator value_type() const noexcept
@@ -109,10 +129,17 @@ struct Counter
 };
 
 /**
- * Declare a static counter named `name`.
+ * Declare a static counter named `name` that appears as `path` in the
+ * statistics.
  */
-#define NIX_COUNTER(name) \
-    static constexpr ::nix::Counter<#name> name {}
+#define NIX_COUNTER_AS(name, path) \
+    static constexpr ::nix::Counter<path> name {}
+
+/**
+ * Declare a static counter named `name` that appears under the same
+ * name in the statistics.
+ */
+#define NIX_COUNTER(name) NIX_COUNTER_AS(name, #name)
 
 /**
  * Make the calling thread add its counter values to the global totals
@@ -121,5 +148,11 @@ struct Counter
  * needed for the thread that reads the counters.
  */
 void flushCountersAtThreadExit();
+
+/**
+ * Return the name and current value (see `Counter::get()`) of every
+ * registered counter, sorted by name.
+ */
+std::vector<std::pair<std::string_view, uint64_t>> getCounters();
 
 } // namespace nix

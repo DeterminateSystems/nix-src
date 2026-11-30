@@ -1,25 +1,35 @@
 #include "nix/expr/counter.hh"
 #include "nix/util/sync.hh"
 
-#include <vector>
+#include <map>
 
 namespace nix {
 
-using CounterFlushers = std::vector<void (*)() noexcept>;
+namespace {
+
+struct CounterFunctions
+{
+    void (*flush)() noexcept;
+    uint64_t (*get)() noexcept;
+};
+
+using Counters = std::map<std::string_view, CounterFunctions>;
+
+} // namespace
 
 /**
- * The flush functions of all registered counters. This is leaked so
- * that it outlives every thread's `Flusher`.
+ * All registered counters. This is leaked so that it outlives every
+ * thread's `Flusher`.
  */
-static SharedSync<CounterFlushers> & getCounterFlushers()
+static SharedSync<Counters> & getRegistry()
 {
-    static auto * flushers = new SharedSync<CounterFlushers>();
-    return *flushers;
+    static auto * counters = new SharedSync<Counters>();
+    return *counters;
 }
 
-bool detail::registerCounter(void (*flush)() noexcept)
+bool detail::registerCounter(std::string_view name, void (*flush)() noexcept, uint64_t (*get)() noexcept)
 {
-    getCounterFlushers().lock()->push_back(flush);
+    getRegistry().lock()->try_emplace(name, CounterFunctions{.flush = flush, .get = get});
     return true;
 }
 
@@ -29,13 +39,21 @@ void flushCountersAtThreadExit()
     {
         ~Flusher()
         {
-            for (auto flush : *getCounterFlushers().readLock())
-                flush();
+            for (auto & [name, counter] : *getRegistry().readLock())
+                counter.flush();
         }
     };
 
     thread_local Flusher flusher;
     (void) &flusher;
+}
+
+std::vector<std::pair<std::string_view, uint64_t>> getCounters()
+{
+    std::vector<std::pair<std::string_view, uint64_t>> res;
+    for (auto & [name, counter] : *getRegistry().readLock())
+        res.emplace_back(name, counter.get());
+    return res;
 }
 
 } // namespace nix
