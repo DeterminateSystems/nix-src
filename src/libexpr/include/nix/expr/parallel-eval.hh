@@ -14,6 +14,7 @@
 #include "nix/util/environment-variables.hh"
 #include "nix/util/util.hh"
 #include "nix/util/signals.hh"
+#include "nix/expr/counter.hh"
 
 namespace nix {
 
@@ -135,12 +136,17 @@ struct Executor
      */
     const std::unique_ptr<InterruptCallback> interruptCallback;
 
-    std::atomic<uint64_t> nrFibersSpawned{0};
-    std::atomic<uint64_t> nrFiberWakeups{0};
+    NIX_COUNTER(nrFibersSpawned);
+    NIX_COUNTER(nrFiberWakeups);
+    NIX_COUNTER(nrFiberStacksAllocated);
+
+    /**
+     * These are atomics rather than `Counter`s since they're not
+     * monotonic or are maxima.
+     */
     std::atomic<uint64_t> currentSuspendedFibers{0};
     std::atomic<uint64_t> maxSuspendedFibers{0};
     std::atomic<uint64_t> maxLiveFibers{0};
-    std::atomic<uint64_t> nrFiberStacksAllocated{0};
 
     static unsigned int getEvalCores(const EvalSettings & evalSettings);
 
