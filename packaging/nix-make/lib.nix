@@ -78,6 +78,10 @@ let
   ]
   # Meson only sets this with libstdc++, which Darwin does not use.
   ++ lib.optional (!isDarwin) "-D_GLIBCXX_USE_TBB_PAR_BACKEND=0"
+  # As in nix-meson-build-support/common/meson.build: don't check for reentrant
+  # use of Boost concurrent containers, since that costs a call to
+  # `__tls_get_addr()` per operation.
+  ++ [ "-DBOOST_UNORDERED_DISABLE_REENTRANCY_CHECK" ]
   # As in packaging/components.nix: GCC doesn't inline or otherwise optimize
   # across functions that could be interposed (e.g. by `LD_PRELOAD`), which in
   # position-independent code is every exported function. See also
