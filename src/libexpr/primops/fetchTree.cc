@@ -134,43 +134,42 @@ void emitTreeAttrs(
     // FIXME: support arbitrary input attributes.
 
     if (auto narHash = input.getNarHash())
-        attrs.alloc("narHash", callPos).mkString(narHash->to_string(HashFormat::SRI, true), state.mem);
+        attrs.alloc("narHash", callPos, narHash->to_string(HashFormat::SRI, true), state.mem);
     else
         // Lazily compute the NAR hash for backward compatibility.
-        attrs.alloc("narHash", callPos).mkApp(**get(state.internalPrimOps, "narHash"), &vStorePath);
+        attrs.alloc(
+            "narHash", callPos, Value::App{.left = **get(state.internalPrimOps, "narHash"), .right = &vStorePath});
 
     if (input.getType() == "git")
-        attrs.alloc("submodules", callPos)
-            .mkBool(fetchers::maybeGetBoolAttr(input.attrs, "submodules").value_or(false));
+        attrs.alloc("submodules", callPos, fetchers::maybeGetBoolAttr(input.attrs, "submodules").value_or(false));
 
     if (!forceDirty) {
 
         if (auto rev = input.getRev()) {
-            attrs.alloc("rev", callPos).mkString(rev->gitRev(), state.mem);
-            attrs.alloc("shortRev", callPos).mkString(rev->gitShortRev(), state.mem);
+            attrs.alloc("rev", callPos, rev->gitRev(), state.mem);
+            attrs.alloc("shortRev", callPos, rev->gitShortRev(), state.mem);
         } else if (emptyRevFallback) {
             // Backwards compat for `builtins.fetchGit`: dirty repos return an empty sha1 as rev
             auto emptyHash = Hash(HashAlgorithm::SHA1);
-            attrs.alloc("rev", callPos).mkString(emptyHash.gitRev(), state.mem);
-            attrs.alloc("shortRev", callPos).mkString(emptyHash.gitShortRev(), state.mem);
+            attrs.alloc("rev", callPos, emptyHash.gitRev(), state.mem);
+            attrs.alloc("shortRev", callPos, emptyHash.gitShortRev(), state.mem);
         }
 
         if (auto revCount = maybeGetLazyAttr(input.attrs, "revCount"))
             emitLazyAttrThunk(state, *revCount, attrs.alloc("revCount", callPos));
         else if (auto revCount = input.getRevCount())
-            attrs.alloc("revCount", callPos).mkInt(*revCount);
+            attrs.alloc("revCount", callPos, NixInt(*revCount));
         else if (emptyRevFallback)
-            attrs.alloc("revCount", callPos).mkInt(0);
+            attrs.alloc("revCount", callPos, NixInt(0));
     }
 
     if (auto dirtyRev = fetchers::maybeGetStrAttr(input.attrs, "dirtyRev")) {
-        attrs.alloc("dirtyRev", callPos).mkString(*dirtyRev, state.mem);
-        attrs.alloc("dirtyShortRev", callPos)
-            .mkString(*fetchers::maybeGetStrAttr(input.attrs, "dirtyShortRev"), state.mem);
+        attrs.alloc("dirtyRev", callPos, *dirtyRev, state.mem);
+        attrs.alloc("dirtyShortRev", callPos, *fetchers::maybeGetStrAttr(input.attrs, "dirtyShortRev"), state.mem);
     }
 
     if (auto lastModified = input.getLastModified()) {
-        attrs.alloc("lastModified", callPos).mkInt(*lastModified);
+        attrs.alloc("lastModified", callPos, NixInt(*lastModified));
         struct tm tm;
 #ifdef _WIN32
         if (gmtime_s(&tm, &*lastModified))
@@ -178,7 +177,7 @@ void emitTreeAttrs(
         if (!gmtime_r(&*lastModified, &tm))
 #endif
             throw Error("cannot convert lastModified timestamp %d to UTC", *lastModified);
-        attrs.alloc("lastModifiedDate", callPos).mkString(fmt("%s", std::put_time(&tm, "%Y%m%d%H%M%S")), state.mem);
+        attrs.alloc("lastModifiedDate", callPos, fmt("%s", std::put_time(&tm, "%Y%m%d%H%M%S")), state.mem);
     }
 
     v.mkAttrs(attrs);

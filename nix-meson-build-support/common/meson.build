@@ -115,6 +115,16 @@ if 'fuzzer-no-link' in get_option('b_sanitize').split(',')
   )
 endif
 
+# Unless assertions are disabled, every operation on a Boost concurrent
+# container (e.g. boost::concurrent_flat_map) checks that it's not being called
+# reentrantly from a visitation function of the same container. This check
+# keeps a per-thread list of the containers being accessed, which requires a
+# call to __tls_get_addr() per operation, so disable it.
+add_project_arguments(
+  '-DBOOST_UNORDERED_DISABLE_REENTRANCY_CHECK',
+  language : 'cpp',
+)
+
 cxx = meson.get_compiler('cpp')
 
 # Clang does not support prelinking on static builds

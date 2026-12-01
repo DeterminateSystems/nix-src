@@ -177,6 +177,13 @@ std::string_view showType(ValueType type, bool withArticle)
 
 std::string showType(const Value & v)
 {
+    /* Note: `v` may not have been forced, and other threads may be
+       forcing it, so we can't look at the contents of thunks
+       (e.g. to distinguish between thunks and function
+       applications). */
+    if (!v.isFinished())
+        return v.isBlackhole() ? "a black hole" : "a thunk";
+
     NIX_INCOMPLETE_SWITCH_BEGIN
     switch (v.getInternalType()) {
     case tString:
@@ -187,10 +194,6 @@ std::string showType(const Value & v)
         return fmt("the partially applied built-in function '%s'", v.primOpAppPrimOp()->name);
     case tExternal:
         return v.external()->showType();
-    case tThunk:
-        return v.isBlackhole() ? "a black hole" : "a thunk";
-    case tApp:
-        return "a function application";
     default:
         return std::string(showType(v.type()));
     }
@@ -199,6 +202,12 @@ std::string showType(const Value & v)
 
 PosIdx Value::determinePos(const PosIdx pos) const
 {
+    /* This is often called on values that haven't been forced and
+       that other threads may be forcing, so check that it's safe to
+       look at the value. */
+    if (!isFinished())
+        return pos;
+
     NIX_INCOMPLETE_SWITCH_BEGIN
     switch (getInternalType()) {
     case tAttrs:
@@ -219,7 +228,7 @@ PosIdx Value::determinePos(const PosIdx pos) const
 template<>
 bool ValueStorage<sizeof(void *)>::isTrivial() const
 {
-    auto p0_ = p0.load(std::memory_order_acquire);
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
 
     auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
 
@@ -230,7 +239,7 @@ bool ValueStorage<sizeof(void *)>::isTrivial() const
            has started forcing the thunk in the meantime, since
            `finish()` overwrites `p1` before it updates `p0`. So check
            that the value is still a thunk. */
-        if (p0.load(std::memory_order_acquire) != p0_)
+        if (p0Atomic().load(std::memory_order_acquire) != p0_)
             /* The thunk is now pending, awaited or finished. */
             return true;
 
@@ -969,6 +978,21 @@ void Value::mkString(std::string_view s, EvalMemory & mem)
     mkStringNoCopy(StringData::make(mem, s));
 }
 
+Value::Value(std::string_view s, EvalMemory & mem)
+    : Value(StringData::make(mem, s))
+{
+}
+
+Value::Value(std::string_view s, const NixStringContext & context, EvalMemory & mem)
+    : Value(StringData::make(mem, s), Value::StringWithContext::Context::fromBuilder(context, mem))
+{
+}
+
+Value::Value(const SourcePath & path, EvalMemory & mem)
+    : Value(Path{.accessor = &*path.accessor, .path = &StringData::make(mem, path.path.abs())})
+{
+}
+
 Value::StringWithContext::Context *
 Value::StringWithContext::Context::fromBuilder(const NixStringContext & context, EvalMemory & mem)
 {
@@ -1048,6 +1072,15 @@ static inline void mkThunk(Value & v, Env & env, Expr * expr)
     nrThunks++;
 }
 
+/**
+ * Allocate a thunk for `expr` in `env`.
+ */
+static inline Value * allocThunk(EvalState & state, Env & env, Expr * expr)
+{
+    nrThunks++;
+    return state.allocValue(Value::Thunk{.env = &env, .expr = expr});
+}
+
 void EvalState::mkThunk_(Value & v, Expr * expr)
 {
     mkThunk(v, baseEnv, expr);
@@ -1061,10 +1094,13 @@ void EvalState::mkPos(Value & v, PosIdx p)
         auto storePath = store->maybeToStorePath(path->path);
         if (path->accessor == rootFS && storePath)
             // FIXME: only do this for virtual store paths?
-            attrs.alloc(s.file).mkString(
-                path->path.abs(), {NixStringContextElem::Path{.storePath = std::move(storePath->first)}}, mem);
+            attrs.alloc(
+                s.file,
+                path->path.abs(),
+                NixStringContext{NixStringContextElem::Path{.storePath = std::move(storePath->first)}},
+                mem);
         else
-            attrs.alloc(s.file).mkString(path->path.abs(), mem);
+            attrs.alloc(s.file, path->path.abs(), mem);
         makePositionThunks(*this, p, attrs.alloc(s.line), attrs.alloc(s.column));
         v.mkAttrs(attrs);
     } else
@@ -1142,9 +1178,7 @@ void EvalState::mkSingleDerivedPathString(const SingleDerivedPath & p, Value & v
 
 Value * Expr::maybeThunk(EvalState & state, Env & env)
 {
-    Value * v = state.allocValue();
-    mkThunk(*v, env, this);
-    return v;
+    return allocThunk(state, env, this);
 }
 
 Value * ExprVar::maybeThunk(EvalState & state, Env & env)
@@ -1181,6 +1215,15 @@ Value * ExprPath::maybeThunk(EvalState & state, Env & env)
 {
     state.nrAvoided++;
     return &v;
+}
+
+Value * ExprLambda::maybeThunk(EvalState & state, Env & env)
+{
+    /* A thunk for a lambda would hold the same environment and
+       expression as the lambda value that it evaluates to, so create
+       the latter right away. */
+    state.nrAvoided++;
+    return state.allocValue(Value::Lambda{.env = &env, .fun = this});
 }
 
 namespace {
@@ -1255,8 +1298,7 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
         *resolvedPath,
         RootValue(nullptr),
         [&](auto & i) {
-            vExpr = allocValue();
-            vExpr->mkThunk(&baseEnv, &expr);
+            vExpr = allocValue(Value::Thunk{.env = &baseEnv, .expr = &expr});
             *i.second = vExpr;
         },
         [&](auto & i) { vExpr = *i.second; });
@@ -1405,8 +1447,7 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
         for (auto & i : *attrs) {
             Value * vAttr;
             if (hasOverrides && i.second.kind != AttrDef::Kind::Inherited) {
-                vAttr = state.allocValue();
-                mkThunk(*vAttr, *i.second.chooseByKind(&env2, &env, inheritEnv), i.second.e);
+                vAttr = allocThunk(state, *i.second.chooseByKind(&env2, &env, inheritEnv), i.second.e);
             } else
                 vAttr = i.second.e->maybeThunk(state, *i.second.chooseByKind(&env2, &env, inheritEnv));
             env2.values[displ++] = vAttr;
@@ -1825,8 +1866,7 @@ static void addLambdaCallTrace(EvalState & state, Error & e, ExprLambda & lambda
 static void makeAppChain(EvalState & state, Value & vCur, std::span<Value * const> args, Value & vRes)
 {
     for (auto arg : args) {
-        auto fun2 = state.allocValue();
-        *fun2 = vCur;
+        auto fun2 = state.allocValue(vCur);
         vCur.reset();
         vCur.mkPrimOpApp(fun2, arg);
     }
@@ -1876,8 +1916,7 @@ static void callFunctor(EvalState & state, Value & vCur, const Attr & functor, V
     /* 'vCur' may be allocated on the stack of the calling function, but
        for functors we may keep a reference, so heap-allocate a copy and
        use that instead. */
-    Value * args2[] = {state.allocValue(), arg};
-    *args2[0] = vCur;
+    Value * args2[] = {state.allocValue(vCur), arg};
     vCur.reset();
     try {
         state.callFunction(*functor.value, args2, vCur, functor.pos);
@@ -2130,7 +2169,7 @@ https://nix.dev/manual/nix/stable/language/syntax.html#functions.)",
         }
     }
 
-    [[gnu::musttail]] return callFunction(fun, allocValue()->mkAttrs(attrs), res, pos);
+    [[gnu::musttail]] return callFunction(fun, *allocValue(attrs.finish()), res, pos);
 }
 
 void ExprWith::eval(EvalState & state, Env & env, Value & v)

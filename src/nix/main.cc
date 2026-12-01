@@ -315,11 +315,12 @@ static void showHelp(std::vector<std::string> subcommand, NixArgs & toplevel)
 #embed "doc/manual/generate-store-info.nix"
         });
 
-    auto vDump = state.allocValue();
-    vDump->mkString(toplevel.dumpCli(), state.mem);
-
     auto vRes = state.allocValue();
-    state.callFunction(*vGenerateManpage, std::to_array({&state.getBuiltin("false"), vDump}), *vRes, noPos);
+    state.callFunction(
+        *vGenerateManpage,
+        std::to_array({&state.getBuiltin("false"), state.allocValue(toplevel.dumpCli(), state.mem)}),
+        *vRes,
+        noPos);
 
     auto attr = vRes->attrs()->get(state.symbols.create(mdName + ".md"));
     if (!attr)

@@ -73,18 +73,24 @@ inline void * EvalMemory::allocBytesAtomic(size_t count)
 }
 
 [[gnu::always_inline]]
-Value * EvalMemory::allocValue()
+void * EvalMemory::allocValueUninit()
 {
 #if NIX_USE_BOEHMGC
     /* Allocation cache for GC'd Value objects. Boehm GC is already a global resource, so thread_local is
-       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
-    [[gnu::tls_model("initial-exec")]] static thread_local std::shared_ptr<void *> valueAllocCache{
-        std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache.
+
+       Note: this is a plain pointer (to a cell owned by `newAllocCache()`) rather than an object with a
+       constructor, since the latter would need a guard variable that has to be checked on every
+       allocation (and that requires a call to `__tls_get_addr()`, since the `initial-exec` TLS model
+       doesn't apply to the guard). */
+    [[gnu::tls_model("initial-exec")]] static constinit thread_local void ** valueAllocCache = nullptr;
+    if (!valueAllocCache) [[unlikely]]
+        valueAllocCache = newAllocCache();
 
     /* We use the boehm batch allocator to speed up allocations of Values (of which there are many).
        GC_malloc_many returns a linked list of objects of the given size, where the first word
-       of each object is also the pointer to the next object in the list. This also means that we
-       have to explicitly clear the first word of every object we take. */
+       of each object is also the pointer to the next object in the list. This also means that
+       the caller has to explicitly overwrite the first word of every object we return. */
     if (!*valueAllocCache) {
         *valueAllocCache = GC_malloc_many(sizeof(Value));
         if (!*valueAllocCache)
@@ -92,16 +98,68 @@ Value * EvalMemory::allocValue()
     }
 
     /* GC_NEXT is a convenience macro for accessing the first word of an object.
-       Take the first list item, advance the list to the next item, and clear the next pointer. */
+       Take the first list item and advance the list to the next item. */
     void * p = *valueAllocCache;
     *valueAllocCache = GC_NEXT(p);
-    GC_NEXT(p) = nullptr;
 #else
     void * p = allocBytes(sizeof(Value));
 #endif
 
     stats.nrValues++;
+    return p;
+}
+
+[[gnu::always_inline]]
+Value * EvalMemory::allocValue()
+{
+    void * p = allocValueUninit();
+#if NIX_USE_BOEHMGC
+    /* Clear the next pointer. */
+    GC_NEXT(p) = nullptr;
+#endif
     return (Value *) p;
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0)
+[[gnu::always_inline]]
+Value * EvalMemory::allocValue(Args &&... args)
+{
+    /* Note: the constructor overwrites both words of the value, so
+       there is no need to clear the next pointer. */
+    return new (allocValueUninit()) Value(std::forward<Args>(args)...);
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0) && std::constructible_from<Value, Args...>
+Value & BindingsBuilder::alloc(Symbol name, Args &&... args)
+{
+    auto value = mem.get().allocValue(std::forward<Args>(args)...);
+    push_back(Attr(name, value));
+    return *value;
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0) && std::constructible_from<Value, Args...>
+Value & BindingsBuilder::alloc(std::string_view name, Args &&... args)
+{
+    return alloc(symbols.get().create(name), std::forward<Args>(args)...);
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0) && std::constructible_from<Value, Args...>
+Value & BindingsBuilder::alloc(Symbol name, PosIdx pos, Args &&... args)
+{
+    auto value = mem.get().allocValue(std::forward<Args>(args)...);
+    push_back(Attr(name, value, pos));
+    return *value;
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0) && std::constructible_from<Value, Args...>
+Value & BindingsBuilder::alloc(std::string_view name, PosIdx pos, Args &&... args)
+{
+    return alloc(symbols.get().create(name), pos, std::forward<Args>(args)...);
 }
 
 [[gnu::always_inline]]
@@ -116,8 +174,9 @@ Env & EvalMemory::allocEnv(size_t size)
     if (size == 1) {
         /* Allocation cache for size-1 Env objects. Boehm GC is already a global resource, so thread_local is
            a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
-        [[gnu::tls_model("initial-exec")]] static thread_local std::shared_ptr<void *> env1AllocCache{
-            std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+        [[gnu::tls_model("initial-exec")]] static constinit thread_local void ** env1AllocCache = nullptr;
+        if (!env1AllocCache) [[unlikely]]
+            env1AllocCache = newAllocCache();
         /* see allocValue for explanations. */
         if (!*env1AllocCache) {
             *env1AllocCache = GC_malloc_many(sizeof(Env) + sizeof(Value *));
@@ -149,7 +208,7 @@ template<std::size_t ptrSize>
 void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptrSize>>>::force(
     EvalState & state, PosIdx pos)
 {
-    auto p0_ = p0.load(std::memory_order_acquire);
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
 
     auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
 
@@ -160,7 +219,7 @@ void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptr
             auto p1_ = p1;
 
             // Atomically set the thunk to "pending".
-            if (!p0.compare_exchange_strong(
+            if (!p0Atomic().compare_exchange_strong(
                     p0_,
                     pdPending | (myEvalThreadId << discriminatorBits),
                     std::memory_order_acquire,

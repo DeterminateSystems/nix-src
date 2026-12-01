@@ -276,6 +276,14 @@ size_t getGCCycles()
     return static_cast<size_t>(GC_get_gc_no()) - gcCyclesAfterInit;
 }
 
+[[gnu::noinline, gnu::cold]]
+void ** newAllocCache()
+{
+    /* Owns the caches of this thread. */
+    thread_local std::vector<std::shared_ptr<void *>> caches;
+    return caches.emplace_back(std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)).get();
+}
+
 #endif
 
 static bool gcInitialised = false;
