@@ -107,6 +107,12 @@ def configure(source_dir, build_dir, nix_bin_dir):
         out.write_text(text)
 
 
+def test_root():
+    """The directory under which the tests keep their files, namely in
+    `<suite>/<test>`. This must match common/test-root.sh."""
+    return Path(os.path.realpath(os.path.join(os.environ.get("TMPDIR") or "/tmp", "nix-test")))
+
+
 class Runner:
     def __init__(self, args, source_dir, build_dir):
         self.args = args
@@ -118,6 +124,13 @@ class Runner:
         self.children = set()
         self.lock = threading.Lock()
         self.interrupted = False
+
+    def test_dir(self, name):
+        """The directory in which the test `name` (as returned by `run_test`)
+        keeps its files, i.e. its `TEST_ROOT` (see common/test-root.sh)."""
+        path = Path(name)
+        suite = self.args.suite if path.parent == Path() else str(path.parent)
+        return test_root() / suite / path.name
 
     def env_for(self, suite, name):
         env = dict(os.environ)
@@ -234,7 +247,7 @@ class Runner:
         if not self.args.quiet:
             shown += failed
         for name, status, log_path in shown:
-            print(colored(status, f"\n==== {status}: {name} ({log_path}) ===="))
+            print(colored(status, f"\n==== {status}: {name} (log: {log_path}, files: {self.test_dir(name)}) ===="))
             sys.stdout.write(log_path.read_text(errors="replace"))
         return 1 if failed else 0
 
@@ -290,7 +303,7 @@ def main():
     build_dir = (args.build_dir or Path(tempfile.mkdtemp(prefix="nix-functional-tests-"))).resolve()
 
     configure(source_dir, build_dir, nix_bin_dir)
-    print(f"testing {nix_bin_dir}/nix; logs in {build_dir}/logs", flush=True)
+    print(f"testing {nix_bin_dir}/nix; logs in {build_dir}/logs; test files in {test_root()}", flush=True)
 
     # Make SIGTERM behave like Ctrl-C, so that children are cleaned up either way.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
