@@ -6,7 +6,6 @@
 
 #include <wasmtime.hh>
 #include <boost/unordered/concurrent_flat_map.hpp>
-#include <nlohmann/json.hpp>
 
 #include <mutex>
 
@@ -173,8 +172,8 @@ struct WasmState : EvalState::Extension
      * Buffers allocated in Wasm guests on behalf of host functions
      * (e.g. `read_file_v2`).
      */
-    Counter nrGuestAllocs;
-    Counter guestAllocBytes;
+    NIX_COUNTER(nrWasmGuestAllocs);
+    NIX_COUNTER(wasmGuestAllocBytes);
 
     /**
      * Return the wasmtime engine, creating it on first use. We don't
@@ -204,12 +203,6 @@ struct WasmState : EvalState::Extension
             [&](auto & i) { instancePre = i.second.p; });
 
         return ref(instancePre);
-    }
-
-    void addStatistics(nlohmann::json & topObj) override
-    {
-        topObj["nrWasmGuestAllocs"] = nrGuestAllocs.load();
-        topObj["wasmGuestAllocBytes"] = guestAllocBytes.load();
     }
 
     /**
@@ -703,8 +696,8 @@ struct NixWasmInstance
         if (ptr % align)
             throw Error("'nix_wasm_alloc' of Wasm module '%s' returned a misaligned pointer", pre->name);
         auto & wasmState = state.getExtension(rWasmState);
-        wasmState.nrGuestAllocs++;
-        wasmState.guestAllocBytes += size;
+        wasmState.nrWasmGuestAllocs++;
+        wasmState.wasmGuestAllocBytes += size;
         return ptr;
     }
 
