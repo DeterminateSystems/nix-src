@@ -227,11 +227,15 @@ class Runner:
             counts[status] = counts.get(status, 0) + 1
         print()
         print("  ".join(colored(s, f"{s}: {counts.get(s, 0)}") for s in ["OK", "FAIL", "SKIP", "TIMEOUT"]))
-        failed = [(n, s, l) for n, s, l in results if s in ("FAIL", "TIMEOUT")]
-        if failed and not self.args.quiet:
-            for name, status, log_path in failed:
-                print(colored(status, f"\n==== {status}: {name} ({log_path}) ===="))
-                sys.stdout.write(log_path.read_text(errors="replace"))
+        failed = [r for r in results if r[1] in ("FAIL", "TIMEOUT")]
+        # With --verbose, also show the logs of the other tests. The failed
+        # ones come last, so that they're the easiest to find.
+        shown = [r for r in results if r not in failed] if self.args.verbose else []
+        if not self.args.quiet:
+            shown += failed
+        for name, status, log_path in shown:
+            print(colored(status, f"\n==== {status}: {name} ({log_path}) ===="))
+            sys.stdout.write(log_path.read_text(errors="replace"))
         return 1 if failed else 0
 
 
@@ -270,7 +274,11 @@ def main():
     parser.add_argument(
         "--suite", default="main", help="TEST_SUITE_NAME for tests in the top-level directory (default: main)"
     )
-    parser.add_argument("--quiet", "-q", action="store_true", help="do not print the logs of failed tests")
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument("--quiet", "-q", action="store_true", help="do not print the logs of failed tests")
+    verbosity.add_argument(
+        "--verbose", "-v", action="store_true", help="print the logs of all tests, not just the failed ones"
+    )
     args = parser.parse_args()
 
     if not args.source_dir:
