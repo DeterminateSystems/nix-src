@@ -71,7 +71,7 @@ static void printValueAsXML(
     if (strict)
         state.forceValue(v, pos);
 
-    switch (v.type()) {
+    switch (v.peekType()) {
 
     case nInt:
         doc.writeEmptyElement("int", singletonAttrs("value", fmt("%1%", v.integer())));
@@ -112,14 +112,14 @@ static void printValueAsXML(
             if (auto a = v.attrs()->get(state.s.drvPath)) {
                 if (strict)
                     state.forceValue(*a->value, a->pos);
-                if (a->value->type() == nString)
+                if (a->value->peekType() == nString)
                     xmlAttrs["drvPath"] = drvPath = a->value->string_view();
             }
 
             if (auto a = v.attrs()->get(state.s.outPath)) {
                 if (strict)
                     state.forceValue(*a->value, a->pos);
-                if (a->value->type() == nString)
+                if (a->value->peekType() == nString)
                     xmlAttrs["outPath"] = a->value->string_view();
             }
 

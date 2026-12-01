@@ -26,7 +26,7 @@ json printValueAsJSON(
         if (strict)
             state.forceValue(v, pos);
 
-        switch (v.type()) {
+        switch (v.peekType()) {
 
         case nInt:
             res = v.integer().value;

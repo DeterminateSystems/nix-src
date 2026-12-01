@@ -506,14 +506,14 @@ private:
             output << "«potential infinite recursion»";
             if (options.ansiColors)
                 output << ANSI_NORMAL;
-        } else if (!v.isFinished()) {
+        } else {
+            /* Note: another thread may have finished this value in
+               the meantime, but we print it as a thunk anyway. */
             if (options.ansiColors)
                 output << ANSI_MAGENTA;
             output << "«thunk»";
             if (options.ansiColors)
                 output << ANSI_NORMAL;
-        } else {
-            unreachable();
         }
     }
 
@@ -571,7 +571,7 @@ private:
                 state.forceValue(v, v.determinePos(noPos));
             }
 
-            switch (v.type()) {
+            switch (v.peekType()) {
 
             case nInt:
                 printInt(v);

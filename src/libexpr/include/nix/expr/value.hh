@@ -582,6 +582,27 @@ protected:
     {
         return internalType;
     }
+
+public:
+
+    /* See the bit-packed implementation below for documentation.
+       This storage doesn't support multithreaded evaluation, so these
+       don't need to be atomic. */
+
+    bool isFinished() const noexcept
+    {
+        return nix::isFinished(internalType);
+    }
+
+    bool isBlackhole() const noexcept
+    {
+        return internalType == tPending || internalType == tAwaited;
+    }
+
+    bool isValid() const noexcept
+    {
+        return internalType != tUninitialized;
+    }
 };
 
 namespace detail {
@@ -635,10 +656,25 @@ class alignas(16)
      *   one or more threads waiting for this thunk.
      *
      * To ensure race-free access, the non-atomic word `p1` must
-     * always be updated before `p0`. Writes to `p0` should use
-     * *release* semantics (so that `p1` and any referenced values become
-     * visible to threads that read `p0`), and reads from `p0` should
-     * use `*acquire* semantics.
+     * always be updated before `p0`. Writes to `p0` that may be
+     * observed by other threads use *release* semantics (so that `p1`
+     * and any referenced values become visible to threads that read
+     * `p0`), and reads from `p0` that may race with such writes use
+     * *acquire* semantics.
+     *
+     * However, `p0` is not a `std::atomic`. Atomic accesses go
+     * through `p0Atomic()`, which is only used where values are
+     * forced and updated (`force()`, `finish()`, `waitOnThunk()`) and
+     * in the predicates that may be applied to values that other
+     * threads may be forcing (`isFinished()` etc.). All other
+     * reads are plain reads. These are only allowed if no other thread
+     * can modify the value concurrently, i.e. if the value is
+     * finished and the current thread has observed that using an
+     * acquire load (e.g. in `force()` or `isFinished()`), or if
+     * the value is owned by the current thread. A finished value is
+     * immutable, so plain reads are safe and allow the compiler to
+     * optimize them (e.g. to eliminate redundant loads after
+     * `force()`).
      *
      * Note: at some point, we may want to switch to 128-bit atomics
      * so that `p0` and `p1` can be updated together
@@ -646,7 +682,13 @@ class alignas(16)
      * present on x86_64 (see
      * e.g. https://ibraheem.ca/posts/128-bit-atomics/).
      */
-    std::atomic<PackedPointer> p0{0};
+    alignas(std::atomic_ref<PackedPointer>::required_alignment) PackedPointer p0{0};
+
+    std::atomic_ref<PackedPointer> p0Atomic() const noexcept
+    {
+        return std::atomic_ref<PackedPointer>(const_cast<PackedPointer &>(p0));
+    }
+
     PackedPointer p1{0};
 
     static constexpr PackedPointer discriminatorMask = (PackedPointer(1) << discriminatorBits) - 1;
@@ -694,6 +736,50 @@ class alignas(16)
         return static_cast<PrimaryDiscriminator>(p0 & discriminatorMask);
     }
 
+public:
+
+    /**
+     * Whether this value is in weak head normal form, i.e. not
+     * uninitialized, a thunk or a thunk that is being evaluated.
+     *
+     * Unlike most other accessors, this is safe to call on a value
+     * that another thread may be forcing, since it only does an
+     * acquire load of `p0`. If it returns `true`, the value is
+     * immutable and its contents are visible to the current thread,
+     * so the other accessors can be used afterwards.
+     */
+    bool isFinished() const noexcept
+    {
+        auto p0_ = p0Atomic().load(std::memory_order_acquire);
+        auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+        // Note: uninitialized values have a zero first byte.
+        return (p0_ & 0xff) != 0 && pd != pdThunk && pd != pdPending && pd != pdAwaited;
+    }
+
+    /**
+     * Whether this value is currently being evaluated (i.e. is
+     * pending or awaited). This is safe to call on a value that
+     * another thread may be forcing.
+     */
+    bool isBlackhole() const noexcept
+    {
+        auto pd = static_cast<PrimaryDiscriminator>(p0Atomic().load(std::memory_order_relaxed) & discriminatorMask);
+        return pd == pdPending || pd == pdAwaited;
+    }
+
+    /**
+     * A value becomes valid when it is initialized. We don't use this
+     * in the evaluator; only in the bindings, where the slight extra
+     * cost is warranted because of inexperienced callers. This is safe
+     * to call on a value that another thread may be forcing.
+     */
+    bool isValid() const noexcept
+    {
+        return (p0Atomic().load(std::memory_order_relaxed) & 0xff) != tUninitialized;
+    }
+
+private:
+
     static void assertAligned(PackedPointer val) noexcept
     {
         assert((val & discriminatorMask) == 0 && "Pointer is not 8 bytes aligned");
@@ -703,7 +789,7 @@ class alignas(16)
     {
         // Note: p1 *must* be updated before p0.
         p1 = p1_;
-        p0_ = p0.exchange(p0_, std::memory_order_release);
+        p0_ = p0Atomic().exchange(p0_, std::memory_order_release);
 
         auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
         if (pd == pdPending)
@@ -952,7 +1038,7 @@ protected:
             p1 = w.p1;
             // Note: awaited values can never become a thunk, so no need
             // to check for waiters.
-            p0.store(w.p0, std::memory_order_release);
+            p0Atomic().store(w.p0, std::memory_order_release);
         } else
             finish(w.p0, w.p1);
     }
@@ -960,12 +1046,14 @@ protected:
     /**
      * Get the representation of a value for the purpose of copying
      * it. It's not allowed to be a thunk to avoid accidental work
-     * duplication.
+     * duplication. Since the value must be finished (typically
+     * because the caller has forced it), it's immutable, so we don't
+     * need atomic loads.
      */
     Words getFinished() const
     {
-        auto p0_ = p0.load(std::memory_order_acquire);
-        auto p1_ = p1; // must be loaded after p0
+        auto p0_ = p0;
+        auto p1_ = p1;
         auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
         if (pd == pdThunk || pd == pdPending || pd == pdAwaited)
             unreachable();
@@ -1033,13 +1121,13 @@ public:
     inline void reset()
     {
         p1 = 0;
-        p0.store(0, std::memory_order_relaxed);
+        p0Atomic().store(0, std::memory_order_relaxed);
     }
 
     /// Only used for testing.
     inline void mkBlackhole()
     {
-        p0.store(pdPending, std::memory_order_relaxed);
+        p0Atomic().store(pdPending, std::memory_order_relaxed);
     }
 
     void force(EvalState & state, PosIdx pos);
@@ -1252,6 +1340,22 @@ public:
 
 static_assert(std::random_access_iterator<ListView::iterator>);
 
+/**
+ * A Nix value.
+ *
+ * Note on thread safety: with parallel evaluation, a thunk may be
+ * forced (and then overwritten with its result) by another thread at
+ * any time. Therefore most accessors (e.g. `type()`, `attrs()` or
+ * `integer()`) may only be used if no other thread can modify the
+ * value concurrently, i.e. if the current thread has forced the value
+ * (e.g. using `EvalState::forceValue()`) or has otherwise observed it
+ * to be finished using `isFinished()`, or if the value has been
+ * created by the current thread and not yet shared. These accessors
+ * don't use atomic operations. To inspect a value that may not have
+ * been forced and that may be shared with other threads, use
+ * `isFinished()`, `isBlackhole()`, `peekType()` or `isValid()`, which
+ * are safe in that case.
+ */
 struct Value : public ValueStorage<sizeof(void *)>
 {
     friend std::string showType(const Value & v);
@@ -1386,30 +1490,20 @@ public:
 
     void print(EvalState & state, std::ostream & str, PrintOptions options = PrintOptions{});
 
-    // FIXME: optimize, only look at first word
-    inline bool isFinished() const
-    {
-        return nix::isFinished(getInternalType());
-    }
-
     // Functions needed to distinguish the type
     // These should be removed eventually, by putting the functionality that's
     // needed by callers into methods of this type
 
+    // FIXME: this is racy if another thread may be forcing this value.
     inline bool isThunk() const
     {
         return isa<tThunk>();
     }
 
+    // FIXME: this is racy if another thread may be forcing this value.
     inline bool isApp() const
     {
         return isa<tApp>();
-    }
-
-    inline bool isBlackhole() const
-    {
-        auto t = getInternalType();
-        return t == tPending || t == tAwaited;
     }
 
     // type() == nFunction
@@ -1435,7 +1529,10 @@ public:
 
     /**
      * Returns the normal type of a Value. This only returns nThunk if
-     * the Value hasn't been forceValue'd
+     * the Value hasn't been forceValue'd.
+     *
+     * This must not be called on a value that another thread may be
+     * forcing; use `peekType()` for that.
      */
     inline ValueType type() const
     {
@@ -1467,13 +1564,13 @@ public:
     }
 
     /**
-     * A value becomes valid when it is initialized. We don't use this
-     * in the evaluator; only in the bindings, where the slight extra
-     * cost is warranted because of inexperienced callers.
+     * Like `type()`, but safe to call on a value that is not forced
+     * and that another thread may be forcing. Returns `nThunk` if the
+     * value is not finished.
      */
-    inline bool isValid() const noexcept
+    inline ValueType peekType() const noexcept
     {
-        return !isa<tUninitialized>();
+        return isFinished() ? type() : nThunk;
     }
 
     inline void mkInt(NixInt::Inner n) noexcept
