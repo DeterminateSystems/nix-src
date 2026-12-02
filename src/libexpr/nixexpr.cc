@@ -13,8 +13,6 @@
 
 namespace nix {
 
-Counter Expr::nrExprs;
-
 Exprs::Exprs()
     : pathAccessors(make_ref<decltype(pathAccessors)::element_type>())
 {

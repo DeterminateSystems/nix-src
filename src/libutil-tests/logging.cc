@@ -453,9 +453,9 @@ public:
         inner->result(remapActivityId(act), type, fields);
     }
 
-    void result(ActivityId act, ResultType type, const nlohmann::json & json) noexcept override
+    void result(ActivityId act, Metadata fields) noexcept override
     {
-        inner->result(remapActivityId(act), type, json);
+        inner->result(remapActivityId(act), fields);
     }
 
     /* Functions below aren't supposed to be execrised and thus are marked unreachble to catch cases

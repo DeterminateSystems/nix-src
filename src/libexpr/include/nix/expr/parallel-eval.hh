@@ -14,6 +14,7 @@
 #include "nix/util/environment-variables.hh"
 #include "nix/util/util.hh"
 #include "nix/util/signals.hh"
+#include "nix/expr/counter.hh"
 
 namespace nix {
 
@@ -135,12 +136,17 @@ struct Executor
      */
     const std::unique_ptr<InterruptCallback> interruptCallback;
 
-    std::atomic<uint64_t> nrFibersSpawned{0};
-    std::atomic<uint64_t> nrFiberWakeups{0};
+    NIX_COUNTER(nrFibersSpawned);
+    NIX_COUNTER(nrFiberWakeups);
+    NIX_COUNTER(nrFiberStacksAllocated);
+
+    /**
+     * This is an atomic rather than a `Counter` since it's not
+     * monotonic.
+     */
     std::atomic<uint64_t> currentSuspendedFibers{0};
-    std::atomic<uint64_t> maxSuspendedFibers{0};
-    std::atomic<uint64_t> maxLiveFibers{0};
-    std::atomic<uint64_t> nrFiberStacksAllocated{0};
+    NIX_HIGH_WATER_MARK(maxSuspendedFibers);
+    NIX_HIGH_WATER_MARK(maxLiveFibers);
 
     static unsigned int getEvalCores(const EvalSettings & evalSettings);
 
@@ -149,6 +155,13 @@ struct Executor
     Executor(const EvalSettings & evalSettings);
 
     ~Executor();
+
+    /**
+     * Stop and join all worker threads. Work items that haven't
+     * started are failed. This is idempotent; it's called by the
+     * destructor.
+     */
+    void shutdown();
 
     void createWorker();
 

@@ -213,12 +213,11 @@ Goal::Co<Goal::ExitCode> DerivationBuildingGoal::init()
     /* If the result hasn't been reported on the build's activity (see `reportResult()`), e.g. because no build
        was started, report it now. */
     if (!resultReported)
-        logger->result(
+        logBuildResult(
             0,
-            resBuildResult,
-            nlohmann::json(KeyedBuildResult(
+            KeyedBuildResult(
                 buildResult,
-                DerivedPath::Built{.drvPath = makeConstantStorePathRef(drvPath), .outputs = OutputsSpec::All{}})));
+                DerivedPath::Built{.drvPath = makeConstantStorePathRef(drvPath), .outputs = OutputsSpec::All{}}));
 
     worker.updateProgress();
     co_return exitCode;
@@ -1456,12 +1455,11 @@ DerivationBuildingGoal::Result DerivationBuildingGoal::reportResult(Result resul
     auto res = buildResult;
     res.inner = result;
 
-    logger->result(
+    logBuildResult(
         act,
-        resBuildResult,
-        nlohmann::json(KeyedBuildResult(
+        KeyedBuildResult(
             std::move(res),
-            DerivedPath::Built{.drvPath = makeConstantStorePathRef(drvPath), .outputs = OutputsSpec::All{}})));
+            DerivedPath::Built{.drvPath = makeConstantStorePathRef(drvPath), .outputs = OutputsSpec::All{}}));
 
     resultReported = true;
 

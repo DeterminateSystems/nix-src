@@ -117,7 +117,7 @@ private:
     bool resultReported = false;
 
     /**
-     * Report `result` as the outcome of this goal on the activity `act` (as a `resBuildResult` result), and
+     * Report `result` as the outcome of this goal on the activity `act` (see `logBuildResult()`), and
      * return it. This has to be done by the build stages, rather than by `init()`, since the activity of a
      * build ends when its stage returns.
      */

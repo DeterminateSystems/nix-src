@@ -11,6 +11,7 @@
 #include "nix/util/exit.hh"
 #include "nix/util/json-utils.hh"
 #include "nix/util/system-error.hh"
+#include "nix/util/demangle.hh"
 
 #include <atomic>
 #include <sstream>
@@ -277,7 +278,7 @@ Activity::Activity(
     Logger & logger,
     Verbosity lvl,
     std::string_view name,
-    Logger::ActivityMetadata metadata,
+    Logger::Metadata metadata,
     std::string_view s,
     ActivityId parent)
     : logger(logger)
@@ -329,13 +330,32 @@ struct JSONLogger : Logger
         return true;
     }
 
+    static nlohmann::json fieldToJSON(const Field & field)
+    {
+        return std::visit(
+            overloaded{
+                [](const std::string & s) -> nlohmann::json { return s; },
+                [](uint64_t n) -> nlohmann::json { return n; },
+                [](const nlohmann::json * j) -> nlohmann::json { return *j; },
+            },
+            field);
+    }
+
+    static nlohmann::json metadataToJSON(Metadata metadata)
+    {
+        auto payload = nlohmann::json::object();
+        for (auto & [key, value] : metadata)
+            payload[std::string(key)] = fieldToJSON(value);
+        return payload;
+    }
+
     void addFields(nlohmann::json & json, std::span<const Field> fields)
     {
         if (fields.empty())
             return;
         auto & arr = json["fields"] = nlohmann::json::array();
         for (auto & f : fields)
-            std::visit([&arr](const auto & v) { arr.push_back(v); }, f);
+            arr.push_back(fieldToJSON(f));
     }
 
     struct State
@@ -427,7 +447,7 @@ struct JSONLogger : Logger
         ActivityId act,
         Verbosity lvl,
         std::string_view name,
-        ActivityMetadata metadata,
+        Metadata metadata,
         std::string_view s,
         ActivityId parent) noexcept override
     {
@@ -439,10 +459,7 @@ struct JSONLogger : Logger
         json["text"] = s;
         json["parent"] = parent;
         json["name"] = name;
-        auto payload = nlohmann::json::object();
-        for (auto & [key, value] : metadata)
-            std::visit([&](auto & v) { payload[std::string(key)] = v; }, value);
-        json["payload"] = std::move(payload);
+        json["payload"] = metadataToJSON(metadata);
         write(std::move(json));
     }
 
@@ -464,13 +481,13 @@ struct JSONLogger : Logger
         write(std::move(json));
     }
 
-    void result(ActivityId act, ResultType type, const nlohmann::json & j) noexcept override
+    void result(ActivityId act, Metadata fields) noexcept override
     {
         nlohmann::json json;
         json["action"] = "result";
         json["id"] = act;
-        json["type"] = type;
-        json["payload"] = j;
+        json["type"] = resStringly;
+        json["payload"] = metadataToJSON(fields);
         write(std::move(json));
     }
 };
@@ -602,12 +619,30 @@ try {
         auto rawType = getUnsigned(valueAt(json, "type"sv));
         if (!isKnownResultType(rawType))
             throw Error("unknown result type %d", rawType);
-        auto maybeFieldsValue = optionalValueAt(json, "fields"sv);
-        /* Back-compat, lack of "fields" member would silently translate into an empty
-           array of fields. */
-        auto fields = maybeGetFields(maybeFieldsValue ? &getArray(*maybeFieldsValue) : nullptr);
-        if (i != activities.end())
-            i->second.result(static_cast<ResultType>(rawType), fields);
+        if (rawType == resStringly) {
+            /* A field-only result. Other JSON values are passed by
+               reference into `json`, which outlives the call. */
+            auto & payload = getObject(valueAt(json, "payload"sv));
+            std::vector<std::pair<std::string_view, Logger::Field>> fields;
+            fields.reserve(payload.size());
+            for (auto & [key, value] : payload) {
+                if (value.is_number_unsigned())
+                    fields.emplace_back(key, Logger::Field(value.get<uint64_t>()));
+                else if (value.is_string())
+                    fields.emplace_back(key, Logger::Field(value.get_ref<const std::string &>()));
+                else
+                    fields.emplace_back(key, Logger::Field(&value));
+            }
+            if (i != activities.end())
+                i->second.result(Logger::Metadata(fields));
+        } else {
+            auto maybeFieldsValue = optionalValueAt(json, "fields"sv);
+            /* Back-compat, lack of "fields" member would silently translate into an empty
+               array of fields. */
+            auto fields = maybeGetFields(maybeFieldsValue ? &getArray(*maybeFieldsValue) : nullptr);
+            if (i != activities.end())
+                i->second.result(static_cast<ResultType>(rawType), fields);
+        }
     }
 
     else if (action == "setPhase"sv) {
@@ -645,9 +680,30 @@ bool handleJSONLogMessage(
     return handleJSONLogMessage(*json, act, activities, source, trusted);
 }
 
-void Activity::result(ResultType type, const nlohmann::json & json) const
+void Activity::fail(const std::exception_ptr & ex) const noexcept
 {
-    logger.result(id, type, json);
+    try {
+        std::string type, message;
+        try {
+            std::rethrow_exception(ex);
+        } catch (BaseError & e) {
+            type = e.errorType();
+            message = filterANSIEscapes(e.message(), true);
+        } catch (std::exception & e) {
+            type = demangle(typeid(e).name());
+            message = e.what();
+        } catch (...) {
+            /* The OpenTelemetry fallback value for `error.type`. */
+            type = "_OTHER";
+        }
+        result(
+            std::to_array<std::pair<std::string_view, Logger::Field>>({
+                {"error.type", type},
+                {"error.message", message},
+            }));
+    } catch (...) {
+        /* Logging is best-effort. */
+    }
 }
 
 Activity::~Activity()

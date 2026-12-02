@@ -360,12 +360,12 @@ class EvalMemory
 public:
     struct Statistics
     {
-        Counter nrEnvs;
-        Counter nrValuesInEnvs;
-        Counter nrValues;
-        Counter nrAttrsets;
-        Counter nrAttrsInAttrsets;
-        Counter nrListElems;
+        NIX_COUNTER_AS(nrEnvs, "envs.number");
+        NIX_COUNTER_AS(nrValuesInEnvs, "envs.elements");
+        NIX_COUNTER_AS(nrValues, "values.number");
+        NIX_COUNTER_AS(nrAttrsets, "sets.number");
+        NIX_COUNTER_AS(nrAttrsInAttrsets, "sets.elements");
+        NIX_COUNTER_AS(nrListElems, "list.elements");
     };
 
     EvalMemory();
@@ -1150,11 +1150,18 @@ public:
      *
      * Performs a full memory GC before printing the statistics, so that the
      * GC statistics are more accurate.
+     *
+     * If statistics are enabled, this also shuts down the executor (so
+     * that the worker threads flush their counters), so no parallel
+     * evaluation is possible afterwards.
      */
     void maybePrintStats();
 
     /**
      * Print statistics, unconditionally, cheaply, without performing a GC first.
+     *
+     * @note Counter values from executor worker threads are only
+     * included once the executor has been shut down.
      */
     void printStatistics();
 
@@ -1218,21 +1225,27 @@ private:
      */
     std::string mkSingleDerivedPathStringRaw(const SingleDerivedPath & p);
 
-    Counter nrLookups;
-    Counter nrAvoided;
-    Counter nrOpUpdates;
-    Counter nrOpUpdateValuesCopied;
-    Counter nrListConcats;
-    Counter nrPrimOpCalls;
-    Counter nrFunctionCalls;
+    NIX_COUNTER(nrLookups);
+    NIX_COUNTER(nrAvoided);
+    NIX_COUNTER(nrOpUpdates);
+    NIX_COUNTER(nrOpUpdateValuesCopied);
+    NIX_COUNTER_AS(nrListConcats, "list.concats");
+    NIX_COUNTER(nrPrimOpCalls);
+    NIX_COUNTER(nrFunctionCalls);
 
 public:
-    Counter nrThunksAwaited;
-    Counter nrThunksAwaitedSlow;
-    Counter microsecondsWaiting;
-    Counter currentlyWaiting;
-    Counter maxWaiting;
-    Counter nrSpuriousWakeups;
+    NIX_COUNTER(nrThunksAwaited);
+    NIX_COUNTER(nrThunksAwaitedSlow);
+    NIX_COUNTER_AS(microsecondsWaiting, "waitingTime");
+    NIX_COUNTER(nrSpuriousWakeups);
+
+    /**
+     * The number of threads currently waiting for another thread to
+     * finish a thunk. This is an atomic rather than a `Counter` since
+     * it's not monotonic.
+     */
+    std::atomic<uint64_t> currentlyWaiting{0};
+    NIX_HIGH_WATER_MARK(maxWaiting);
 
 private:
     const bool countCalls;

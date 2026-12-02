@@ -260,7 +260,7 @@ static inline void initGCReal()
     if (!getEnv("GC_INITIAL_HEAP_SIZE")) {
         size_t size = 32 * 1024 * 1024;
 #  if HAVE_SYSCONF && defined(_SC_PAGESIZE) && defined(_SC_PHYS_PAGES)
-        size_t maxSize = 4ULL * 1024 * 1024 * 1024;
+        size_t maxSize = 6ULL * 1024 * 1024 * 1024;
         auto free = getFreeMem();
         size = std::max(size, std::min((size_t) (free * 0.5), maxSize));
 #  endif

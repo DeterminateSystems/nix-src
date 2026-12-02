@@ -47,7 +47,8 @@ static std::string_view storePathToNameWithoutDrvSuffix(std::string_view path)
 }
 
 /**
- * Progress of a garbage collection, cf. `resGCProgress`.
+ * Progress of a garbage collection, as reported by the `nix.gc.*`
+ * fields of field-only results on the `CollectGarbage` activity.
  */
 struct GCStatus
 {
@@ -370,7 +371,7 @@ public:
         ActivityId act,
         Verbosity lvl,
         std::string_view name,
-        ActivityMetadata metadata,
+        Metadata metadata,
         std::string_view s,
         ActivityId parent) noexcept override
     {
@@ -517,30 +518,11 @@ public:
             actInfo.lastLine = *lastLine;
             break;
         }
-        case resGCProgress: {
-            auto i = state->its.find(act);
-            if (i != state->its.end() && i->second->gc) {
-                auto alive = getI(fields, 0);
-                auto deleted = getI(fields, 1);
-                auto bytesFreed = getI(fields, 2);
-                if (alive && deleted && bytesFreed) {
-                    auto & gc = *i->second->gc;
-                    gc.alive = *alive;
-                    gc.deleted = *deleted;
-                    gc.bytesFreed = *bytesFreed;
-                    gc.haveProgress = true;
-                    break;
-                }
-            }
-            return;
-        }
         case resFetchToStore:
             /* TODO: Do something to render this maybe? */
             return;
-        case resBuildResult:
-        case resHttpStatus:
-        case resHashMismatch:
-            /* Not shown by the progress bar. */
+        case resStringly:
+            /* Field-only results are handled by the `Metadata` overload. */
             return;
         default:
             /* Everything else can't happen (almost) because ResultType is a plain
@@ -549,6 +531,31 @@ public:
         }
 
         update(*state);
+    }
+
+    void result(ActivityId act, Metadata fields) noexcept override
+    {
+        auto state(state_.lock());
+
+        auto i = state->its.find(act);
+        if (i == state->its.end())
+            return;
+
+        if (auto & gc = i->second->gc) {
+            for (auto & [key, value] : fields) {
+                auto n = std::get_if<uint64_t>(&value);
+                if (!n)
+                    continue;
+                if (key == "nix.gc.alive_paths")
+                    gc->alive = *n;
+                else if (key == "nix.gc.deleted_paths" || key == "nix.gc.dead_paths")
+                    gc->deleted = *n;
+                else if (key == "nix.gc.freed_bytes")
+                    gc->bytesFreed = *n;
+            }
+            gc->haveProgress = true;
+            update(*state);
+        }
     }
 
     void update(State & state) noexcept

@@ -45,6 +45,8 @@ void InvalidPath::anchor() {}
 
 void Unsupported::anchor() {}
 
+void HashMismatchError::anchor() {}
+
 void InvalidStoreReference::anchor() {}
 
 void StoreConfigBase::anchor() {}

@@ -51,7 +51,7 @@ class PathSubstitutionGoal : public Goal
     Co<Result> substitute();
 
     /**
-     * Report `result` on the activity `act` (as a `resBuildResult` result), and return it.
+     * Report `result` on the activity `act` (see `logBuildResult()`), and return it.
      */
     Result reportResult(Result result, ActivityId act);
 

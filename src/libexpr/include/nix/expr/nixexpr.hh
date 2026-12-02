@@ -102,7 +102,7 @@ struct Expr
         Symbol sub, lessThan, mul, div, or_, findFile, nixPath, body;
     };
 
-    static Counter nrExprs;
+    NIX_COUNTER(nrExprs);
 
     Expr()
     {
