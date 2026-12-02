@@ -76,3 +76,40 @@ json=$(nix nario list --json -R < "$TEST_ROOT/exp_all")
 json=$(nix nario list --json < "$TEST_ROOT/exp_all")
 [[ $(printf "%s" "$json" | jq -r ".paths.\"$outPath\".deriver") = "$drvPath" ]]
 [[ $(printf "%s" "$json" | jq -r ".paths.\"$outPath\".contents.type") = null ]]
+
+# Test that `nix nario import --repair` adds missing signatures to
+# paths that are already valid.
+nix key generate-secret --key-name other-key > "$TEST_ROOT"/secret2
+nix store sign --key-file "$TEST_ROOT/secret2" -r "$outPath"
+nix nario export --format 2 -r "$outPath" > "$TEST_ROOT"/exp_all_both
+clearStore
+nix nario import --trusted-public-keys "$public_key" < "$TEST_ROOT"/exp_all
+nix nario import --trusted-public-keys "$public_key" < "$TEST_ROOT"/exp_all_both
+[[ ! $(nix path-info --json "$outPath" | jq -r .[].signatures[]) =~ other-key: ]]
+nix key generate-secret --key-name untrusted-key > "$TEST_ROOT"/secret3
+expectStderr 1 nix nario import --repair --trusted-public-keys "$(nix key convert-secret-to-public < "$TEST_ROOT"/secret3)" < "$TEST_ROOT"/exp_all_both \
+    | grepQuiet "lacks a signature"
+nix nario import --repair --trusted-public-keys "$public_key" < "$TEST_ROOT"/exp_all_both
+sigs=$(nix path-info --json "$outPath" | jq -r .[].signatures[])
+[[ $sigs =~ my-key: ]]
+[[ $sigs =~ other-key: ]]
+
+# Test that `nix nario import --repair` replaces paths that are
+# already valid but have a different NAR hash.
+nondet() {
+    # shellcheck disable=SC2016
+    nix-build --no-out-link -E 'with import '"${config_nix}"'; mkDerivation { name = "nondet"; buildCommand = "date +%s%N > $out"; }'
+}
+nondetPath=$(nondet)
+nix nario export --format 2 "$nondetPath" > "$TEST_ROOT"/nondet.nario
+oldContents=$(cat "$nondetPath")
+oldHash=$(nix path-info --json "$nondetPath" | jq -r .[].narHash)
+nix-store --delete "$nondetPath"
+[[ $(nondet) = "$nondetPath" ]]
+[[ $(cat "$nondetPath") != "$oldContents" ]]
+nix nario import --no-check-sigs < "$TEST_ROOT"/nondet.nario
+[[ $(cat "$nondetPath") != "$oldContents" ]]
+[[ $(nix path-info --json "$nondetPath" | jq -r .[].narHash) != "$oldHash" ]]
+nix nario import --repair --no-check-sigs < "$TEST_ROOT"/nondet.nario
+[[ $(cat "$nondetPath") = "$oldContents" ]]
+[[ $(nix path-info --json "$nondetPath" | jq -r .[].narHash) = "$oldHash" ]]
