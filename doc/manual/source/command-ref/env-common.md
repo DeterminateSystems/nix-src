@@ -107,9 +107,17 @@ See the [configuration file](@docroot@/command-ref/conf-file.md#configuration-fi
 - <span id="env-GC_INITIAL_HEAP_SIZE">[`GC_INITIAL_HEAP_SIZE`](#env-GC_INITIAL_HEAP_SIZE)</span>
 
   If Nix has been configured to use the Boehm garbage collector, this
-  variable sets the initial size of the heap in bytes. It defaults to
-  384 MiB. Setting it to a low value reduces memory consumption, but
-  will increase runtime due to the overhead of garbage collection.
+  variable sets the initial size of the heap in bytes. The size can
+  have a `K`, `M` or `G` suffix, e.g. `GC_INITIAL_HEAP_SIZE=2G`.
+
+  By default, the initial heap size is half of the available memory,
+  but at least 32 MiB and at most 6 GiB. On Linux, the available
+  memory is the `MemAvailable` field of `/proc/meminfo`. On other
+  systems, Nix assumes that a quarter of the physical memory is
+  available.
+
+  Setting it to a low value reduces memory consumption, but will
+  increase runtime due to the overhead of garbage collection.
 
 - <span id="env-NIX_PATH">[`NIX_PATH`](#env-NIX_PATH)</span>
 
