@@ -79,7 +79,7 @@ void exportPaths(Store & store, const StorePathSet & paths, Sink & sink, unsigne
     }
 }
 
-StorePaths importPaths(Store & store, Source & source, CheckSigsFlag checkSigs)
+StorePaths importPaths(Store & store, Source & source, CheckSigsFlag checkSigs, RepairFlag repair)
 {
     StorePaths res;
 
@@ -122,18 +122,25 @@ StorePaths importPaths(Store & store, Source & source, CheckSigsFlag checkSigs)
             if (readInt(source) == 1)
                 readString(source);
 
-            if (!store.isValidPath(path)) {
+            auto existing = store.maybeQueryPathInfo(path);
+
+            if (!existing || repair) {
                 auto narHash = hashString(HashAlgorithm::SHA256, saved.s);
 
-                ValidPathInfo info{path, {store, narHash}};
-                if (deriver != "")
-                    info.deriver = store.parseStorePath(deriver);
-                info.references = references;
-                info.narSize = saved.s.size();
+                /* v1 narios don't have signatures, so if the path
+                   is already valid, the only thing to repair is a
+                   different NAR hash. */
+                if (!existing || existing->narHash != narHash) {
+                    ValidPathInfo info{path, {store, narHash}};
+                    if (deriver != "")
+                        info.deriver = store.parseStorePath(deriver);
+                    info.references = references;
+                    info.narSize = saved.s.size();
 
-                // Can't use underlying source, which would have been exhausted.
-                auto source2 = StringSource(saved.s);
-                store.addToStore(info, source2, NoRepair, checkSigs);
+                    // Can't use underlying source, which would have been exhausted.
+                    auto source2 = StringSource(saved.s);
+                    store.addToStore(info, source2, existing ? Repair : NoRepair, checkSigs);
+                }
             }
 
             res.push_back(path);
@@ -162,7 +169,35 @@ StorePaths importPaths(Store & store, Source & source, CheckSigsFlag checkSigs)
                 *logger, lvlTalkative, actUnknown, fmt("importing path '%s'", store.printStorePath(info.path)));
 
             EnsureRead wrapper{source, info.narSize};
-            store.addToStore(info, wrapper, NoRepair, checkSigs);
+
+            auto existing = repair ? store.maybeQueryPathInfo(info.path) : nullptr;
+
+            if (!existing)
+                store.addToStore(info, wrapper, NoRepair, checkSigs);
+
+            else if (existing->narHash != info.narHash)
+                store.addToStore(info, wrapper, Repair, checkSigs);
+
+            else {
+                /* The path is already valid with the same contents,
+                   so we only need to add any missing signatures. */
+                wrapper.finish();
+
+                if (checkSigs && store.pathInfoIsUntrusted(info))
+                    throw Error(
+                        "cannot add path '%s' because it lacks a signature by a trusted key",
+                        store.printStorePath(info.path));
+
+                std::set<Signature> missingSigs;
+                for (auto & sig : info.sigs)
+                    if (!existing->sigs.contains(sig))
+                        missingSigs.insert(sig);
+
+                if (!missingSigs.empty()) {
+                    debug("adding %d signatures to '%s'", missingSigs.size(), store.printStorePath(info.path));
+                    store.addSignatures(info.path, missingSigs);
+                }
+            }
 
             res.push_back(info.path);
         }

@@ -81,6 +81,19 @@ static FdSource getNarioSource()
 
 struct CmdNarioImport : StoreCommand, MixNoCheckSigs
 {
+    RepairFlag repair = NoRepair;
+
+    CmdNarioImport()
+    {
+        addFlag({
+            .longName = "repair",
+            .description =
+                "Replace store paths that are already valid but have a different NAR hash than in the nario, "
+                "and add signatures from the nario that are missing from already valid store paths.",
+            .handler = {&repair, Repair},
+        });
+    }
+
     std::string description() override
     {
         return "import store paths from a nario file on standard input";
@@ -96,7 +109,7 @@ struct CmdNarioImport : StoreCommand, MixNoCheckSigs
     void run(ref<Store> store) override
     {
         auto source{getNarioSource()};
-        importPaths(*store, source, checkSigs);
+        importPaths(*store, source, checkSigs, repair);
     }
 };
 
