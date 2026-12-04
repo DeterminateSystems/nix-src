@@ -756,6 +756,7 @@ class alignas(16)
         return std::bit_cast<T>(val & ~discriminatorMask);
     }
 
+    [[gnu::always_inline]]
     PrimaryDiscriminator getPrimaryDiscriminator() const noexcept
     {
         return static_cast<PrimaryDiscriminator>(p0 & discriminatorMask);
@@ -810,6 +811,7 @@ private:
         assert((val & discriminatorMask) == 0 && "Pointer is not 8 bytes aligned");
     }
 
+    [[gnu::always_inline]]
     void finish(PackedPointer p0_, PackedPointer p1_)
     {
         // Note: p1 *must* be updated before p0.
@@ -892,6 +894,7 @@ private:
 
 protected:
     /** Get internal type currently occupying the storage. */
+    [[gnu::always_inline]]
     InternalType getInternalType() const noexcept
     {
         switch (auto pd = getPrimaryDiscriminator()) {
@@ -1124,6 +1127,7 @@ protected:
      * Copy a value. This is not allowed to be a thunk to avoid
      * accidental work duplication.
      */
+    [[gnu::always_inline]]
     ValueStorage & operator=(const ValueStorage & v)
     {
         auto w = v.getFinished();
@@ -1155,7 +1159,11 @@ public:
         p0Atomic().store(pdPending, std::memory_order_relaxed);
     }
 
-    void force(EvalState & state, PosIdx pos);
+    [[gnu::always_inline]]
+    inline void force(EvalState & state, PosIdx pos);
+
+    [[gnu::noinline]]
+    void forceSlow(EvalState & state, PosIdx pos);
 
 private:
 
@@ -1385,6 +1393,16 @@ struct Value : public ValueStorage<sizeof(void *)>
 {
     friend std::string showType(const Value & v);
 
+    Value() = default;
+    Value(const Value &) = default;
+
+    [[gnu::always_inline]]
+    Value & operator=(const Value & v)
+    {
+        ValueStorage::operator=(v);
+        return *this;
+    }
+
     /**
      * Empty list constant.
      *
@@ -1559,6 +1577,7 @@ public:
      * This must not be called on a value that another thread may be
      * forcing; use `peekType()` for that.
      */
+    [[gnu::always_inline]]
     inline ValueType type() const
     {
         /* Explicit lookup table. switch() might compile down (and it does at least with GCC 14)
