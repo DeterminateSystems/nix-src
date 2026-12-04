@@ -278,9 +278,3 @@ This section lists the differences between upstream Nix 2.35 and Determinate Nix
 * The garbage collector prints its summary (`N store paths deleted, X freed`) to stderr rather than stdout. [DeterminateSystems/nix-src#817](https://github.com/DeterminateSystems/nix-src/pull/817)
 
 <!-- Determinate Nix version 3.24.5 -->
-
-* Fix daemon crash forwarding build results containing invalid UTF-8 by @edolstra in [DeterminateSystems/nix-src#839](https://github.com/DeterminateSystems/nix-src/pull/839)
-
-* Throw an error instead of asserting on a content address that doesn't match the path by @edolstra in [DeterminateSystems/nix-src#840](https://github.com/DeterminateSystems/nix-src/pull/840)
-
-* nix store {gc,optimise}: Change result log level to "notice" by @edolstra in [DeterminateSystems/nix-src#841](https://github.com/DeterminateSystems/nix-src/pull/841)
