@@ -347,7 +347,7 @@ void LocalStore::optimiseStore()
 
     optimiseStore(stats);
 
-    printInfo("%s freed by hard-linking %d files", renderSize(stats.bytesFreed.load()), stats.filesLinked.load());
+    notice("%s freed by hard-linking %d files", renderSize(stats.bytesFreed.load()), stats.filesLinked.load());
 }
 
 void LocalStore::optimisePath(const std::filesystem::path & path, RepairFlag repair)
