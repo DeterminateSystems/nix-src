@@ -64,6 +64,17 @@ void restoreSignals();
 
 void triggerInterrupt();
 
+/**
+ * Stop the process group of the calling process, as the terminal does
+ * when the user types the suspend character (Ctrl-Z), and return once
+ * this process has been resumed. This is for programs that disable
+ * signal generation by the terminal (`ISIG`) and handle Ctrl-Z
+ * themselves, e.g. to restore the terminal before stopping.
+ *
+ * Requires that `startSignalHandlerThread()` has been called.
+ */
+void suspend();
+
 } // namespace unix
 
 static inline void setInterrupted(bool isInterrupted)

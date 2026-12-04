@@ -62,6 +62,16 @@ if type -p script >/dev/null && script -e -q -c true /dev/null; then
   echo "$out" | grepQuiet 'nix-ps-test.drv'
   echo "$out" | grepQuiet 'sleep 600'
   echo "$out" | grepQuiet '%CPU'
+
+  # Ctrl-Z suspends `nix top`, after which `fg` resumes it. Use job control so that the shell regains control
+  # when `nix top` stops.
+  out=$( (sleep 3; printf '\x1a'; sleep 3; printf q) \
+    | timeout 60 script -e -q -c "bash -c 'set -m; stty cols 300 rows 50; nix top; echo nix-top-stopped; fg'" /dev/null)
+  echo "$out"
+  echo "$out" | grepQuiet nix-top-stopped
+  # It left the alternate screen before stopping, and re-entered it after being resumed.
+  [[ $(echo "$out" | grep -oF $'\e[?1049l' | wc -l) -ge 2 ]]
+  [[ $(echo "$out" | grep -oF $'\e[?1049h' | wc -l) -ge 2 ]]
 else
   echo "script is not available or not GNU-like, so we skip testing 'nix top'"
 fi
