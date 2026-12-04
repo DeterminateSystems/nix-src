@@ -22,40 +22,97 @@ inline void * EvalMemory::allocBytes(size_t n)
     p = calloc(n, 1);
 #endif
     if (!p)
-        throw std::bad_alloc();
+        outOfMemory();
+    return p;
+}
+
+template<typename T, std::size_t N>
+[[gnu::always_inline]]
+inline void * EvalMemory::allocBytes(size_t count)
+{
+    size_t res = 0;
+
+    if (__builtin_mul_overflow(count, sizeof(T), &res)) [[unlikely]]
+        outOfMemory();
+
+    if (__builtin_add_overflow(res, N, &res)) [[unlikely]]
+        outOfMemory();
+
+    return allocBytes(res);
+}
+
+[[gnu::always_inline]]
+void * EvalMemory::allocValueUninit()
+{
+#if NIX_USE_BOEHMGC
+    /* Allocation cache for GC'd Value objects. Boehm GC is already a global resource, so thread_local is
+       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache.
+
+       Note: this is a plain pointer (to a cell owned by `newAllocCache()`) rather than an object with a
+       constructor, since the latter would need a guard variable that has to be checked on every
+       allocation (and that requires a call to `__tls_get_addr()`, since the `initial-exec` TLS model
+       doesn't apply to the guard). */
+    [[gnu::tls_model("initial-exec")]] static constinit thread_local void ** valueAllocCache = nullptr;
+    if (!valueAllocCache) [[unlikely]]
+        valueAllocCache = newAllocCache();
+
+    /* We use the boehm batch allocator to speed up allocations of Values (of which there are many).
+       GC_malloc_many returns a linked list of objects of the given size, where the first word
+       of each object is also the pointer to the next object in the list. This also means that
+       the caller has to explicitly overwrite the first word of every object we return. */
+    if (!*valueAllocCache) {
+        *valueAllocCache = GC_malloc_many(sizeof(Value));
+        if (!*valueAllocCache)
+            outOfMemory();
+    }
+
+    /* GC_NEXT is a convenience macro for accessing the first word of an object.
+       Take the first list item and advance the list to the next item. */
+    void * p = *valueAllocCache;
+    *valueAllocCache = GC_NEXT(p);
+#else
+    void * p = allocBytes(sizeof(Value));
+#endif
+
+    stats.nrValues++;
     return p;
 }
 
 [[gnu::always_inline]]
 Value * EvalMemory::allocValue()
 {
+    void * p = allocValueUninit();
 #if NIX_USE_BOEHMGC
-    /* Allocation cache for GC'd Value objects. Boehm GC is already a global resource, so thread_local is
-       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
-    static thread_local std::shared_ptr<void *> valueAllocCache{
-        std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
-
-    /* We use the boehm batch allocator to speed up allocations of Values (of which there are many).
-       GC_malloc_many returns a linked list of objects of the given size, where the first word
-       of each object is also the pointer to the next object in the list. This also means that we
-       have to explicitly clear the first word of every object we take. */
-    if (!*valueAllocCache) {
-        *valueAllocCache = GC_malloc_many(sizeof(Value));
-        if (!*valueAllocCache)
-            throw std::bad_alloc();
-    }
-
-    /* GC_NEXT is a convenience macro for accessing the first word of an object.
-       Take the first list item, advance the list to the next item, and clear the next pointer. */
-    void * p = *valueAllocCache;
-    *valueAllocCache = GC_NEXT(p);
+    /* Clear the next pointer. */
     GC_NEXT(p) = nullptr;
-#else
-    void * p = allocBytes(sizeof(Value));
 #endif
-
-    stats.nrValues++;
     return (Value *) p;
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0)
+[[gnu::always_inline]]
+Value * EvalMemory::allocValue(Args &&... args)
+{
+    /* Note: the constructor overwrites both words of the value, so
+       there is no need to clear the next pointer. */
+    return new (allocValueUninit()) Value(std::forward<Args>(args)...);
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0) && std::constructible_from<Value, Args...>
+Value & BindingsBuilder::alloc(Symbol name, Args &&... args)
+{
+    auto value = mem.get().allocValue(std::forward<Args>(args)...);
+    push_back(Attr(name, value));
+    return *value;
+}
+
+template<typename... Args>
+    requires(sizeof...(Args) > 0) && std::constructible_from<Value, Args...>
+Value & BindingsBuilder::alloc(std::string_view name, Args &&... args)
+{
+    return alloc(symbols.get().create(name), std::forward<Args>(args)...);
 }
 
 [[gnu::always_inline]]
@@ -70,13 +127,14 @@ Env & EvalMemory::allocEnv(size_t size)
     if (size == 1) {
         /* Allocation cache for size-1 Env objects. Boehm GC is already a global resource, so thread_local is
            a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
-        static thread_local std::shared_ptr<void *> env1AllocCache{
-            std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+        [[gnu::tls_model("initial-exec")]] static constinit thread_local void ** env1AllocCache = nullptr;
+        if (!env1AllocCache) [[unlikely]]
+            env1AllocCache = newAllocCache();
         /* see allocValue for explanations. */
         if (!*env1AllocCache) {
             *env1AllocCache = GC_malloc_many(sizeof(Env) + sizeof(Value *));
             if (!*env1AllocCache)
-                throw std::bad_alloc();
+                outOfMemory();
         }
 
         void * p = *env1AllocCache;
@@ -85,41 +143,83 @@ Env & EvalMemory::allocEnv(size_t size)
         env = (Env *) p;
     } else
 #endif
-        env = (Env *) allocBytes(sizeof(Env) + size * sizeof(Value *));
+        env = (Env *) allocBytes<Value *, sizeof(Env)>(size);
 
     /* We assume that env->values has been cleared by the allocator; maybeThunk() and lookupVar fromWith expect this. */
 
     return *env;
 }
 
-[[gnu::always_inline]]
-void EvalState::forceValue(Value & v, const PosIdx pos)
+/**
+ * An identifier of the current thread for deadlock detection, stored
+ * in p0 of pending/awaited thunks. We're not using std::thread::id
+ * because it's not guaranteed to fit.
+ */
+[[gnu::tls_model("initial-exec")]] extern thread_local uint32_t myEvalThreadId;
+
+template<std::size_t ptrSize>
+void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptrSize>>>::force(
+    EvalState & state, PosIdx pos)
 {
-    if (v.isThunk()) {
-        Env * env = v.thunk().env;
-        assert(env || v.isBlackhole());
-        Expr * expr = v.thunk().expr;
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
+
+    auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+
+    if (pd == pdThunk) {
         try {
-            v.mkBlackhole();
-            if (env) [[likely]]
-                expr->eval(*this, *env, v);
-            else
-                ExprBlackHole::throwInfiniteRecursionError(*this, v);
+            // The value we get here is only valid if we can set the
+            // thunk to pending.
+            PackedPointer p1_ = loadP1Speculative();
+
+            // Atomically set the thunk to "pending".
+            if (!p0Atomic().compare_exchange_strong(
+                    p0_,
+                    pdPending | (myEvalThreadId << discriminatorBits),
+                    std::memory_order_acquire,
+                    std::memory_order_acquire)) {
+                pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+                if (pd == pdPending || pd == pdAwaited) {
+                    // The thunk is already "pending" or "awaited", so
+                    // we need to wait for it.
+                    p0_ = waitOnThunk(state, p0_);
+                    goto done;
+                }
+                assert(pd != pdThunk);
+                // Another thread finished this thunk, no need to wait.
+                goto done;
+            }
+
+            bool isApp = p1_ & discriminatorMask;
+            if (isApp) {
+                auto left = untagPointer<Value *>(p0_);
+                auto right = untagPointer<Value *>(p1_);
+                state.callFunction(*left, *right, (Value &) *this, pos);
+            } else {
+                auto env = untagPointer<Env *>(p0_);
+                auto expr = untagPointer<Expr *>(p1_);
+                expr->eval(state, *env, (Value &) *this);
+            }
+        } catch (InfiniteRecursionError & e) {
+            /* Note: this is a separate handler (rather than a check
+               in the `catch (...)` below) because figuring out the
+               type of the current exception there would require
+               rethrowing it, which is expensive to do for every
+               thunk that an error propagates through. */
+            state.fixupBlackHolePos(e, pos);
+            setStorage(new Value::Failed{.ex = std::current_exception()});
+            throw;
         } catch (...) {
-            handleEvalExceptionForThunk(env, expr, v, pos);
+            setStorage(new Value::Failed{.ex = std::current_exception()});
             throw;
         }
-    } else if (v.isApp()) {
-        Value savedApp = v;
-        try {
-            callFunction(*v.app().left, *v.app().right, v, pos);
-        } catch (...) {
-            handleEvalExceptionForApp(v, savedApp);
-            throw;
-        }
-    } else if (v.isFailed()) {
-        handleEvalFailed(v, pos);
     }
+
+    else if (pd == pdPending || pd == pdAwaited)
+        p0_ = waitOnThunk(state, p0_);
+
+done:
+    if (InternalType(p0_ & 0xff) == tFailed)
+        std::rethrow_exception((std::bit_cast<Failed *>(p1))->ex);
 }
 
 [[gnu::always_inline]]
@@ -155,10 +255,10 @@ inline void EvalState::forceList(Value & v, const PosIdx pos, std::string_view e
 [[gnu::always_inline]]
 inline CallDepth EvalState::addCallDepth(const PosIdx pos)
 {
-    if (callDepth > settings.maxCallDepth)
+    if (CallDepth::callDepth > settings.maxCallDepth)
         error<StackOverflowError>().atPos(pos).debugThrow();
 
-    return CallDepth(callDepth);
+    return CallDepth();
 };
 
 } // namespace nix

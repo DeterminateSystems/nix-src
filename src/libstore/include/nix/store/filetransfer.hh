@@ -86,6 +86,10 @@ public:
           The timeout (in seconds) for receiving data from servers
           during download. Nix cancels idle downloads after this
           timeout's duration.
+
+          This also limits how long a transfer waits for a connection
+          to become available if no other transfer sends or receives
+          any data in the meantime.
         )"};
 
     Setting<uint32_t> tries{
@@ -439,14 +443,14 @@ public:
      * exception.
      */
     virtual ItemHandle
-    enqueueFileTransfer(const FileTransferRequest & request, Callback<FileTransferResult> callback) = 0;
+    enqueueFileTransfer(const FileTransferRequest & request, Callback<FileTransferResult> callback) noexcept = 0;
 
     /**
      * Unpause a transfer that has been previously paused by a dataCallback.
      */
     virtual void unpauseTransfer(ItemHandle handle) = 0;
 
-    std::future<FileTransferResult> enqueueFileTransfer(const FileTransferRequest & request);
+    std::future<FileTransferResult> enqueueFileTransfer(const FileTransferRequest & request) noexcept;
 
     /**
      * Synchronously download a file.
@@ -498,8 +502,17 @@ public:
     /// intentionally optional
     std::optional<std::string> response;
 
+    /**
+     * The kind of failure, if known: the HTTP status code (e.g.
+     * `503`), `timeout`, or the curl error message. Cf.
+     * `errorType()`.
+     */
+    std::optional<std::string> kind;
+
     template<typename... Args>
     FileTransferError(FileTransfer::Error error, std::optional<std::string> response, const Args &... args);
+
+    std::string errorType() const override;
 };
 
 } // namespace nix
