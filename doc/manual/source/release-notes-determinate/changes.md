@@ -1,6 +1,6 @@
 # Changes between Nix and Determinate Nix
 
-This section lists the differences between upstream Nix 2.35 and Determinate Nix 3.24.4.<!-- differences -->
+This section lists the differences between upstream Nix 2.35 and Determinate Nix 3.24.5.<!-- differences -->
 
 * In Determinate Nix, flakes are stable. You no longer need to enable the `flakes` experimental feature.
 
@@ -276,3 +276,5 @@ This section lists the differences between upstream Nix 2.35 and Determinate Nix
 <!-- Determinate Nix version 3.24.4 -->
 
 * The garbage collector prints its summary (`N store paths deleted, X freed`) to stderr rather than stdout. [DeterminateSystems/nix-src#817](https://github.com/DeterminateSystems/nix-src/pull/817)
+
+<!-- Determinate Nix version 3.24.5 -->
