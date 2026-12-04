@@ -44,7 +44,8 @@ extern "C" {
 // Type definitions
 /** @brief Represents the state of a Nix value
  *
- * Thunk values (NIX_TYPE_THUNK) change to their final, unchanging type when forced.
+ * Thunks (NIX_TYPE_THUNK and NIX_TYPE_FAILED) change to their final, unchanging type when forced successfully.
+ * Values of the other types do not change.
  *
  * @see https://nix.dev/manual/nix/latest/language/evaluation.html
  * @enum ValueType
@@ -101,7 +102,14 @@ typedef enum {
      * @see Externals
      */
     NIX_TYPE_EXTERNAL,
-    /** @brief Failed value. Contains an exception that can be rethrown.
+    /** @brief A thunk whose evaluation failed
+     *
+     * Contains the exception, which is rethrown when the value is forced, e.g. with nix_value_force().
+     *
+     * @note Unlike upstream Nix, Determinate Nix never retries the evaluation, not even for failures caused by
+     * interruption by the user or by a primop error set with NIX_ERR_RECOVERABLE.
+     *
+     * @since Nix 2.34. Before Nix 2.34, a thunk whose evaluation failed stayed NIX_TYPE_THUNK.
      */
     NIX_TYPE_FAILED,
 } ValueType;

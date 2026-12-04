@@ -510,7 +510,7 @@ public:
     std::optional<std::string> kind;
 
     template<typename... Args>
-    FileTransferError(FileTransfer::Error error, std::optional<std::string> response, const Args &... args);
+    FileTransferError(FileTransfer::Error error, std::optional<std::string> response, Args &&... args);
 
     std::string errorType() const override;
 };
