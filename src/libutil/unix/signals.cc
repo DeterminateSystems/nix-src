@@ -127,7 +127,13 @@ static void signalHandlerThread(sigset_t set)
                action (stopping the process) no longer happens, so stop
                ourselves explicitly. SIGSTOP cannot be blocked. On
                resumption, SIGCONT is delivered via sigwait() as
-               usual. */
+               usual.
+
+               FIXME: This races with the shell. The rest of the process
+               group stops right away, so the shell may already have
+               continued the job (e.g. a scripted `fg`) before we get
+               here. That SIGCONT doesn't cancel this SIGSTOP, so we stay
+               stopped. */
             kill(getpid(), SIGSTOP);
         }
 #endif
@@ -139,6 +145,37 @@ void unix::triggerInterrupt()
     _isInterrupted = true;
 
     triggerSignalCallbacks(SignalType::Int);
+}
+
+void unix::suspend()
+{
+    Sync<bool> resumed{false};
+    std::condition_variable resumedCV;
+
+    auto contCallback = createSignalCallback(SignalType::Cont, [&]() {
+        *resumed.lock() = true;
+        resumedCV.notify_all();
+    });
+
+    /* Like the terminal, stop the entire process group, so that a
+       parent in the same group (such as a non-interactive shell running
+       us) is stopped as well. Otherwise the shell that started the job
+       wouldn't regain control.
+
+       Use SIGSTOP rather than SIGTSTP. The signal handler thread
+       consumes SIGTSTP and only then stops this process, so the other
+       processes in the group could be stopped and continued by the
+       shell before that happens, leaving us stopped. With SIGSTOP, the
+       kernel stops us, and a SIGCONT that arrives before we've stopped
+       cancels the stop. */
+    if (kill(0, SIGSTOP))
+        throw SysError("stopping the process group");
+
+    /* kill() may return before this process has stopped (e.g. if the
+       kernel delivered the signal to another thread), so wait for the
+       SIGCONT that resumes us. */
+    auto state(resumed.lock());
+    state.wait(resumedCV, [&]() { return *state; });
 }
 
 static sigset_t savedSignalMask;

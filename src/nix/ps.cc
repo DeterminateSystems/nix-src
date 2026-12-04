@@ -309,8 +309,9 @@ struct CmdTop : StoreCommand
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
             throw UsageError("'nix top' requires a terminal");
 
-        /* Put the terminal in non-canonical mode without echo. Signal generation is also disabled so that Ctrl-Z
-           cannot leave the shell in the alternate screen; Ctrl-C is handled as a key instead. */
+        /* Put the terminal in non-canonical mode without echo. Signal generation is also disabled, so that Ctrl-C
+           and Ctrl-Z are handled as keys. This way, Ctrl-Z can restore the terminal before stopping the process,
+           rather than leaving the shell in the alternate screen. */
         struct termios savedTermios;
         if (tcgetattr(STDIN_FILENO, &savedTermios))
             throw SysError("getting terminal attributes");
@@ -322,21 +323,31 @@ struct CmdTop : StoreCommand
         rawTermios.c_lflag &= ~(ICANON | ECHO | ISIG);
         rawTermios.c_cc[VMIN] = 0;
         rawTermios.c_cc[VTIME] = 0;
-        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &rawTermios))
-            throw SysError("setting terminal attributes");
+
+        auto enterTerminal = [&]() {
+            /* Do this first, so that if we're in the background (e.g. after `bg`), we get stopped by SIGTTOU
+               before drawing anything. */
+            if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &rawTermios))
+                throw SysError("setting terminal attributes");
+            /* Enter the alternate screen and hide the cursor. */
+            writeFull(STDOUT_FILENO, "\e[?1049h\e[?25l");
+        };
+
+        auto leaveTerminal = [&]() {
+            /* Show the cursor and leave the alternate screen. */
+            writeFull(STDOUT_FILENO, "\e[?25h\e[?1049l", false);
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &savedTermios);
+        };
 
         Finally restoreTerminal([&] {
             try {
-                /* Show the cursor and leave the alternate screen. */
-                writeFull(STDOUT_FILENO, "\e[?25h\e[?1049l", false);
+                leaveTerminal();
             } catch (...) {
                 ignoreExceptionInDestructor();
             }
-            tcsetattr(STDIN_FILENO, TCSAFLUSH, &savedTermios);
         });
 
-        /* Enter the alternate screen and hide the cursor. */
-        writeFull(STDOUT_FILENO, "\e[?1049h\e[?25l");
+        enterTerminal();
 
         std::chrono::milliseconds refreshInterval{2000};
         SortOrder sortOrder = SortOrder::Cpu;
@@ -589,7 +600,8 @@ struct CmdTop : StoreCommand
             Faster,
             Slower,
             Refresh,
-            Redraw
+            Redraw,
+            Suspend,
         };
 
         auto parseKey = [](std::string_view & input) -> Key {
@@ -654,6 +666,8 @@ struct CmdTop : StoreCommand
                 return Key::Faster;
             case 0x0c: // Ctrl-L
                 return Key::Redraw;
+            case 0x1a: // Ctrl-Z
+                return Key::Suspend;
             default:
                 return Key::None;
             }
@@ -768,6 +782,17 @@ struct CmdTop : StoreCommand
                     break;
                 case Key::Redraw:
                     clearScreen = true;
+                    break;
+                case Key::Suspend:
+                    leaveTerminal();
+                    unix::suspend();
+                    enterTerminal();
+                    /* Redraw from scratch and take a new sample right away. Forget the previous sample, since
+                       the CPU usage averaged over the time we were stopped isn't meaningful. */
+                    clearScreen = true;
+                    lastSample.reset();
+                    firstSample = true;
+                    nextSample = Clock::now();
                     break;
                 }
             }
