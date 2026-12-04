@@ -35,6 +35,10 @@ namespace nix::daemon {
  * Write a log field. JSON fields are only supported by clients that
  * negotiated `featureStringlyResults`; for other clients, they're
  * sent as strings.
+ *
+ * JSON values can contain strings that aren't valid UTF-8 (e.g. the
+ * build log tail in the error message of a failed build), so replace
+ * invalid bytes rather than throw, since loggers must not throw.
  */
 static void writeField(Sink & sink, const Logger::Field & field, bool supportsJSON)
 {
@@ -42,7 +46,9 @@ static void writeField(Sink & sink, const Logger::Field & field, bool supportsJS
         overloaded{
             [&](uint64_t n) { sink << 0 << n; },
             [&](const std::string & s) { sink << 1 << s; },
-            [&](const nlohmann::json * json) { sink << (supportsJSON ? 2 : 1) << json->dump(); },
+            [&](const nlohmann::json * json) {
+                sink << (supportsJSON ? 2 : 1) << json->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+            },
         },
         field.raw);
 }

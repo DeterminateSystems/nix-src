@@ -89,4 +89,11 @@ if isDaemonNewer "2.36pre"; then
     # Test that field-only results are forwarded by the daemon.
     nix store gc --json-log-path "$TEST_ROOT/log4.json"
     (( $(jq -s '[.[] | select(.action == "result" and .type == 10114 and .payload."nix.gc.deleted_paths" > 0)] | length' < "$TEST_ROOT/log4.json") > 0 ))
+
+    # Test that the daemon can forward the result of a failed build
+    # whose error message (i.e. log tail) contains invalid UTF-8. This
+    # used to crash the daemon.
+    expectStderr 1 nix build --no-link -f ./logging/invalid-utf8.nix --json-log-path "$TEST_ROOT/log6.json" | grepQuiet "Cannot build"
+    (( $(jq -s '[.[] | select(.action == "result" and .type == 10114 and .payload."nix.build.result".success == false
+        and (.payload."nix.build.result".errorMsg | contains("�d")))] | length' < "$TEST_ROOT/log6.json") > 0 ))
 fi
