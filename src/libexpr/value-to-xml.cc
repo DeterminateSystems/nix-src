@@ -71,7 +71,7 @@ static void printValueAsXML(
     if (strict)
         state.forceValue(v, pos);
 
-    switch (v.type()) {
+    switch (v.peekType()) {
 
     case nInt:
         doc.writeEmptyElement("int", singletonAttrs("value", fmt("%1%", v.integer())));
@@ -87,9 +87,18 @@ static void printValueAsXML(
         doc.writeEmptyElement("string", singletonAttrs("value", v.string_view()));
         break;
 
-    case nPath:
-        doc.writeEmptyElement("path", singletonAttrs("value", v.path().to_string()));
+    case nPath: {
+        const SourcePath sourcePath = v.path();
+        doc.writeEmptyElement(
+            "path",
+            singletonAttrs(
+                "value",
+                /* When extending the amount of paths with separate root filesystems, figure out what to show here.
+                   We want to avoid leaking the impurities of "mounted" (on rootFS) source paths.
+                   corepkgsFS will be shown as <nix/…>. In older nix versions this was /__corepkgs__/… */
+                sourcePath.accessor == state.rootFS ? sourcePath.path.abs() : sourcePath.to_string()));
         break;
+    }
 
     case nNull:
         doc.writeEmptyElement("null");
@@ -103,14 +112,14 @@ static void printValueAsXML(
             if (auto a = v.attrs()->get(state.s.drvPath)) {
                 if (strict)
                     state.forceValue(*a->value, a->pos);
-                if (a->value->type() == nString)
+                if (a->value->peekType() == nString)
                     xmlAttrs["drvPath"] = drvPath = a->value->string_view();
             }
 
             if (auto a = v.attrs()->get(state.s.outPath)) {
                 if (strict)
                     state.forceValue(*a->value, a->pos);
-                if (a->value->type() == nString)
+                if (a->value->peekType() == nString)
                     xmlAttrs["outPath"] = a->value->string_view();
             }
 

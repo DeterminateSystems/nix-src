@@ -79,19 +79,19 @@ static void prim_fetchMercurial(EvalState & state, const PosIdx pos, Value ** ar
         attrs.insert_or_assign("rev", rev->gitRev());
     auto input = fetchers::Input::fromAttrs(state.fetchSettings, std::move(attrs));
 
-    auto [storePath, input2] = input.fetchToStore(state.fetchSettings, *state.store);
+    auto [storePath, accessor, input2] = input.fetchToStore(state.fetchSettings, *state.store);
 
     auto attrs2 = state.buildBindings(8);
     state.mkStorePathString(storePath, attrs2.alloc(state.s.outPath));
     if (input2.getRef())
-        attrs2.alloc("branch").mkString(*input2.getRef(), state.mem);
+        attrs2.alloc("branch", *input2.getRef(), state.mem);
     // Backward compatibility: set 'rev' to
     // 0000000000000000000000000000000000000000 for a dirty tree.
     auto rev2 = input2.getRev().value_or(Hash(HashAlgorithm::SHA1));
-    attrs2.alloc("rev").mkString(rev2.gitRev(), state.mem);
-    attrs2.alloc("shortRev").mkString(rev2.gitRev().substr(0, 12), state.mem);
+    attrs2.alloc("rev", rev2.gitRev(), state.mem);
+    attrs2.alloc("shortRev", rev2.gitRev().substr(0, 12), state.mem);
     if (auto revCount = input2.getRevCount())
-        attrs2.alloc("revCount").mkInt(*revCount);
+        attrs2.alloc("revCount", NixInt(*revCount));
     v.mkAttrs(attrs2);
 
     state.allowPath(storePath);
