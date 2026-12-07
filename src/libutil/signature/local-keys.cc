@@ -321,9 +321,6 @@ struct OpenSSLPublicKey : PublicKey
 
     bool verifyDetachedAnon(std::string_view data, const Signature & sig) const override
     {
-        if (!experimentalFeatureSettings.isEnabled(Xp::CNSA))
-            return false;
-
         AutoEVP_MD_CTX ctx(EVP_MD_CTX_new());
         if (!ctx)
             throw Error("EVP_MD_CTX_new failed");
@@ -377,8 +374,6 @@ struct OpenSSLSecretKey : SecretKey
 
     static std::unique_ptr<OpenSSLSecretKey> generate(std::string_view name, KeyType type)
     {
-        experimentalFeatureSettings.require(Xp::CNSA);
-
         auto typeS = toOpenSSLKeyType(type);
         AutoEVP_PKEY_CTX ctx(EVP_PKEY_CTX_new_from_name(nullptr, typeS, nullptr));
         if (!ctx)
@@ -414,8 +409,6 @@ struct OpenSSLSecretKey : SecretKey
 
     Signature signDetached(std::string_view data) const override
     {
-        experimentalFeatureSettings.require(Xp::CNSA);
-
         AutoEVP_MD_CTX ctx(EVP_MD_CTX_new());
         if (!ctx)
             throw Error("EVP_MD_CTX_new failed");
@@ -460,8 +453,6 @@ struct OpenSSLSecretKey : SecretKey
 
     std::unique_ptr<PublicKey> toPublicKey() const override
     {
-        experimentalFeatureSettings.require(Xp::CNSA);
-
         unsigned char * derBuf = nullptr;
         int derLen = i2d_PUBKEY(pkey.get(), &derBuf);
         if (derLen < 0)
@@ -500,7 +491,7 @@ std::unique_ptr<SecretKey> SecretKey::parse(std::string_view s)
 
         if (key.size() == crypto_sign_SECRETKEYBYTES)
             return std::make_unique<Ed25519SecretKey>(name, std::move(key));
-        else if (auto pkey = parsePrivateKey(key); experimentalFeatureSettings.isEnabled(Xp::CNSA) && pkey) {
+        else if (auto pkey = parsePrivateKey(key)) {
             auto type = detectOpenSSLKeyType(pkey.get());
             if (!type)
                 throw Error("secret key has unsupported type '%s'", EVP_PKEY_get0_type_name(pkey.get()));
@@ -539,7 +530,7 @@ std::unique_ptr<PublicKey> PublicKey::parse(std::string_view s)
 
         if (key.size() == crypto_sign_PUBLICKEYBYTES)
             return std::make_unique<Ed25519PublicKey>(name, std::move(key));
-        else if (auto pkey = parsePublicKey(key); experimentalFeatureSettings.isEnabled(Xp::CNSA) && pkey) {
+        else if (auto pkey = parsePublicKey(key)) {
             auto type = detectOpenSSLKeyType(pkey.get());
             if (!type)
                 throw Error("public key has unsupported type '%s'", EVP_PKEY_get0_type_name(pkey.get()));
