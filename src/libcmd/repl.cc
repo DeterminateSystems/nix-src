@@ -682,10 +682,10 @@ ProcessLineResult NixRepl::processLine(std::string line)
 
         if (bindings) {
             Env * inheritEnv = bindings->inheritFromExprs ? bindings->buildInheritFromEnv(*state, *env) : nullptr;
-            for (auto & [symbol, def] : *bindings->attrs) {
+            for (auto & def : bindings->defs) {
                 Value & v(*state->allocValue());
                 v.mkThunk(def.chooseByKind(env, env, inheritEnv), def.e);
-                addVarToScope(symbol, v);
+                addVarToScope(def.name, v);
             }
         } else {
             // Otherwise evaluate as expression

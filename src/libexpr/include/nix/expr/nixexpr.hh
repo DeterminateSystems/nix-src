@@ -367,9 +367,19 @@ struct ExprAttrs : Expr
         };
 
         Kind kind;
+        /**
+         * The name of the attribute. This is only set for the
+         * elements of `ExprAttrs::defs`; in `ExprAttrs::attrs`, the
+         * name is the key.
+         */
+        Symbol name;
         Expr * e;
         PosIdx pos;
-        Displacement displ = 0; // displacement
+        /**
+         * The displacement of the attribute in the environment of a
+         * `rec` or a `let`, which is its index in `ExprAttrs::defs`.
+         */
+        Displacement displ = 0;
         AttrDef(Expr * e, const PosIdx & pos, Kind kind = Kind::Plain)
             : kind(kind)
             , e(e)
@@ -393,10 +403,28 @@ struct ExprAttrs : Expr
 
     typedef std::pmr::map<Symbol, AttrDef> AttrDefs;
     /**
-     * attrs will never be null. we use std::optional so that we can call emplace() to re-initialize the value with a
-     * new pmr::map using a different allocator (move assignment will copy into the old allocator)
+     * The static attributes while this expression is being parsed, which requires looking up and inserting attributes
+     * by name. `bindVars()` moves them to `defs` (see `moveDataToAllocator()`), after which this is unset.
      */
     std::optional<AttrDefs> attrs;
+
+    /**
+     * The static attributes once this expression has been bound (see `bindVars()`), sorted by name. Evaluation only
+     * needs to traverse them in order, and occasionally to look one up (see `findDef()`), for which an array is faster
+     * than a map. The index of an attribute is also its displacement in the environment of a `rec` or a `let`.
+     */
+    std::span<AttrDef> defs;
+
+    /**
+     * Look up a static attribute in `defs`. Returns a null pointer if there is no attribute named `name`.
+     */
+    const AttrDef * findDef(Symbol name) const
+    {
+        auto i = std::lower_bound(
+            defs.begin(), defs.end(), name, [](const AttrDef & def, Symbol name) { return def.name < name; });
+        return i != defs.end() && i->name == name ? &*i : nullptr;
+    }
+
     std::unique_ptr<std::pmr::vector<Expr *>> inheritFromExprs;
 
     struct DynamicAttrDef
@@ -411,7 +439,8 @@ struct ExprAttrs : Expr
 
     typedef std::pmr::vector<DynamicAttrDef> DynamicAttrDefs;
     /**
-     * dynamicAttrs will never be null. See comment on AttrDefs above.
+     * dynamicAttrs will never be null. We use std::optional so that we can call emplace() to re-initialize the value
+     * with a new pmr::vector using a different allocator (move assignment will copy into the old allocator)
      */
     std::optional<DynamicAttrDefs> dynamicAttrs;
     ExprAttrs(const PosIdx & pos)
@@ -434,6 +463,11 @@ struct ExprAttrs : Expr
     std::shared_ptr<const StaticEnv> bindInheritSources(EvalState & es, const std::shared_ptr<const StaticEnv> & env);
     Env * buildInheritFromEnv(EvalState & state, Env & up);
     void showBindings(const SymbolTable & symbols, std::ostream & str) const;
+
+    /**
+     * Move the data of this expression to `alloc`. The static attributes are moved from the map `attrs` to the array
+     * `defs`, which gives them their displacements.
+     */
     void moveDataToAllocator(std::pmr::polymorphic_allocator<char> & alloc);
 };
 
@@ -591,7 +625,7 @@ struct ExprCall : Expr
 {
     Expr * fun;
     /**
-     * args will never be null. See comment on ExprAttrs::AttrDefs below.
+     * args will never be null. See comment on ExprAttrs::dynamicAttrs above.
      */
     std::optional<std::pmr::vector<Expr *>> args;
     PosIdx pos;
