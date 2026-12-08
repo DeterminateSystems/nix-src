@@ -432,8 +432,6 @@ static void terminateHandler()
 
 void mainWrapped(int argc, char ** argv)
 {
-    savedArgv = argv;
-
     /* The chroot helper needs to be run before any threads have been
        started (including Sentry's worker thread). */
 #ifndef _WIN32
@@ -559,7 +557,13 @@ void mainWrapped(int argc, char ** argv)
         ensureSignalStack();
 #  endif
         setSentryTag = [](const char * key, const char * value) { sentry_set_tag(key, value); };
-        setSentryTag("nix_command", argc > 0 ? std::string(baseNameOf(argv[0])).c_str() : "");
+        {
+            /* Strip the extension (like `programName` below), since a
+               daemon worker is named `nix-daemon.worker-<client PID>`. */
+            auto command = argc > 0 ? std::string(baseNameOf(argv[0])) : "";
+            command.erase(std::min(command.find_last_of('.'), command.size()));
+            setSentryTag("nix_command", command.c_str());
+        }
 #  ifndef _WIN32
         /* Record the stack size hard limit, to help diagnose stack
            overflows: if it's lower than what the evaluator asks for
