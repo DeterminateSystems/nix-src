@@ -40,7 +40,7 @@ static void * oomHandler(size_t requested)
 static size_t getFreeMem()
 {
     /* On Linux, use the `MemAvailable` or `MemFree` fields from
-       /proc/cpuinfo. */
+       /proc/meminfo. */
 #  ifdef __linux__
     {
         std::unordered_map<std::string, std::string> fields;
@@ -248,8 +248,8 @@ static inline void initGCReal()
         }
     });
 
-    /* Set the initial heap size to something fairly big (80% of
-       free RAM, up to a maximum of 4 GiB) so that in most cases
+    /* Set the initial heap size to something fairly big (50% of
+       free RAM, up to a maximum of 6 GiB) so that in most cases
        we don't need to garbage collect at all.  (Collection has a
        fairly significant overhead.)  The heap size can be overridden
        through libgc's GC_INITIAL_HEAP_SIZE environment variable.  We

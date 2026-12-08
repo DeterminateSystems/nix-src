@@ -865,7 +865,10 @@ public:
                  }}},
             };
 
-            upload(doc.dump());
+            /* Span attributes such as `error.message` can contain
+               invalid UTF-8 (e.g. from a build log), which would
+               otherwise cause the whole batch to be dropped. */
+            upload(doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
 
             return ExportResult::kSuccess;
         } catch (Interrupted & e) {
