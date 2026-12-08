@@ -17,6 +17,15 @@ nix-env --version | grep -F "${_NIX_TEST_CLIENT_VERSION:-$version}"
 nix-store --store invalid:// --version | grep -F "${_NIX_TEST_CLIENT_VERSION:-$version}"
 NIX_REMOTE=invalid:// nix-store --version | grep -F "${_NIX_TEST_CLIENT_VERSION:-$version}"
 
+# `nix version --json` reports the upstream and Determinate Nix versions
+# separately. Together they are what `nix --version` prints. (Note that
+# `$version` can be either of the two, depending on how the tests are run.)
+versionJson=$(nix version --json)
+upstreamVersion=$(jq -r .version <<< "$versionJson")
+determinateVersion=$(jq -r .determinateVersion <<< "$versionJson")
+[[ $upstreamVersion != "$determinateVersion" ]]
+[[ $(nix --version) = "nix (Determinate Nix $determinateVersion) $upstreamVersion" ]]
+
 nix_env=$(type -P nix-env)
 # shellcheck disable=SC2123
 (PATH=""; ! $nix_env --help 2>&1 ) | grepQuiet -F "The 'man' command was not found, but it is needed for 'nix-env' and some other 'nix-*' commands' help text. Perhaps you could install the 'man' command?"

@@ -6,7 +6,7 @@ R""(
 
   ```console
   # nix version
-  nix (Nix) X.Y.Z
+  nix (Determinate Nix A.B.C) X.Y.Z
   ```
 
 * Show the version together with the versions of the libraries Nix
@@ -16,6 +16,7 @@ R""(
   # nix version --json
   {
     "version": "X.Y.Z",
+    "determinateVersion": "A.B.C",
     "libraries": {
       "libcurl": "P.Q.R",
       "libgit2": "A.B.C"
@@ -34,8 +35,9 @@ This subcommand additionally reports the versions of the libraries Nix links aga
 
 With `--json`, the output is a JSON object with the following fields:
 
-* `version`: The version of Nix, as also printed by
-  [`nix --version`](@docroot@/command-ref/opt-common.md#opt-version).
+* `version`: The version of upstream Nix that this version of Determinate Nix is based on, as also printed by [`nix --version`](@docroot@/command-ref/opt-common.md#opt-version).
+
+* `determinateVersion`: The version of Determinate Nix, as also printed by [`nix --version`](@docroot@/command-ref/opt-common.md#opt-version).
 
 * `libraries`: An object mapping the names of Nix's direct third-party
   dependencies to their versions. Which entries appear here depends on

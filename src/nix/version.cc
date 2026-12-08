@@ -34,6 +34,7 @@ struct CmdVersion : Command, MixJSON
             // - a sentence about scope of this list (towards the end)
             nlohmann::json j = {
                 {"version", nixVersion},
+                {"determinateVersion", determinateNixVersion},
                 {"libraries", getLinkedLibraryVersions()},
             };
             printJSON(j);
