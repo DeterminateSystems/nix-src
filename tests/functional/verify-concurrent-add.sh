@@ -11,17 +11,27 @@ TODO_NixOS
 
 needLocalStore "the test needs a synchronisation point in the verifying process"
 
-# The verify writes to this FIFO when it has scanned the store directory,
-scanned=$TEST_ROOT/verify-scanned.fifo
-# and then reads from this one before it queries the database.
+# The verify creates this file when it has scanned the store directory,
+scanned=$TEST_ROOT/verify-scanned
+# and then reads from this FIFO before it queries the database.
 resume=$TEST_ROOT/verify-resume.fifo
-mkfifo "$scanned" "$resume"
+mkfifo "$resume"
 
 _NIX_TEST_VERIFY_SYNC_1=$scanned _NIX_TEST_VERIFY_SYNC_2=$resume \
     nix-store --verify --check-contents --repair > "$TEST_ROOT/verify.log" 2>&1 &
 pid=$!
 
-cat "$scanned" > /dev/null
+# Poll rather than block on a FIFO, so that we don't hang if the verify
+# exits before it gets there.
+while [[ ! -e $scanned ]]; do
+    if ! kill -0 "$pid" 2> /dev/null; then
+        status=0
+        wait "$pid" || status=$?
+        cat "$TEST_ROOT/verify.log" >&2
+        fail "nix-store --verify exited with status $status before scanning the store"
+    fi
+    sleep 0.1
+done
 
 # Write two .drv files, one referring to the other, as an evaluation does.
 drvs=$(nix-instantiate --expr "
@@ -32,9 +42,11 @@ drvs=$(nix-instantiate --expr "
   }")
 
 echo > "$resume"
-wait "$pid"
+status=0
+wait "$pid" || status=$?
 
 cat "$TEST_ROOT/verify.log" >&2
+[[ $status == 0 ]] || fail "nix-store --verify failed with status $status"
 (! grepQuiet disappeared "$TEST_ROOT/verify.log")
 for drv in $drvs; do
     test -e "$drv"
