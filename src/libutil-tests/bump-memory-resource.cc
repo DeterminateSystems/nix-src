@@ -130,6 +130,46 @@ TEST(BumpMemoryResource, Exhaustion)
     checkNoOverlap(allocs);
 }
 
+TEST(BumpMemoryResource, HugeAllocationDoesNotWrap)
+{
+    /* Upstream resource that refuses every allocation. */
+    struct RefusingResource : std::pmr::memory_resource
+    {
+        size_t allocations = 0;
+
+        void * do_allocate(std::size_t bytes, std::size_t alignment) override
+        {
+            allocations++;
+            throw std::bad_alloc();
+        }
+
+        void do_deallocate(void * p, std::size_t bytes, std::size_t alignment) override {}
+
+        bool do_is_equal(const std::pmr::memory_resource & other) const noexcept override
+        {
+            return this == &other;
+        }
+    };
+
+    RefusingResource upstream;
+    BumpMemoryResource resource{BumpMemoryResource::chunkSize * 4, &upstream};
+    std::vector<Allocation> allocs;
+    allocs.push_back(allocateAndFill(resource, 1000, 8, 1));
+
+    /* These sizes would make `offset + bytes` wrap around, so they must go to
+       the upstream resource rather than move the shared offset. */
+    for (auto bytes :
+         {SIZE_MAX, SIZE_MAX - BumpMemoryResource::chunkSize + 1, SIZE_MAX - BumpMemoryResource::chunkSize * 2})
+        EXPECT_THROW((void) resource.allocate(bytes, 1), std::bad_alloc);
+    ASSERT_EQ(upstream.allocations, 3u);
+
+    /* The shared region is still usable and doesn't hand out memory twice. */
+    for (size_t i = 0; i < 4; ++i)
+        allocs.push_back(allocateAndFill(resource, BumpMemoryResource::maxChunkAllocation + 1, 8, 2));
+    checkNoOverlap(allocs);
+    ASSERT_EQ(upstream.allocations, 3u);
+}
+
 TEST(BumpMemoryResource, ConcurrentAllocation)
 {
     static constexpr unsigned numThreads = 8;

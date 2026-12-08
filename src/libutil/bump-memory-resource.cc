@@ -143,9 +143,10 @@ void * BumpMemoryResource::allocateShared(std::size_t bytes, std::size_t alignme
     auto current = offset.load(std::memory_order_relaxed);
     for (;;) { /* CAS loop to bump the offset pointer. */
         auto aligned = alignUp(baseAddr + current, alignment) - baseAddr;
-        auto next = aligned + bytes;
-        if (next > capacity)
+        /* Check using subtraction to prevent `aligned + bytes` from wrapping. */
+        if (aligned > capacity || bytes > capacity - aligned)
             return nullptr;
+        auto next = aligned + bytes;
 
         /* Try to bump the pointer. */
         if (offset.compare_exchange_weak(current, next, std::memory_order_relaxed))
