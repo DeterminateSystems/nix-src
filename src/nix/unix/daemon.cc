@@ -279,6 +279,48 @@ static std::pair<TrustedFlag, std::optional<std::string>> authPeer(const unix::P
 }
 
 /**
+ * Decide whether to trust the client on the other end of a Unix domain
+ * socket connection, and log the connection.
+ *
+ * @param forceTrustClientOpt If present, trust (or don't trust) the
+ * client without looking at its credentials.
+ *
+ * @return Whether the client is trusted, and its identity (which is
+ * unknown if `forceTrustClientOpt` is set).
+ *
+ * If the client is not allowed to connect, we tell it so and throw an
+ * `Error`.
+ */
+static std::pair<TrustedFlag, unix::PeerInfo>
+authenticateConnection(Descriptor remote, std::optional<TrustedFlag> forceTrustClientOpt)
+{
+    unix::PeerInfo peer;
+    TrustedFlag trusted;
+    std::optional<std::string> userName;
+
+    if (forceTrustClientOpt)
+        trusted = *forceTrustClientOpt;
+    else {
+        peer = unix::getPeerInfo(remote);
+        try {
+            std::tie(trusted, userName) = authPeer(peer);
+        } catch (const Error & e) {
+            // Don't just hang up on the user.
+            FdSink sink(remote);
+            sink << WORKER_MAGIC_ACCESS_DENIED;
+            throw;
+        }
+    }
+
+    printInfo(
+        (std::string) "accepted connection from pid %1%, user %2%" + (trusted ? " (trusted)" : ""),
+        peer.pid ? std::to_string(*peer.pid) : "<unknown>",
+        userName.value_or("<unknown>"));
+
+    return {trusted, peer};
+}
+
+/**
  * Run a server. The loop opens a socket and accepts new connections from that
  * socket.
  *
@@ -322,13 +364,7 @@ static void daemonLoop(
         /* Now that the root cgroup has no processes, enable controllers
            for the per-build sibling cgroups so they get memory/io stats. */
         try {
-            auto available = tokenizeString<StringSet>(readFile(rootCgroupPath / "cgroup.controllers"));
-            Strings enable;
-            for (auto & c : {"cpu", "memory", "io", "pids"})
-                if (available.count(c))
-                    enable.push_back(fmt("+%s", c));
-            if (!enable.empty())
-                writeFile(rootCgroupPath / "cgroup.subtree_control", concatStringsSep(" ", enable));
+            linux::enableCgroupControllers(rootCgroupPath);
         } catch (SystemError & e) {
             /* This is what we get when trying to violate the "no internal processes" rule. */
             if (e.is(std::errc::device_or_resource_busy))
@@ -426,30 +462,7 @@ static void daemonLoop(
                 /* Listening sockets are already marked CLOEXEC by the accept loop in serveUnixSocket. */
                 closeOnExec(remote.get());
 
-                PeerInfo peer;
-                TrustedFlag trusted;
-                std::optional<std::string> userName;
-
-                if (forceTrustClientOpt)
-                    trusted = *forceTrustClientOpt;
-                else {
-                    peer = getPeerInfo(remote.get());
-                    try {
-                        auto [_trusted, _userName] = authPeer(peer);
-                        trusted = _trusted;
-                        userName = _userName;
-                    } catch (const Error & e) {
-                        // Don't just hang up on the user.
-                        FdSink sink(remote.get());
-                        sink << WORKER_MAGIC_ACCESS_DENIED;
-                        throw;
-                    }
-                };
-
-                printInfo(
-                    (std::string) "accepted connection from pid %1%, user %2%" + (trusted ? " (trusted)" : ""),
-                    peer.pid ? std::to_string(*peer.pid) : "<unknown>",
-                    userName.value_or("<unknown>"));
+                auto [trusted, peer] = authenticateConnection(remote.get(), forceTrustClientOpt);
 
                 OsStrings args = {
                     OS_STR("--stdio"),
@@ -591,10 +604,61 @@ struct StdIO
 using UnixSocket = std::optional<std::filesystem::path>;
 
 /**
+ * Tag indicating the daemon should handle a single connection passed to
+ * it by systemd socket activation with `Accept=yes`.
+ */
+struct SocketActivatedConnection
+{};
+
+/**
  * How the daemon should accept connections. See the underlying types for
  * details on each choice.
  */
-using DaemonMode = std::variant<StdIO, UnixSocket>;
+using DaemonMode = std::variant<StdIO, UnixSocket, SocketActivatedConnection>;
+
+#ifdef __linux__
+/**
+ * Set up the cgroups for a daemon started by systemd for a single
+ * connection. If systemd delegated the unit's cgroup to us, we move
+ * into a leaf cgroup and create build cgroups next to it. That way the
+ * unit's cgroup has no processes, so it can enable the controllers
+ * that give builds memory and I/O statistics.
+ */
+static void setUpConnectionCgroups()
+{
+    auto useCgroups = settings.getLocalSettings().useCgroups.get();
+    if (useCgroups)
+        experimentalFeatureSettings.require(Xp::Cgroups);
+
+    std::optional<CanonPath> delegatedCgroup;
+    try {
+        delegatedCgroup = linux::enterDelegatedSubgroup("supervisor");
+    } catch (Error & e) {
+        if (useCgroups)
+            warn("could not set up the cgroup for this connection: %s", e.message());
+        return;
+    }
+
+    if (!delegatedCgroup) {
+        if (useCgroups)
+            warn(
+                "the daemon is not running in a cgroup delegated by systemd (`Delegate=yes`), so builds won't have cgroup controllers");
+        return;
+    }
+
+    linux::setRootCgroup(*delegatedCgroup);
+
+    auto cgroupPath = *linux::getCgroupFS() / delegatedCgroup->rel();
+    try {
+        linux::enableCgroupControllers(cgroupPath);
+    } catch (SystemError & e) {
+        if (useCgroups)
+            warn("could not enable cgroup controllers in %s: %s", PathFmt(cgroupPath), e.ec().message());
+        else
+            debug("could not enable cgroup controllers in %s: %s", PathFmt(cgroupPath), e.ec().message());
+    }
+}
+#endif
 
 /**
  * Entry point shared between the new CLI `nix daemon` and old CLI
@@ -659,6 +723,30 @@ static void runDaemon(
 
                 daemonLoop(storeConfig, forceTrustClientOpt, std::move(socketPath));
             },
+            [&](SocketActivatedConnection) {
+                auto remote = unix::getSocketActivatedConnection();
+
+                if (chdir("/") == -1)
+                    throw SysError("cannot change current directory");
+
+                auto trusted = authenticateConnection(remote.get(), forceTrustClientOpt).first;
+
+#ifdef __linux__
+                setUpConnectionCgroups();
+#endif
+
+                auto store = storeConfig->openStore();
+                store->init();
+
+                processConnection(
+                    store,
+                    FdSource(remote.get()),
+                    FdSink(remote.get()),
+                    trusted,
+                    daemon::RecursiveFlag::NotRecursive,
+                    nullptr,
+                    setupConnectionTelemetry);
+            },
         },
         mode);
 }
@@ -707,6 +795,7 @@ static RegisterLegacyCommand r_nix_daemon("nix-daemon", main_nix_daemon);
 struct CmdDaemon : StoreConfigCommand
 {
     bool stdio = false;
+    bool forSocketActivation = false;
     std::optional<TrustedFlag> isTrustedOpt = std::nullopt;
     bool processOps = false;
     std::optional<std::filesystem::path> socketPath;
@@ -717,6 +806,15 @@ struct CmdDaemon : StoreConfigCommand
             .longName = "stdio",
             .description = "Attach to standard I/O, instead of using UNIX socket(s).",
             .handler = {&stdio, true},
+        });
+
+        addFlag({
+            .longName = "for-socket-activation",
+            .description = R"(
+              Handle a single client connection passed by systemd socket activation with `Accept=yes`, instead of listening on a socket.
+              Incompatible with `--stdio` and `--socket-path`.
+            )",
+            .handler = {&forSocketActivation, true},
         });
 
         addFlag({
@@ -783,9 +881,13 @@ struct CmdDaemon : StoreConfigCommand
     {
         if (stdio && socketPath)
             throw UsageError("'--stdio' and '--socket-path' are incompatible");
+        if (forSocketActivation && (stdio || socketPath))
+            throw UsageError("'--for-socket-activation' is incompatible with '--stdio' and '--socket-path'");
         runDaemon(
             std::move(storeConfig),
-            stdio ? DaemonMode{StdIO{}} : DaemonMode{std::move(socketPath)},
+            forSocketActivation ? DaemonMode{SocketActivatedConnection{}}
+            : stdio             ? DaemonMode{StdIO{}}
+                                : DaemonMode{std::move(socketPath)},
             isTrustedOpt,
             processOps);
     }

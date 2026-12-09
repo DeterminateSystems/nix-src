@@ -13,6 +13,8 @@
 
 #include <dirent.h>
 #include <mntent.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 
 namespace nix::linux {
 
@@ -223,6 +225,68 @@ std::set<pid_t> getPidsInCgroup(const std::filesystem::path & cgroup)
 void setRootCgroup(CanonPath cgroup)
 {
     rootCgroupOverride = std::move(cgroup);
+}
+
+void enableCgroupControllers(const std::filesystem::path & cgroup)
+{
+    auto available = tokenizeString<StringSet>(readFile(cgroup / "cgroup.controllers"));
+    Strings enable;
+    for (auto & c : {"cpu", "memory", "io", "pids"})
+        if (available.count(c))
+            enable.push_back(fmt("+%s", c));
+    if (!enable.empty())
+        writeFile(cgroup / "cgroup.subtree_control", concatStringsSep(" ", enable));
+}
+
+bool isCgroupDelegated(const std::filesystem::path & cgroup)
+{
+    /* systemd sets these extended attributes on the cgroup of a unit
+       with `Delegate=`. Reading `trusted.*` requires CAP_SYS_ADMIN, so
+       also check `user.delegate` (set since systemd 251). */
+    for (auto name : {"trusted.delegate", "user.delegate"}) {
+        char value[8];
+        auto n = getxattr(cgroup.c_str(), name, value, sizeof(value));
+        if (n > 0 && value[0] == '1')
+            return true;
+    }
+    return false;
+}
+
+std::optional<CanonPath> enterDelegatedSubgroup(std::string_view leaf)
+{
+    auto cgroupFS = getCgroupFS();
+    if (!cgroupFS)
+        return std::nullopt;
+
+    auto current = getCurrentCgroup();
+
+    /* With `DelegateSubgroup=`, systemd starts us in a leaf of the
+       delegated cgroup. */
+    if (auto parent = current.parent(); parent && isCgroupDelegated(*cgroupFS / parent->rel()))
+        return *parent;
+
+    auto currentPath = *cgroupFS / current.rel();
+    if (!isCgroupDelegated(currentPath))
+        return std::nullopt;
+
+    /* Without it (e.g. systemd < 254), we're in the delegated cgroup
+       itself. Move all of its processes into a leaf: they're ours (such
+       as a crash handler), and the delegated cgroup can only enable
+       controllers once it contains no processes. */
+    auto leafPath = currentPath / leaf;
+    if (mkdir(leafPath.c_str(), 0755) != 0 && errno != EEXIST)
+        throw SysError("creating cgroup %s", PathFmt(leafPath));
+    for (auto pid : getPidsInCgroup(currentPath)) {
+        try {
+            writeFile(leafPath / "cgroup.procs", fmt("%d", pid));
+        } catch (SystemError & e) {
+            /* The process may have exited in the meantime. */
+            if (!e.is(std::errc::no_such_process))
+                throw;
+        }
+    }
+
+    return current;
 }
 
 } // namespace nix::linux

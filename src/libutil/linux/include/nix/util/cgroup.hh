@@ -58,4 +58,25 @@ std::set<pid_t> getPidsInCgroup(const std::filesystem::path & cgroup);
  */
 void setRootCgroup(CanonPath cgroup);
 
+/**
+ * Enable the controllers that build cgroups use for statistics (cpu,
+ * memory, io and pids, if available) for the children of the given
+ * cgroup. This fails with `EBUSY` if the cgroup contains processes.
+ */
+void enableCgroupControllers(const std::filesystem::path & cgroup);
+
+/**
+ * Whether systemd delegated the given cgroup (`Delegate=` in the unit).
+ */
+bool isCgroupDelegated(const std::filesystem::path & cgroup);
+
+/**
+ * If we are running in a cgroup that systemd delegated to us, make sure
+ * that all processes in it are in the leaf cgroup `leaf`, so that the
+ * delegated cgroup can enable controllers, and return the delegated
+ * cgroup. With `DelegateSubgroup=leaf`, systemd already started us
+ * there. Returns `std::nullopt` if we are not in a delegated cgroup.
+ */
+std::optional<CanonPath> enterDelegatedSubgroup(std::string_view leaf);
+
 } // namespace nix::linux

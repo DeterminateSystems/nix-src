@@ -15,6 +15,7 @@
   unixtools,
   busybox-sandbox-shell,
   util-linux,
+  systemdMinimal,
 }:
 
 runCommand "nix-test-runner"
@@ -39,10 +40,11 @@ runCommand "nix-test-runner"
             unixtools.script
           ]
           # Linux only, as in package.nix: a static shell for the sandboxing
-          # tests, and `mount`, `unshare` etc.
+          # tests, `mount`, `unshare` etc., and `systemd-socket-activate`.
           ++ lib.optionals stdenv.hostPlatform.isLinux [
             busybox-sandbox-shell
             util-linux
+            systemdMinimal
           ]
         )
       }

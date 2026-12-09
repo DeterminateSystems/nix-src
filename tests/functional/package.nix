@@ -13,6 +13,7 @@
   python3,
   unixtools,
   util-linux,
+  systemdMinimal,
 
   nix-store,
   nix-expr,
@@ -80,6 +81,8 @@ mkMesonDerivation (
       # For `script` command (ensuring a TTY)
       # TODO use `unixtools` to be precise over which executables instead?
       util-linux
+      # For `systemd-socket-activate` in `nix-daemon-socket-activation.sh`.
+      systemdMinimal
     ];
 
     buildInputs = [

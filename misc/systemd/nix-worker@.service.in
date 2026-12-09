@@ -1,0 +1,14 @@
+[Unit]
+Description=Nix Worker
+Documentation=man:nix3-daemon https://nixos.org/manual
+CollectMode=inactive-or-failed
+RequiresMountsFor=@storedir@
+RequiresMountsFor=@localstatedir@
+RequiresMountsFor=@localstatedir@/nix/db
+
+[Service]
+ExecStart=@@bindir@/nix nix daemon --for-socket-activation
+LimitNOFILE=1048576
+TasksMax=1048576
+Delegate=yes
+DelegateSubgroup=supervisor
