@@ -93,13 +93,15 @@ BumpMemoryResource::BumpMemoryResource(std::size_t reserveSize, std::pmr::memory
         throw SysError("calling madvise");
 #  endif
 
-#  ifdef MADV_HUGEPAGE
-    /* The region is filled front to back and never freed, so huge pages
-       waste little memory, but save most page faults and TLB misses. This
-       matters where transparent huge pages are only used on request. It is
-       only a hint, so failure is harmless. */
-    ::madvise(p, reserveSize, MADV_HUGEPAGE);
-#  endif
+    /* Note: we don't `madvise(MADV_HUGEPAGE)` the region, unlike upstream
+       Nix. With the common kernel setting
+       `transparent_hugepage/defrag=madvise`, that hint makes the first
+       touch of every 2 MiB of the region attempt a huge page allocation
+       with synchronous direct compaction. On a machine with fragmented
+       physical memory this fails every time and is very expensive, in
+       particular when many evaluator threads are faulting at once: it
+       nearly doubled the wall time (and added 25 s of system time) to
+       `nix search` on Nixpkgs with 24 threads. */
 #endif
 }
 
