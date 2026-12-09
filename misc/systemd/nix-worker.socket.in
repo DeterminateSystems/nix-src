@@ -1,0 +1,25 @@
+# The Nix daemon socket. For every connection, systemd starts a
+# nix-worker@.service instance. (This socket used to be called
+# nix-daemon.socket, with Accept=no. It has a different name so that
+# switching from one to the other stops the old socket and starts the
+# new one, rather than leaving a running socket in an inconsistent
+# state.)
+
+[Unit]
+Description=Nix Daemon Socket
+Before=multi-user.target
+RequiresMountsFor=@storedir@
+ConditionPathIsReadWrite=@localstatedir@/nix/daemon-socket
+
+[Socket]
+ListenStream=@localstatedir@/nix/daemon-socket/socket
+Accept=yes
+# The defaults (64 concurrent connections; 200 connections per 2s, after
+# which the socket stops accepting connections until it's restarted;
+# and 150 polling events per 2s) are too low for busy build machines.
+MaxConnections=4096
+TriggerLimitIntervalSec=0
+PollLimitBurst=2000
+
+[Install]
+WantedBy=sockets.target
