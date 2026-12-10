@@ -1,6 +1,7 @@
 #include "nix/util/bump-memory-resource.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/error.hh"
+#include "nix/util/system-error.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/alignment.hh"
 #include "nix/util/logging.hh"
@@ -123,6 +124,16 @@ BumpMemoryResource::BumpMemoryResource(std::size_t reserveSize, std::pmr::memory
     if (!dumpEverything && dontDump && ::madvise(p, reserveSize, MADV_DONTDUMP))
         throw SysError("calling madvise");
 #  endif
+
+    /* Note: we don't `madvise(MADV_HUGEPAGE)` the region, unlike upstream
+       Nix. With the common kernel setting
+       `transparent_hugepage/defrag=madvise`, that hint makes the first
+       touch of every 2 MiB of the region attempt a huge page allocation
+       with synchronous direct compaction. On a machine with fragmented
+       physical memory this fails every time and is very expensive, in
+       particular when many evaluator threads are faulting at once: it
+       nearly doubled the wall time (and added 25 s of system time) to
+       `nix search` on Nixpkgs with 24 threads. */
 #endif
 }
 

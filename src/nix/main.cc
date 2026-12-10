@@ -1,4 +1,6 @@
+#include "nix/util/json-utils.hh" // IWYU pragma: keep (partial specialization of adl_serialiser)
 #include "nix/cmd/common-eval-args.hh"
+#include "nix/util/system-error.hh"
 #include "nix/fetchers/fetch-settings.hh"
 #include "nix/util/args/root.hh"
 #include "nix/util/current-process.hh"
@@ -61,6 +63,8 @@
 
 #include "nix/util/strings.hh"
 
+#include <iostream>
+
 namespace nix {
 
 #ifndef _WIN32
@@ -119,8 +123,6 @@ static void disableNet()
     if (!fileTransferSettings.connectTimeout.overridden)
         fileTransferSettings.connectTimeout = 1;
 }
-
-std::string programPath;
 
 struct NixArgs : virtual MultiCommand, virtual MixCommonArgs, virtual RootArgs
 {
@@ -289,28 +291,36 @@ static void showHelp(std::vector<std::string> subcommand, NixArgs & toplevel)
     auto vGenerateManpage = state.allocValue();
     state.eval(
         state.parseExprFromString(
-#include "generate-manpage.nix.gen.hh"
-            , state.rootPath(CanonPath::root)),
+            {
+#embed "doc/manual/generate-manpage.nix"
+            },
+            state.rootPath(CanonPath::root)),
         *vGenerateManpage);
 
     state.corepkgsFS->addFile(
         CanonPath("utils.nix"),
-#include "utils.nix.gen.hh"
-    );
+        {
+#embed "doc/manual/utils.nix"
+        });
 
     state.corepkgsFS->addFile(
         CanonPath("/generate-settings.nix"),
-#include "generate-settings.nix.gen.hh"
-    );
+        {
+#embed "doc/manual/generate-settings.nix"
+        });
 
     state.corepkgsFS->addFile(
         CanonPath("/generate-store-info.nix"),
-#include "generate-store-info.nix.gen.hh"
-    );
+        {
+#embed "doc/manual/generate-store-info.nix"
+        });
 
     auto vRes = state.allocValue();
-    Value * args[]{&state.getBuiltin("false"), state.allocValue(toplevel.dumpCli(), state.mem)};
-    state.callFunction(*vGenerateManpage, args, *vRes, noPos);
+    state.callFunction(
+        *vGenerateManpage,
+        std::to_array({&state.getBuiltin("false"), state.allocValue(toplevel.dumpCli(), state.mem)}),
+        *vRes,
+        noPos);
 
     auto attr = vRes->attrs()->get(state.symbols.create(mdName + ".md"));
     if (!attr)
@@ -377,9 +387,9 @@ struct CmdHelpStores : Command
 
     std::string doc() override
     {
-        return
-#include "help-stores.md.gen.hh"
-            ;
+        return {
+#embed "help-stores.md"
+        };
     }
 
     Category category() override
@@ -422,8 +432,6 @@ static void terminateHandler()
 
 void mainWrapped(int argc, char ** argv)
 {
-    savedArgv = argv;
-
     /* The chroot helper needs to be run before any threads have been
        started (including Sentry's worker thread). */
 #ifndef _WIN32
@@ -549,7 +557,13 @@ void mainWrapped(int argc, char ** argv)
         ensureSignalStack();
 #  endif
         setSentryTag = [](const char * key, const char * value) { sentry_set_tag(key, value); };
-        setSentryTag("nix_command", argc > 0 ? std::string(baseNameOf(argv[0])).c_str() : "");
+        {
+            /* Strip the extension (like `programName` below), since a
+               daemon worker is named `nix-daemon.worker-<client PID>`. */
+            auto command = argc > 0 ? std::string(baseNameOf(argv[0])) : "";
+            command.erase(std::min(command.find_last_of('.'), command.size()));
+            setSentryTag("nix_command", command.c_str());
+        }
 #  ifndef _WIN32
         /* Record the stack size hard limit, to help diagnose stack
            overflows: if it's lower than what the evaluator asks for
@@ -617,8 +631,7 @@ void mainWrapped(int argc, char ** argv)
         tryEnterPrivateMountNamespace();
 #endif
 
-    programPath = argv[0];
-    auto programName = std::string(baseNameOf(programPath));
+    auto programName = std::string(baseNameOf(argv[0]));
     auto extensionPos = programName.find_last_of(".");
     if (extensionPos != std::string::npos)
         programName.erase(extensionPos);
@@ -652,7 +665,7 @@ void mainWrapped(int argc, char ** argv)
     settings.verboseBuild = false;
 
     // If on a terminal, progress will be displayed via progress bars etc. (thus verbosity=notice)
-    if (nix::isTTY()) {
+    if (nix::isOutputARealTerminal(StandardOutputStream::Stderr)) {
         verbosity = lvlNotice;
     } else {
         verbosity = lvlInfo;
@@ -692,7 +705,7 @@ void mainWrapped(int argc, char ** argv)
             b["args"] = primOp->args;
             b["doc"] = trim(stripIndentation(*primOp->doc));
             if (primOp->experimentalFeature)
-                b["experimental-feature"] = primOp->experimentalFeature;
+                b["experimental-feature"] = *primOp->experimentalFeature;
             builtinsJson.emplace(state.symbols[builtin.name], std::move(b));
         }
         for (auto & [name, info] : state.constantInfos) {
