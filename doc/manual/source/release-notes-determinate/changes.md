@@ -281,14 +281,4 @@ This section lists the differences between upstream Nix 2.35 and Determinate Nix
 
 <!-- Determinate Nix version 3.25.0 -->
 
-* nix top: Support suspending with Ctrl-Z by @edolstra in [DeterminateSystems/nix-src#842](https://github.com/DeterminateSystems/nix-src/pull/842)
-
-* ExprAttrs: Store the static attributes in an array after binding by @edolstra in [DeterminateSystems/nix-src#844](https://github.com/DeterminateSystems/nix-src/pull/844)
-
-* nix-store --verify: don't drop paths added while it runs by @edolstra in [DeterminateSystems/nix-src#847](https://github.com/DeterminateSystems/nix-src/pull/847)
-
-* BumpMemoryResource: Use per-thread chunks by @edolstra in [DeterminateSystems/nix-src#846](https://github.com/DeterminateSystems/nix-src/pull/846)
-
-* Stabilize the `cnsa` experimental feature by @edolstra in [DeterminateSystems/nix-src#845](https://github.com/DeterminateSystems/nix-src/pull/845)
-
-* Fix progress bar clobbering piped stdout output by @edolstra in [DeterminateSystems/nix-src#852](https://github.com/DeterminateSystems/nix-src/pull/852)
+* The CNSA signature algorithms (`ecdsa-p384`, `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`) are stable and no longer require the `cnsa` experimental feature. [DeterminateSystems/nix-src#845](https://github.com/DeterminateSystems/nix-src/pull/845)
