@@ -1,6 +1,6 @@
 # Changes between Nix and Determinate Nix
 
-This section lists the differences between upstream Nix 2.35 and Determinate Nix 3.24.5.<!-- differences -->
+This section lists the differences between upstream Nix 2.35 and Determinate Nix 3.25.0.<!-- differences -->
 
 * In Determinate Nix, flakes are stable. You no longer need to enable the `flakes` experimental feature.
 
@@ -278,3 +278,7 @@ This section lists the differences between upstream Nix 2.35 and Determinate Nix
 * The garbage collector prints its summary (`N store paths deleted, X freed`) to stderr rather than stdout. [DeterminateSystems/nix-src#817](https://github.com/DeterminateSystems/nix-src/pull/817)
 
 <!-- Determinate Nix version 3.24.5 -->
+
+<!-- Determinate Nix version 3.25.0 -->
+
+* The CNSA signature algorithms (`ecdsa-p384`, `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`) are stable and no longer require the `cnsa` experimental feature. [DeterminateSystems/nix-src#845](https://github.com/DeterminateSystems/nix-src/pull/845)
