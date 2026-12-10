@@ -72,6 +72,7 @@
           build, service = start_build()
           check_layout(build, service)
           host.succeed(f"nix ps --json | jq -e --arg cgroup '{build}' '.[0].cgroup == $cgroup and .[0].rss != null'")
+          host.succeed("nix ps --json | jq -e '.[0].resourceUsage | .memoryPeak > 0 and .ioReadBytes != null and .ioWriteBytes != null and .oomKilledProcessCount == 0'")
 
       with subtest("restarting the socket doesn't affect running connections"):
           host.succeed("systemctl restart nix-worker.socket")
@@ -91,6 +92,18 @@
 
       with subtest("killing the client stops its daemon and build"):
           stop_build(build, service)
+
+      with subtest("nix build --json reports the build's resource usage"):
+          host.succeed(
+              "NIX_REMOTE=daemon nix build --auto-allocate-uids --no-link --json "
+              "--file ${./resource-usage.nix} > /tmp/resource-usage.json"
+          )
+          host.succeed("cat /tmp/resource-usage.json >&2")
+          host.succeed(
+              "jq --exit-status '.[0].resourceUsage | "
+              "(.memoryPeak > 33554432) and ((.memorySwapPeak // 0) == 0) and (.oomKilledProcessCount == 0)"
+              "' /tmp/resource-usage.json"
+          )
 
       with subtest("a crashing daemon leaves a crash report"):
           # Enable Sentry with an endpoint that keeps reports pending.

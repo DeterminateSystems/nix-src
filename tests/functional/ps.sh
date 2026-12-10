@@ -50,6 +50,8 @@ echo "$json" | jq -e '[.[0].processes[].argv | join(" ")] | any(. | test("bash")
 echo "$json" | jq -e '[.[0].processes[].argv | join(" ")] | any(. | test("sleep 600"))' >/dev/null
 echo "$json" | jq -e '.[0].processes | length == 2' >/dev/null
 echo "$json" | jq -e '.[0] | has("rss")' >/dev/null
+# This is empty without cgroups.
+echo "$json" | jq -e '.[0].resourceUsage | type == "object"' >/dev/null
 echo "$json" | jq -e '.[0].processes | all(.rss | type == "number" and . > 0)' >/dev/null
 
 # `nix top` requires a terminal.

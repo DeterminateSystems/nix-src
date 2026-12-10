@@ -224,13 +224,16 @@ Goal::Co<BuildResult> DerivationGoal::haveDerivation(bool storeDerivation)
             if (status == BuildResult::Success::AlreadyValid)
                 status = BuildResult::Success::ResolvesToAlreadyValid;
 
-            co_return this->success(status, std::move(realisation));
+            /* Keep the statistics of the build of the resolved derivation. */
+            co_return this->success(status, std::move(realisation), resolvedResult);
         } else if (resolvedResult.tryGetFailure()) {
-            co_return failure({
-                BuildResult::Failure::DependencyFailed,
-                "build of resolved derivation '%s' failed",
-                worker.store.printStorePath(pathResolved),
-            });
+            co_return failure(
+                {
+                    BuildResult::Failure::DependencyFailed,
+                    "build of resolved derivation '%s' failed",
+                    worker.store.printStorePath(pathResolved),
+                },
+                resolvedResult);
         } else
             assert(false);
     }
@@ -486,7 +489,8 @@ UnkeyedRealisation DerivationGoal::assertPathValidity()
     return checkResult->first;
 }
 
-BuildResult DerivationGoal::success(BuildResult::Success::Status status, UnkeyedRealisation builtOutput)
+BuildResult
+DerivationGoal::success(BuildResult::Success::Status status, UnkeyedRealisation builtOutput, BuildResult statsFrom)
 {
     mcExpectedBuilds.reset();
 
@@ -495,12 +499,10 @@ BuildResult DerivationGoal::success(BuildResult::Success::Status status, Unkeyed
 
     worker.updateProgress();
 
-    BuildResult res{
-        .inner =
-            BuildResult::Success{
-                .status = status,
-                .builtOutputs = {{wantedOutput, std::move(builtOutput)}},
-            },
+    auto res = std::move(statsFrom);
+    res.inner = BuildResult::Success{
+        .status = status,
+        .builtOutputs = {{wantedOutput, std::move(builtOutput)}},
     };
 
     logBuildResult(
@@ -511,7 +513,7 @@ BuildResult DerivationGoal::success(BuildResult::Success::Status status, Unkeyed
     return res;
 }
 
-BuildResult DerivationGoal::failure(BuildError ex)
+BuildResult DerivationGoal::failure(BuildError ex, BuildResult statsFrom)
 {
     mcExpectedBuilds.reset();
 
@@ -521,7 +523,8 @@ BuildResult DerivationGoal::failure(BuildError ex)
 
     worker.updateProgress();
 
-    BuildResult res{.inner = std::move(ex)};
+    auto res = std::move(statsFrom);
+    res.inner = std::move(ex);
 
     logBuildResult(
         getCurActivity(),
