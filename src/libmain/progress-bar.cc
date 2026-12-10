@@ -13,6 +13,10 @@
 #include <iostream>
 #include <chrono>
 
+#ifndef _WIN32
+#  include <sys/stat.h>
+#endif
+
 namespace nix {
 
 namespace {
@@ -60,6 +64,20 @@ struct GCStatus
     bool haveProgress = false;
     uint64_t alive = 0, deleted = 0, bytesFreed = 0;
 };
+
+/**
+ * Whether `fd` is a pipe or socket, i.e. whether another process may
+ * be reading from it.
+ */
+static bool isPipe(Descriptor fd)
+{
+#ifndef _WIN32
+    struct stat st;
+    return fstat(fd, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode));
+#else
+    return GetFileType(fd) == FILE_TYPE_PIPE;
+#endif
+}
 
 class ProgressBar final : public Logger
 {
@@ -125,6 +143,19 @@ private:
 
     bool printBuildLogs = false;
     bool isTTY;
+
+    /**
+     * Whether stdout is the terminal, in which case the progress bar
+     * must be cleared before writing to stdout.
+     */
+    bool stdoutIsTTY = nix::isTTY(getStandardOutput());
+
+    /**
+     * Whether stdout is a pipe or socket, in which case the process
+     * reading from it may display our output on the terminal at some
+     * unknown later time (e.g. `nix build --json | jq`).
+     */
+    bool stdoutIsPipe = isPipe(getStandardOutput());
 
     std::unique_ptr<InterruptCallback> interruptCallback, stopCallback, contCallback, winchCallback;
 
@@ -199,16 +230,25 @@ public:
     {
         {
             auto state(state_.lock());
-            if (state->active) {
-                state->active = false;
-                clearProgressDisplay();
-                unhideCursorIfNeeded();
-                updateCV.notify_one();
-                quitCV.notify_one();
-            }
+            deactivate(*state);
         }
         if (updateThread.joinable())
             updateThread.join();
+    }
+
+    /**
+     * Clear the progress bar and stop drawing it. The update thread
+     * exits by itself; `stop()` joins it.
+     */
+    void deactivate(State & state)
+    {
+        if (state.active) {
+            state.active = false;
+            clearProgressDisplay();
+            unhideCursorIfNeeded();
+            updateCV.notify_one();
+            quitCV.notify_one();
+        }
     }
 
     void pause() override
@@ -804,12 +844,16 @@ public:
     void writeToStdout(std::string_view s) override
     {
         auto state(state_.lock());
-        if (state->active) {
-            invalidateRedrawCache();
-            std::cerr << "\r\e[K";
+        if (state->active && stdoutIsTTY) {
+            clearProgressDisplay();
             Logger::writeToStdout(s);
             draw(*state);
         } else {
+            /* Any subsequent redraw of the progress bar could clash
+               with the output of the process reading from the pipe,
+               so stop drawing the progress bar. */
+            if (stdoutIsPipe)
+                deactivate(*state);
             Logger::writeToStdout(s);
         }
     }

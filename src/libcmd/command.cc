@@ -462,7 +462,6 @@ void MixPrintOutPaths::printOutPathsMaybe(const BuiltPaths & paths, ref<Store> s
     if (!printOutputPaths)
         return;
 
-    logger->stop();
     for (auto & path : paths) {
         std::visit(
             overloaded{

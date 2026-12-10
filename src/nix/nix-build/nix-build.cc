@@ -746,10 +746,8 @@ static void main_nix_build(int argc, char ** argv)
             outPaths.push_back(outputPath);
         }
 
-        logger->stop();
-
         for (auto & path : outPaths)
-            std::cout << store->printStorePath(path) << '\n';
+            logger->cout(store->printStorePath(path));
     }
 }
 

@@ -91,8 +91,6 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
         }
 
         if (writeTo) {
-            logger->stop();
-
             if (pathExists(*writeTo))
                 throw Error("path '%s' already exists", writeTo->string());
 
