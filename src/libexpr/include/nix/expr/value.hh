@@ -1,6 +1,7 @@
 #pragma once
 ///@file
 
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <memory_resource>
 #include <exception>
 #include <span>
+#include <utility>
 #include <string_view>
 #include <type_traits>
 #include <concepts>
@@ -22,14 +24,23 @@
 #include <boost/unordered/unordered_flat_map_fwd.hpp>
 #include <nlohmann/json_fwd.hpp>
 
-#if defined(__x86_64__) && defined(__SSE2__)
-#  include <emmintrin.h>
-#endif
-
 namespace nix {
 
 struct Value;
 class BindingsBuilder;
+
+static constexpr int discriminatorBits = 3;
+
+enum PrimaryDiscriminator : int {
+    pdSingleDWord = 0,
+    pdThunk = 1,
+    pdPending = 2,
+    pdAwaited = 3,
+    pdPairOfPointers = 4,
+    pdListN = 5, // FIXME: get rid of this by putting the size in the first word
+    pdString = 6,
+    pdPath = 7, // FIXME: get rid of this by ditching the `accessor` field
+};
 
 /**
  * Internal type discriminator, which is more detailed than `ValueType`, as
@@ -40,32 +51,50 @@ class BindingsBuilder;
  * about how this is mapped into the alignment bits to save significant memory.
  * This also restricts the number of internal types represented with distinct memory layouts.
  */
-enum InternalType {
-    tUninitialized = 0,
-    /* layout: Single/zero field payload */
-    tInt = 1,
-    tBool,
-    tNull,
-    tFloat,
-    tFailed,
-    tExternal,
-    tPrimOp,
-    tAttrs,
-    /* layout: Pair of pointers payload */
-    tFirstPairOfPointers,
-    tListSmall = tFirstPairOfPointers,
-    tPrimOpApp,
-    tApp,
-    tThunk,
-    tLambda,
-    tLastPairOfPointers = tLambda,
-    /* layout: Single untaggable field */
-    tFirstSingleUntaggable,
-    tListN = tFirstSingleUntaggable,
-    tString,
-    tPath,
-    tNumberOfInternalTypes, // Must be last
-};
+typedef enum {
+    /* Values that have more type bits in the first word, and the
+       payload (a single word) in the second word. */
+    tUninitialized = PrimaryDiscriminator::pdSingleDWord | (0 << discriminatorBits),
+    tInt = PrimaryDiscriminator::pdSingleDWord | (1 << discriminatorBits),
+    tFloat = PrimaryDiscriminator::pdSingleDWord | (2 << discriminatorBits),
+    tBool = PrimaryDiscriminator::pdSingleDWord | (3 << discriminatorBits),
+    tNull = PrimaryDiscriminator::pdSingleDWord | (4 << discriminatorBits),
+    tAttrs = PrimaryDiscriminator::pdSingleDWord | (5 << discriminatorBits),
+    tPrimOp = PrimaryDiscriminator::pdSingleDWord | (6 << discriminatorBits),
+    tFailed = PrimaryDiscriminator::pdSingleDWord | (7 << discriminatorBits),
+    tExternal = PrimaryDiscriminator::pdSingleDWord | (8 << discriminatorBits),
+
+    /* Thunks. */
+    tThunk = PrimaryDiscriminator::pdThunk | (0 << discriminatorBits),
+    tApp = PrimaryDiscriminator::pdThunk | (1 << discriminatorBits),
+
+    tPending = PrimaryDiscriminator::pdPending,
+    tAwaited = PrimaryDiscriminator::pdAwaited,
+
+    /* Values that consist of two pointers. The second word contains
+       more type bits in its alignment niche. */
+    tListSmall = PrimaryDiscriminator::pdPairOfPointers | (0 << discriminatorBits),
+    tPrimOpApp = PrimaryDiscriminator::pdPairOfPointers | (1 << discriminatorBits),
+    tLambda = PrimaryDiscriminator::pdPairOfPointers | (2 << discriminatorBits),
+
+    /* Special values. */
+    tListN = PrimaryDiscriminator::pdListN,
+    tString = PrimaryDiscriminator::pdString,
+    tPath = PrimaryDiscriminator::pdPath,
+} InternalType;
+
+/**
+ * Return true if `type` denotes a "finished" value, i.e. a weak-head
+ * normal form.
+ *
+ * Note that tPrimOpApp is considered "finished" because it represents
+ * a primop call with an incomplete number of arguments, and therefore
+ * cannot be evaluated further.
+ */
+inline bool isFinished(InternalType t)
+{
+    return t != tUninitialized && t != tThunk && t != tApp && t != tPending && t != tAwaited;
+}
 
 /**
  * This type abstracts over all actual value types in the language,
@@ -91,7 +120,6 @@ class Bindings;
 struct Env;
 struct Expr;
 struct ExprLambda;
-struct ExprBlackHole;
 struct PrimOp;
 class Symbol;
 class SymbolStr;
@@ -296,7 +324,7 @@ namespace detail {
 
 /**
  * Implementation mixin class for defining the public types
- * In can be inherited from by the actual ValueStorage implementations
+ * In can be inherited by the actual ValueStorage implementations
  * for free due to Empty Base Class Optimization (EBCO).
  */
 struct ValueBase
@@ -397,23 +425,23 @@ struct ValueBase
     struct Null
     {};
 
-    struct ClosureThunk
+    struct Thunk
     {
         Env * env;
         Expr * expr;
     };
 
-    struct FunctionApplicationThunk
+    struct App
     {
         Value *left, *right;
     };
 
     /**
-     * Like FunctionApplicationThunk, but must be a distinct type in order to
+     * Like App, but must be a distinct type in order to
      * resolve overloads to `tPrimOpApp` instead of `tApp`.
      * This type helps with the efficient implementation of arity>=2 primop calls.
      */
-    struct PrimOpApplicationThunk
+    struct PrimOpApp
     {
         Value *left, *right;
     };
@@ -432,61 +460,9 @@ struct ValueBase
         Value * const * elems;
     };
 
-    /**
-     * Wrapper that stores a std::exception_ptr on the GC heap with a finaliser
-     * that runs the exception_ptr destructor (which is refcounted internally).
-     * This is not a part of the Failed structure to avoid cycles with finalisers,
-     * which Boehm warns about.
-     */
-    struct ExceptionRef : gc_cleanup
-    {
-        ExceptionRef(std::exception_ptr ex)
-            : ex(std::move(ex))
-        {
-            assert(this->ex);
-        }
-
-        ExceptionRef(ExceptionRef &&) = delete;
-        ExceptionRef(const ExceptionRef &) = delete;
-        ExceptionRef & operator=(ExceptionRef &&) = delete;
-        ExceptionRef & operator=(const ExceptionRef &) = delete;
-
-        /* To appease -Wweak-vtables. */
-        virtual ~ExceptionRef();
-
-        std::exception_ptr ex;
-    };
-
     struct Failed : gc
     {
-        ExceptionRef * exRef;
-
-        /**
-         * Optional value for recovering `RecoverableEvalError`
-         * Must be set iff `ex` is an instance of `RecoverableEvalError`.
-         */
-        Value * recoveryValue;
-
-        Failed(std::exception_ptr ex, Value * recoveryValue)
-            : exRef(new /* ExceptionRef : gc_cleanup */ ExceptionRef(ex))
-            , recoveryValue(recoveryValue)
-        {
-        }
-
-        [[noreturn]] void rethrow() const
-        {
-            try {
-                std::rethrow_exception(exRef->ex);
-            } catch (BaseError & e) {
-                /* Rethrow the copy of the exception - not the original one.
-                   Stack tracing mechanisms rely on being able to modify the exceptions
-                   they catch by reference. */
-                e.throwClone();
-            } catch (...) {
-                throw;
-            }
-            unreachable();
-        }
+        std::exception_ptr ex;
     };
 };
 
@@ -499,22 +475,22 @@ struct PayloadTypeToInternalType
  * overload resolution in setStorage. This ensures there's a bijection from
  * InternalType <-> C++ type.
  */
-#define NIX_VALUE_STORAGE_FOR_EACH_FIELD(MACRO)                     \
-    MACRO(NixInt, integer, tInt)                                    \
-    MACRO(bool, boolean, tBool)                                     \
-    MACRO(ValueBase::StringWithContext, string, tString)            \
-    MACRO(ValueBase::Path, path, tPath)                             \
-    MACRO(ValueBase::Null, null_, tNull)                            \
-    MACRO(Bindings *, attrs, tAttrs)                                \
-    MACRO(ValueBase::List, bigList, tListN)                         \
-    MACRO(ValueBase::SmallList, smallList, tListSmall)              \
-    MACRO(ValueBase::ClosureThunk, thunk, tThunk)                   \
-    MACRO(ValueBase::FunctionApplicationThunk, app, tApp)           \
-    MACRO(ValueBase::Lambda, lambda, tLambda)                       \
-    MACRO(PrimOp *, primOp, tPrimOp)                                \
-    MACRO(ValueBase::PrimOpApplicationThunk, primOpApp, tPrimOpApp) \
-    MACRO(ExternalValueBase *, external, tExternal)                 \
-    MACRO(ValueBase::Failed *, failed, tFailed)                     \
+#define NIX_VALUE_STORAGE_FOR_EACH_FIELD(MACRO)          \
+    MACRO(NixInt, integer, tInt)                         \
+    MACRO(bool, boolean, tBool)                          \
+    MACRO(ValueBase::StringWithContext, string, tString) \
+    MACRO(ValueBase::Path, path, tPath)                  \
+    MACRO(ValueBase::Null, null_, tNull)                 \
+    MACRO(Bindings *, attrs, tAttrs)                     \
+    MACRO(ValueBase::List, bigList, tListN)              \
+    MACRO(ValueBase::SmallList, smallList, tListSmall)   \
+    MACRO(ValueBase::Thunk, thunk, tThunk)               \
+    MACRO(ValueBase::App, app, tApp)                     \
+    MACRO(ValueBase::Lambda, lambda, tLambda)            \
+    MACRO(PrimOp *, primOp, tPrimOp)                     \
+    MACRO(ValueBase::PrimOpApp, primOpApp, tPrimOpApp)   \
+    MACRO(ExternalValueBase *, external, tExternal)      \
+    MACRO(ValueBase::Failed *, failed, tFailed)          \
     MACRO(NixFloat, fpoint, tFloat)
 
 #define NIX_VALUE_PAYLOAD_TYPE(T, FIELD_NAME, DISCRIMINATOR) \
@@ -530,6 +506,15 @@ NIX_VALUE_STORAGE_FOR_EACH_FIELD(NIX_VALUE_PAYLOAD_TYPE)
 
 template<typename T>
 inline constexpr InternalType payloadTypeToInternalType = PayloadTypeToInternalType<T>::value;
+
+/**
+ * A type that can be stored in a value, e.g. `NixInt` or
+ * `ValueBase::Lambda`. This only matches the exact types listed in
+ * `NIX_VALUE_STORAGE_FOR_EACH_FIELD`, not types that are convertible
+ * to them.
+ */
+template<typename T>
+concept ValuePayload = requires { PayloadTypeToInternalType<T>::value; };
 
 } // namespace detail
 
@@ -581,15 +566,42 @@ protected:
 #undef NIX_VALUE_STORAGE_GET_IMPL
 #undef NIX_VALUE_STORAGE_FOR_EACH_FIELD
 
+    ValueStorage() = default;
+
+    /**
+     * Initialize a value from a payload, e.g. `NixInt` or `Lambda`.
+     */
+    template<detail::ValuePayload T>
+    explicit ValueStorage(T payload) noexcept
+    {
+        setStorage(payload);
+    }
+
     /** Get internal type currently occupying the storage. */
     InternalType getInternalType() const noexcept
     {
         return internalType;
     }
 
-    static bool isAtomic()
+public:
+
+    /* See the bit-packed implementation below for documentation.
+       This storage doesn't support multithreaded evaluation, so these
+       don't need to be atomic. */
+
+    bool isFinished() const noexcept
     {
-        return false;
+        return nix::isFinished(internalType);
+    }
+
+    bool isBlackhole() const noexcept
+    {
+        return internalType == tPending || internalType == tAwaited;
+    }
+
+    bool isValid() const noexcept
+    {
+        return internalType != tUninitialized;
     }
 };
 
@@ -623,16 +635,90 @@ class alignas(16)
     };
 
     using PackedPointer = typename PackedPointerTypeStruct<ptrSize>::type;
-    using Payload = std::array<PackedPointer, 2>;
-#if defined(__x86_64__) && defined(__SSE2__)
-    __m128i payloadWords;
-#else
-    Payload payloadWords = {};
-#endif
 
-    static constexpr int discriminatorBits = 3;
+    /**
+     * For multithreaded evaluation, we have to make sure that thunks/apps
+     * (the only mutable types of values) are updated in a safe way. A
+     * value can have the following states (see `force()`):
+     *
+     * * "thunk"/"app". When forced, this value transitions to
+     *   "pending". The current thread will evaluate the
+     *   thunk/app. When done, it will override the value with the
+     *   result. If the value is at that point in the "awaited" state,
+     *   the thread will wake up any waiting threads.
+     *
+     * * "pending". This means it's currently being evaluated. If
+     *   another thread forces this value, it transitions to "awaited"
+     *   and the thread will wait for the value to be updated (see
+     *   `waitOnThunk()`).
+     *
+     * * "awaited". Like pending, only it means that there already are
+     *   one or more threads waiting for this thunk.
+     *
+     * To ensure race-free access, the non-atomic word `p1` must
+     * always be updated before `p0`. Writes to `p0` that may be
+     * observed by other threads use *release* semantics (so that `p1`
+     * and any referenced values become visible to threads that read
+     * `p0`), and reads from `p0` that may race with such writes use
+     * *acquire* semantics.
+     *
+     * However, `p0` is not a `std::atomic`. Atomic accesses go
+     * through `p0Atomic()`, which is only used where values are
+     * forced and updated (`force()`, `finish()`, `waitOnThunk()`) and
+     * in the predicates that may be applied to values that other
+     * threads may be forcing (`isFinished()` etc.). All other
+     * reads are plain reads. These are only allowed if no other thread
+     * can modify the value concurrently, i.e. if the value is
+     * finished and the current thread has observed that using an
+     * acquire load (e.g. in `force()` or `isFinished()`), or if
+     * the value is owned by the current thread. A finished value is
+     * immutable, so plain reads are safe and allow the compiler to
+     * optimize them (e.g. to eliminate redundant loads after
+     * `force()`).
+     *
+     * Note: at some point, we may want to switch to 128-bit atomics
+     * so that `p0` and `p1` can be updated together
+     * atomically. However, 128-bit atomics are a bit problematic at
+     * present on x86_64 (see
+     * e.g. https://ibraheem.ca/posts/128-bit-atomics/).
+     */
+    alignas(std::atomic_ref<PackedPointer>::required_alignment) PackedPointer p0{0};
+
+    std::atomic_ref<PackedPointer> p0Atomic() const noexcept
+    {
+        return std::atomic_ref<PackedPointer>(const_cast<PackedPointer &>(p0));
+    }
+
+    PackedPointer p1{0};
+
+    /**
+     * `p1` of a thunk is read speculatively (`force()`,
+     * `isTrivial()`) while another thread may be finishing the
+     * value. Those reads and every store to `p1` are atomic
+     * accesses. The other reads stay plain: they follow an acquire
+     * load of `p0` that saw a finished value, and a finished value's
+     * `p1` is not written again. (This includes `getInternalType()`,
+     * which may only be used on values that no other thread is
+     * modifying; see the note on `p0` above.)
+     *
+     * `finish()` stores `p1` with release, so a reader that loads the
+     * new `p1` with acquire also sees the pending `p0` that the
+     * forcing thread wrote before it. `isTrivial()` depends on this.
+     */
+    [[gnu::always_inline]] void storeP1(PackedPointer v, std::memory_order order = std::memory_order_relaxed) noexcept
+    {
+        std::atomic_ref(p1).store(v, order);
+    }
+
+    [[gnu::always_inline]] PackedPointer
+    loadP1Speculative(std::memory_order order = std::memory_order_relaxed) const noexcept
+    {
+        return std::atomic_ref(const_cast<PackedPointer &>(p1)).load(order);
+    }
+
     static constexpr PackedPointer discriminatorMask = (PackedPointer(1) << discriminatorBits) - 1;
 
+    // FIXME: move/update
     /**
      * The value is stored as a pair of 8-byte double words. All pointers are assumed
      * to be 8-byte aligned. This gives us at most 6 bits of discriminator bits
@@ -662,63 +748,6 @@ class alignas(16)
      * The primary discriminator with value 0 is reserved for uninitialized Values,
      * which are useful for diagnostics in C bindings.
      */
-    enum PrimaryDiscriminator : int {
-        pdUninitialized = 0,
-        pdSingleDWord, //< layout: Single/zero field payload
-        /* The order of these enumerations must be the same as in InternalType. */
-        pdListN, //< layout: Single untaggable field.
-        pdString,
-        pdPath,
-        pdPairOfPointers, //< layout: Pair of pointers payload
-    };
-
-#if defined(__x86_64__) && defined(__SSE2__)
-    /* Why do we even bother with hand-rolling these arch-specific intrinsics
-     * and don't use libatomic directly for 16 byte atomics? Here's why:
-     *  - https://gcc.gnu.org/legacy-ml/gcc/2018-02/msg00224.html
-     *  - https://gcc.gnu.org/bugzilla/show_bug.cgi?id=84563
-     *
-     * Basically, we don't really ever want to go through libatomic. As is
-     * so happens on x86_64 with AVX, MOVDQA/MOVAPS instructions (16-byte aligned
-     * 128-bit loads and stores) are atomic [^]. Note that
-     * these instructions are not part of AVX but rather SSE2, which is x86_64-v1.
-     * They are just not guaranteed to be atomic without AVX.
-     *
-     * For more details see:
-     *  - [^] Intel® 64 and IA-32 Architectures Software Developer’s Manual (10.1.1 Guaranteed Atomic Operations).
-     *  - https://patchwork.sourceware.org/project/gcc/patch/YhxkfzGEEQ9KHbBC@tucnak/
-     *  - https://ibraheem.ca/posts/128-bit-atomics/
-     *  - https://rigtorp.se/isatomic/
-     */
-    [[gnu::always_inline]]
-    void updatePayload(Payload payload) noexcept
-    {
-        /* This intrinsic corresponds to MOVAPS. Note that Value (and thus the first member
-           payloadWords) is 16 bytes aligned. */
-        _mm_store_si128(&payloadWords, std::bit_cast<__m128i>(payload));
-    }
-
-    [[gnu::always_inline]]
-    Payload loadPayload() const noexcept
-    {
-        /* This intrinsic corresponds to MOVDQA. Note that Value (and thus the first member
-           payloadWords) is 16 bytes aligned. */
-        __m128i res = _mm_load_si128(&payloadWords);
-        return std::bit_cast<Payload>(res);
-    }
-#else
-    [[gnu::always_inline]]
-    void updatePayload(Payload payload) noexcept
-    {
-        payloadWords = payload;
-    }
-
-    [[gnu::always_inline]]
-    Payload loadPayload() const noexcept
-    {
-        return payloadWords;
-    }
-#endif
 
     template<typename T>
         requires std::is_pointer_v<T>
@@ -727,267 +756,431 @@ class alignas(16)
         return std::bit_cast<T>(val & ~discriminatorMask);
     }
 
-    PrimaryDiscriminator getPrimaryDiscriminator(PackedPointer firstDWord) const noexcept
+    PrimaryDiscriminator getPrimaryDiscriminator() const noexcept
     {
-        return static_cast<PrimaryDiscriminator>(firstDWord & discriminatorMask);
+        return static_cast<PrimaryDiscriminator>(p0 & discriminatorMask);
     }
+
+public:
+
+    /**
+     * Whether this value is in weak head normal form, i.e. not
+     * uninitialized, a thunk or a thunk that is being evaluated.
+     *
+     * Unlike most other accessors, this is safe to call on a value
+     * that another thread may be forcing, since it only does an
+     * acquire load of `p0`. If it returns `true`, the value is
+     * immutable and its contents are visible to the current thread,
+     * so the other accessors can be used afterwards.
+     */
+    bool isFinished() const noexcept
+    {
+        auto p0_ = p0Atomic().load(std::memory_order_acquire);
+        auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+        // Note: uninitialized values have a zero first byte.
+        return (p0_ & 0xff) != 0 && pd != pdThunk && pd != pdPending && pd != pdAwaited;
+    }
+
+    /**
+     * Whether this value is currently being evaluated (i.e. is
+     * pending or awaited). This is safe to call on a value that
+     * another thread may be forcing.
+     */
+    bool isBlackhole() const noexcept
+    {
+        auto pd = static_cast<PrimaryDiscriminator>(p0Atomic().load(std::memory_order_relaxed) & discriminatorMask);
+        return pd == pdPending || pd == pdAwaited;
+    }
+
+    /**
+     * A value becomes valid when it is initialized. We don't use this
+     * in the evaluator; only in the bindings, where the slight extra
+     * cost is warranted because of inexperienced callers. This is safe
+     * to call on a value that another thread may be forcing.
+     */
+    bool isValid() const noexcept
+    {
+        return (p0Atomic().load(std::memory_order_relaxed) & 0xff) != tUninitialized;
+    }
+
+private:
 
     static void assertAligned(PackedPointer val) noexcept
     {
         assert((val & discriminatorMask) == 0 && "Pointer is not 8 bytes aligned");
     }
 
-    template<InternalType type>
-    void setSingleDWordPayload(PackedPointer untaggedVal) noexcept
+    void finish(PackedPointer p0_, PackedPointer p1_)
     {
-        Payload payload;
-        /* There's plenty of free upper bits in the first dword, which is
-           used only for the discriminator. */
-        payload[0] = static_cast<int>(pdSingleDWord) | (static_cast<int>(type) << discriminatorBits);
-        payload[1] = untaggedVal;
-        updatePayload(payload);
+        // Note: p1 *must* be updated before p0.
+        storeP1(p1_, std::memory_order_release);
+        p0_ = p0Atomic().exchange(p0_, std::memory_order_release);
+
+        auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+        if (pd == pdPending)
+            // Nothing to do; no thread is waiting on this thunk.
+            ;
+        else if (pd == pdAwaited)
+            // Slow path: wake up the threads that are waiting on this
+            // thunk.
+            notifyWaiters();
+        else if (pd == pdThunk)
+            unreachable();
+    }
+
+    /**
+     * The representation of a value, i.e. the contents of `p0` and
+     * `p1`. The `encode*()` functions below compute this for a
+     * payload without writing it anywhere, so that it can be used
+     * both to update an existing value (see `setStorage()`) and to
+     * initialize a new one (see the constructors).
+     */
+    struct Words
+    {
+        PackedPointer p0, p1;
+    };
+
+    template<InternalType type>
+    static Words encodeSingleDWord(PackedPointer untaggedVal) noexcept
+    {
+        /* There's plenty of free upper bits in the first byte, which
+           is used only for the discriminator. */
+        return {static_cast<uint8_t>(type), untaggedVal};
     }
 
     template<PrimaryDiscriminator discriminator, typename T, typename U>
-    void setUntaggablePayload(T * firstPtrField, U untaggableField) noexcept
+    static Words encodeUntaggable(T * firstPtrField, U untaggableField) noexcept
     {
-        Payload payload;
         static_assert(discriminator >= pdListN && discriminator <= pdPath);
         auto firstFieldPayload = std::bit_cast<PackedPointer>(firstPtrField);
         assertAligned(firstFieldPayload);
-        payload[0] = static_cast<int>(discriminator) | firstFieldPayload;
-        payload[1] = std::bit_cast<PackedPointer>(untaggableField);
-        updatePayload(payload);
+        return {static_cast<int>(discriminator) | firstFieldPayload, std::bit_cast<PackedPointer>(untaggableField)};
     }
 
     template<InternalType type, typename T, typename U>
-    void setPairOfPointersPayload(T * firstPtrField, U * secondPtrField) noexcept
+    static Words encodePairOfPointers(T * firstPtrField, U * secondPtrField) noexcept
     {
-        Payload payload;
-        static_assert(type >= tFirstPairOfPointers && type <= tLastPairOfPointers);
-        {
-            auto firstFieldPayload = std::bit_cast<PackedPointer>(firstPtrField);
-            assertAligned(firstFieldPayload);
-            payload[0] = static_cast<int>(pdPairOfPointers) | firstFieldPayload;
-        }
-        {
-            auto secondFieldPayload = std::bit_cast<PackedPointer>(secondPtrField);
-            assertAligned(secondFieldPayload);
-            payload[1] = (type - tFirstPairOfPointers) | secondFieldPayload;
-        }
-        updatePayload(payload);
+        static_assert(type >= tListSmall && type <= tLambda);
+        auto firstFieldPayload = std::bit_cast<PackedPointer>(firstPtrField);
+        assertAligned(firstFieldPayload);
+        auto secondFieldPayload = std::bit_cast<PackedPointer>(secondPtrField);
+        assertAligned(secondFieldPayload);
+        return {
+            static_cast<int>(pdPairOfPointers) | firstFieldPayload,
+            ((type - tListSmall) >> discriminatorBits) | secondFieldPayload};
+    }
+
+    template<InternalType type, typename T, typename U>
+    static Words encodeThunk(T * firstPtrField, U * secondPtrField) noexcept
+    {
+        static_assert(type >= tThunk && type <= tApp);
+        auto firstFieldPayload = std::bit_cast<PackedPointer>(firstPtrField);
+        assertAligned(firstFieldPayload);
+        auto secondFieldPayload = std::bit_cast<PackedPointer>(secondPtrField);
+        assertAligned(secondFieldPayload);
+        return {
+            static_cast<int>(pdThunk) | firstFieldPayload, ((type - tThunk) >> discriminatorBits) | secondFieldPayload};
     }
 
     template<typename T, typename U>
         requires std::is_pointer_v<T> && std::is_pointer_v<U>
     void getPairOfPointersPayload(T & firstPtrField, U & secondPtrField) const noexcept
     {
-        Payload payload = loadPayload();
-        firstPtrField = untagPointer<T>(payload[0]);
-        secondPtrField = untagPointer<U>(payload[1]);
+        firstPtrField = untagPointer<T>(p0);
+        secondPtrField = untagPointer<U>(p1);
     }
-
-public:
-    ValueStorage()
-    {
-        updatePayload({});
-    }
-
-    ValueStorage(const ValueStorage & other)
-    {
-        updatePayload(other.loadPayload());
-    }
-
-    ValueStorage & operator=(const ValueStorage & other)
-    {
-        updatePayload(other.loadPayload());
-        return *this;
-    }
-
-    ValueStorage(ValueStorage && other) noexcept
-    {
-        updatePayload(other.loadPayload());
-        other.updatePayload({}); // Zero out rhs
-    }
-
-    ValueStorage & operator=(ValueStorage && other) noexcept
-    {
-        updatePayload(other.loadPayload());
-        other.updatePayload({}); // Zero out rhs
-        return *this;
-    }
-
-    ~ValueStorage() noexcept {}
 
 protected:
-    static bool isAtomic();
-
     /** Get internal type currently occupying the storage. */
     InternalType getInternalType() const noexcept
     {
-        Payload payload = loadPayload();
-        switch (auto pd = getPrimaryDiscriminator(payload[0])) {
-        case pdUninitialized:
-            /* Discriminator value of zero is used to distinguish uninitialized values. */
-            return tUninitialized;
+        switch (auto pd = getPrimaryDiscriminator()) {
         case pdSingleDWord:
-            /* Payloads that only use up a single double word store the InternalType
-               in the upper bits of the first double word. */
-            return InternalType(payload[0] >> discriminatorBits);
+            /* Payloads that only use up a single double word store
+               the full InternalType in the first byte. */
+            return InternalType(p0 & 0xff);
+        case pdThunk:
+            return static_cast<InternalType>(tThunk + ((p1 & discriminatorMask) << discriminatorBits));
+        case pdPending:
+            return tPending;
+        case pdAwaited:
+            return tAwaited;
+        case pdPairOfPointers:
+            return static_cast<InternalType>(tListSmall + ((p1 & discriminatorMask) << discriminatorBits));
         /* The order must match that of the enumerations defined in InternalType. */
         case pdListN:
         case pdString:
         case pdPath:
-            return static_cast<InternalType>(tFirstSingleUntaggable + (pd - pdListN));
-        case pdPairOfPointers:
-            return static_cast<InternalType>(tFirstPairOfPointers + (payload[1] & discriminatorMask));
+            return static_cast<InternalType>(tListN + (pd - pdListN));
         [[unlikely]] default:
             nixUnreachableWhenHardened();
         }
     }
 
-#define NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(TYPE, MEMBER_A, MEMBER_B)                                   \
-                                                                                                       \
-    void getStorage(TYPE & val) const noexcept                                                         \
-    {                                                                                                  \
-        getPairOfPointersPayload(val MEMBER_A, val MEMBER_B);                                          \
-    }                                                                                                  \
-                                                                                                       \
-    void setStorage(TYPE val) noexcept                                                                 \
-    {                                                                                                  \
-        setPairOfPointersPayload<detail::payloadTypeToInternalType<TYPE>>(val MEMBER_A, val MEMBER_B); \
+#define NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(TYPE, ENCODE, MEMBER_A, MEMBER_B)                \
+                                                                                            \
+    void getStorage(TYPE & val) const noexcept                                              \
+    {                                                                                       \
+        getPairOfPointersPayload(val MEMBER_A, val MEMBER_B);                               \
+    }                                                                                       \
+                                                                                            \
+    static Words encode(TYPE val) noexcept                                                  \
+    {                                                                                       \
+        return ENCODE<detail::payloadTypeToInternalType<TYPE>>(val MEMBER_A, val MEMBER_B); \
     }
 
-    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(SmallList, [0], [1])
-    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(PrimOpApplicationThunk, .left, .right)
-    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(FunctionApplicationThunk, .left, .right)
-    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(ClosureThunk, .env, .expr)
-    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(Lambda, .env, .fun)
+    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(SmallList, encodePairOfPointers, [0], [1])
+    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(PrimOpApp, encodePairOfPointers, .left, .right)
+    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(Lambda, encodePairOfPointers, .env, .fun)
+    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(App, encodeThunk, .left, .right)
+    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(Thunk, encodeThunk, .env, .expr)
 
 #undef NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS
 
     void getStorage(NixInt & integer) const noexcept
     {
-        Payload payload = loadPayload();
         /* PackedPointerType -> int64_t here is well-formed, since the standard requires
            this conversion to follow 2's complement rules. This is just a no-op. */
-        integer = NixInt(payload[1]);
+        integer = NixInt(p1);
     }
 
     void getStorage(bool & boolean) const noexcept
     {
-        Payload payload = loadPayload();
-        boolean = payload[1];
+        boolean = p1;
     }
 
     void getStorage(Null & null) const noexcept {}
 
     void getStorage(NixFloat & fpoint) const noexcept
     {
-        Payload payload = loadPayload();
-        fpoint = std::bit_cast<NixFloat>(payload[1]);
+        fpoint = std::bit_cast<NixFloat>(p1);
     }
 
     void getStorage(ExternalValueBase *& external) const noexcept
     {
-        Payload payload = loadPayload();
-        external = std::bit_cast<ExternalValueBase *>(payload[1]);
+        external = std::bit_cast<ExternalValueBase *>(p1);
     }
 
     void getStorage(PrimOp *& primOp) const noexcept
     {
-        Payload payload = loadPayload();
-        primOp = std::bit_cast<PrimOp *>(payload[1]);
+        primOp = std::bit_cast<PrimOp *>(p1);
     }
 
     void getStorage(Bindings *& attrs) const noexcept
     {
-        Payload payload = loadPayload();
-        attrs = std::bit_cast<Bindings *>(payload[1]);
+        attrs = std::bit_cast<Bindings *>(p1);
     }
 
     void getStorage(List & list) const noexcept
     {
-        Payload payload = loadPayload();
-        list.elems = untagPointer<decltype(list.elems)>(payload[0]);
-        list.size = payload[1];
+        list.elems = untagPointer<decltype(list.elems)>(p0);
+        list.size = p1;
     }
 
     void getStorage(StringWithContext & string) const noexcept
     {
-        Payload payload = loadPayload();
-        string.context = untagPointer<decltype(string.context)>(payload[0]);
-        string.str = std::bit_cast<const StringData *>(payload[1]);
+        string.context = untagPointer<decltype(string.context)>(p0);
+        string.str = std::bit_cast<const StringData *>(p1);
     }
 
     void getStorage(Path & path) const noexcept
     {
-        Payload payload = loadPayload();
-        path.accessor = untagPointer<decltype(path.accessor)>(payload[0]);
-        path.path = std::bit_cast<const StringData *>(payload[1]);
+        path.accessor = untagPointer<decltype(path.accessor)>(p0);
+        path.path = std::bit_cast<const StringData *>(p1);
     }
 
     void getStorage(Failed *& failed) const noexcept
     {
-        Payload payload = loadPayload();
-        failed = std::bit_cast<Failed *>(payload[1]);
+        failed = std::bit_cast<Failed *>(p1);
     }
 
-    void setStorage(NixInt integer) noexcept
+    static Words encode(NixInt integer) noexcept
     {
-        setSingleDWordPayload<tInt>(integer.value);
+        return encodeSingleDWord<tInt>(integer.value);
     }
 
-    void setStorage(bool boolean) noexcept
+    static Words encode(bool boolean) noexcept
     {
-        setSingleDWordPayload<tBool>(boolean);
+        return encodeSingleDWord<tBool>(boolean);
     }
 
-    void setStorage(Null path) noexcept
+    static Words encode(Null null) noexcept
     {
-        setSingleDWordPayload<tNull>(0);
+        return encodeSingleDWord<tNull>(0);
     }
 
-    void setStorage(NixFloat fpoint) noexcept
+    static Words encode(NixFloat fpoint) noexcept
     {
-        setSingleDWordPayload<tFloat>(std::bit_cast<PackedPointer>(fpoint));
+        return encodeSingleDWord<tFloat>(std::bit_cast<PackedPointer>(fpoint));
     }
 
-    void setStorage(ExternalValueBase * external) noexcept
+    static Words encode(ExternalValueBase * external) noexcept
     {
-        setSingleDWordPayload<tExternal>(std::bit_cast<PackedPointer>(external));
+        return encodeSingleDWord<tExternal>(std::bit_cast<PackedPointer>(external));
     }
 
-    void setStorage(PrimOp * primOp) noexcept
+    static Words encode(PrimOp * primOp) noexcept
     {
-        setSingleDWordPayload<tPrimOp>(std::bit_cast<PackedPointer>(primOp));
+        return encodeSingleDWord<tPrimOp>(std::bit_cast<PackedPointer>(primOp));
     }
 
-    void setStorage(Bindings * bindings) noexcept
+    static Words encode(Bindings * bindings) noexcept
     {
-        setSingleDWordPayload<tAttrs>(std::bit_cast<PackedPointer>(bindings));
+        return encodeSingleDWord<tAttrs>(std::bit_cast<PackedPointer>(bindings));
     }
 
-    void setStorage(List list) noexcept
+    static Words encode(List list) noexcept
     {
-        setUntaggablePayload<pdListN>(list.elems, list.size);
+        return encodeUntaggable<pdListN>(list.elems, list.size);
     }
 
-    void setStorage(StringWithContext string) noexcept
+    static Words encode(StringWithContext string) noexcept
     {
-        setUntaggablePayload<pdString>(string.context, string.str);
+        return encodeUntaggable<pdString>(string.context, string.str);
     }
 
-    void setStorage(Path path) noexcept
+    static Words encode(Path path) noexcept
     {
-        setUntaggablePayload<pdPath>(path.accessor, path.path);
+        return encodeUntaggable<pdPath>(path.accessor, path.path);
     }
 
-    void setStorage(Failed * failed) noexcept
+    static Words encode(Failed * failed) noexcept
     {
-        setSingleDWordPayload<tFailed>(std::bit_cast<PackedPointer>(failed));
+        return encodeSingleDWord<tFailed>(std::bit_cast<PackedPointer>(failed));
     }
+
+    /**
+     * Update this value. Since it may be a pending or awaited thunk
+     * that other threads are looking at, this uses an atomic
+     * operation. To initialize a new value, use a constructor
+     * instead.
+     */
+    template<detail::ValuePayload T>
+    void setStorage(T payload) noexcept
+    {
+        auto w = encode(payload);
+        if constexpr (std::same_as<T, Thunk> || std::same_as<T, App>) {
+            storeP1(w.p1);
+            // Note: awaited values can never become a thunk, so no need
+            // to check for waiters.
+            p0Atomic().store(w.p0, std::memory_order_release);
+        } else
+            finish(w.p0, w.p1);
+    }
+
+    /**
+     * Get the representation of a value for the purpose of copying
+     * it. It's not allowed to be a thunk to avoid accidental work
+     * duplication. Since the value must be finished (typically
+     * because the caller has forced it), it's immutable, so we don't
+     * need atomic loads.
+     */
+    Words getFinished() const
+    {
+        auto p0_ = p0;
+        auto p1_ = p1;
+        auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+        if (pd == pdThunk || pd == pdPending || pd == pdAwaited)
+            unreachable();
+        return {p0_, p1_};
+    }
+
+    /* Note: the constructors below don't use atomic operations to
+       initialize the value, unlike `setStorage()` and `operator =`.
+       This is safe because an object under construction is not
+       visible to other threads. It only becomes visible when a
+       pointer to it is published, e.g. by storing it in an
+       environment, attribute set or list that is reachable from a
+       value that is then updated using `finish()`, whose *release*
+       store also makes the contents of this value visible. */
+
+    explicit ValueStorage(Words w) noexcept
+        : p0(w.p0)
+        , p1(w.p1)
+    {
+    }
+
+    ValueStorage() {}
+
+    /**
+     * Initialize a value from a payload, e.g. `NixInt` or `Lambda`.
+     */
+    template<detail::ValuePayload T>
+    explicit ValueStorage(T payload) noexcept
+        : ValueStorage(encode(payload))
+    {
+    }
+
+    /**
+     * Initialize a value as a copy of `v`, which is not allowed to
+     * be a thunk.
+     */
+    ValueStorage(const ValueStorage & v)
+        : ValueStorage(v.getFinished())
+    {
+    }
+
+    /**
+     * Copy a value. This is not allowed to be a thunk to avoid
+     * accidental work duplication.
+     */
+    ValueStorage & operator=(const ValueStorage & v)
+    {
+        auto w = v.getFinished();
+        finish(w.p0, w.p1);
+        return *this;
+    }
+
+public:
+
+    /**
+     * Check whether forcing this value requires a trivial amount of
+     * computation. A value is trivial if it's finished or if it's a
+     * thunk whose expression is an attrset with no dynamic
+     * attributes, a lambda or a list. Note that it's up to the caller
+     * to check whether the members of those attrsets or lists must be
+     * trivial.
+     */
+    bool isTrivial() const;
+
+    inline void reset()
+    {
+        storeP1(0);
+        p0Atomic().store(0, std::memory_order_relaxed);
+    }
+
+    /// Only used for testing.
+    inline void mkBlackhole()
+    {
+        p0Atomic().store(pdPending, std::memory_order_relaxed);
+    }
+
+    void force(EvalState & state, PosIdx pos);
+
+private:
+
+    /**
+     * Given a thunk that was observed to be in the pending or awaited
+     * state, wait for it to finish. Returns the first word of the
+     * value.
+     */
+    PackedPointer waitOnThunk(EvalState & state, PackedPointer p0);
+
+    /**
+     * Wake up any threads that are waiting on this value.
+     */
+    void notifyWaiters();
 };
+
+template<>
+void ValueStorage<sizeof(void *)>::notifyWaiters();
+
+template<>
+ValueStorage<sizeof(void *)>::PackedPointer
+ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer p0);
+
+template<>
+bool ValueStorage<sizeof(void *)>::isTrivial() const;
 
 /**
  * View into a list of Value * that is itself immutable.
@@ -1172,6 +1365,22 @@ public:
 
 static_assert(std::random_access_iterator<ListView::iterator>);
 
+/**
+ * A Nix value.
+ *
+ * Note on thread safety: with parallel evaluation, a thunk may be
+ * forced (and then overwritten with its result) by another thread at
+ * any time. Therefore most accessors (e.g. `type()`, `attrs()` or
+ * `integer()`) may only be used if no other thread can modify the
+ * value concurrently, i.e. if the current thread has forced the value
+ * (e.g. using `EvalState::forceValue()`) or has otherwise observed it
+ * to be finished using `isFinished()`, or if the value has been
+ * created by the current thread and not yet shared. These accessors
+ * don't use atomic operations. To inspect a value that may not have
+ * been forced and that may be shared with other threads, use
+ * `isFinished()`, `isBlackhole()`, `peekType()` or `isValid()`, which
+ * are safe in that case.
+ */
 struct Value : public ValueStorage<sizeof(void *)>
 {
     friend std::string showType(const Value & v);
@@ -1221,7 +1430,83 @@ private:
         return out;
     }
 
+    static Value fromListBuilder(const ListBuilder & builder) noexcept
+    {
+        switch (builder.size) {
+        case 0:
+            return Value(List{.size = 0, .elems = nullptr});
+        case 1:
+            return Value(SmallList{builder.inlineElems[0], nullptr});
+        case 2:
+            return Value(SmallList{builder.inlineElems[0], builder.inlineElems[1]});
+        default:
+            return Value(List{.size = builder.size, .elems = builder.elems});
+        }
+    }
+
 public:
+
+    /* Constructors. Unlike the `mk*()` methods, which update a value
+       that may be a thunk that other threads are waiting for, these
+       initialize a new value and therefore don't need any atomic
+       operations. They're typically used via `allocValue()`,
+       e.g. `state.allocValue(NixInt(123))`. */
+
+    /**
+     * Create an uninitialized value.
+     */
+    Value() = default;
+
+    /**
+     * Create a value from a payload such as `NixInt`, `bool`, `Null`,
+     * `Bindings *`, `Lambda` or `Thunk` (see
+     * `NIX_VALUE_STORAGE_FOR_EACH_FIELD` for the full list). The
+     * argument must have exactly that type, e.g. `Value(NixInt(1))`
+     * rather than `Value(1)`.
+     */
+    template<detail::ValuePayload T>
+    explicit Value(T payload) noexcept
+        : ValueStorage(payload)
+    {
+    }
+
+    /**
+     * Create a list value. Like `mkList()`.
+     */
+    explicit Value(const ListBuilder & builder) noexcept
+        : Value(fromListBuilder(builder))
+    {
+    }
+
+    /**
+     * Create an attribute set value. Like `mkAttrs()`, this calls
+     * `bindings.finish()`.
+     */
+    explicit Value(BindingsBuilder & bindings);
+
+    /**
+     * Create a string value without context. Like `mkString()`.
+     */
+    Value(std::string_view s, EvalMemory & mem);
+
+    /**
+     * Create a string value with context. Like `mkString()`.
+     */
+    Value(std::string_view s, const NixStringContext & context, EvalMemory & mem);
+
+    /**
+     * Create a string value that refers to `s`. Like
+     * `mkStringNoCopy()`.
+     */
+    explicit Value(const StringData & s, const StringWithContext::Context * context = nullptr) noexcept
+        : Value(StringWithContext{.str = &s, .context = context})
+    {
+    }
+
+    /**
+     * Create a path value. Like `mkPath()`.
+     */
+    Value(const SourcePath & path, EvalMemory & mem);
 
     /**
      * Never modify the backing `Value` object!
@@ -1234,18 +1519,17 @@ public:
     // These should be removed eventually, by putting the functionality that's
     // needed by callers into methods of this type
 
-    // type() == nThunk
+    // FIXME: this is racy if another thread may be forcing this value.
     inline bool isThunk() const
     {
         return isa<tThunk>();
     }
 
+    // FIXME: this is racy if another thread may be forcing this value.
     inline bool isApp() const
     {
         return isa<tApp>();
     }
-
-    inline bool isBlackhole() const;
 
     // type() == nFunction
     inline bool isLambda() const
@@ -1270,18 +1554,17 @@ public:
 
     /**
      * Returns the normal type of a Value. This only returns nThunk if
-     * the Value hasn't been forceValue'd
+     * the Value hasn't been forceValue'd.
      *
-     * @param invalidIsThunk Instead of UB an an invalid (probably
-     * 0, so uninitialized) internal type, return `nThunk`.
+     * This must not be called on a value that another thread may be
+     * forcing; use `peekType()` for that.
      */
-    template<bool invalidIsThunk = false>
     inline ValueType type() const
     {
         /* Explicit lookup table. switch() might compile down (and it does at least with GCC 14)
            to a jump table. Let's help the compiler a bit here. */
         static constexpr auto table = [] {
-            std::array<ValueType, tNumberOfInternalTypes> t{};
+            std::array<ValueType, 72> t{};
             t[tUninitialized] = nThunk;
             t[tInt] = nInt;
             t[tBool] = nBool;
@@ -1302,25 +1585,17 @@ public:
             return t;
         }();
 
-        auto it = getInternalType();
-        if (it == tUninitialized || it >= tNumberOfInternalTypes) [[unlikely]] {
-            if constexpr (invalidIsThunk)
-                return nThunk;
-            else
-                nixUnreachableWhenHardened();
-        }
-
-        return table[it];
+        return table[getInternalType()];
     }
 
     /**
-     * A value becomes valid when it is initialized. We don't use this
-     * in the evaluator; only in the bindings, where the slight extra
-     * cost is warranted because of inexperienced callers.
+     * Like `type()`, but safe to call on a value that is not forced
+     * and that another thread may be forcing. Returns `nThunk` if the
+     * value is not finished.
      */
-    inline bool isValid() const noexcept
+    inline ValueType peekType() const noexcept
     {
-        return !isa<tUninitialized>();
+        return isFinished() ? type() : nThunk;
     }
 
     inline void mkInt(NixInt::Inner n) noexcept
@@ -1366,7 +1641,7 @@ public:
         setStorage(a);
     }
 
-    Value & mkAttrs(BindingsBuilder & bindings);
+    void mkAttrs(BindingsBuilder & bindings);
 
     void mkList(const ListBuilder & builder) noexcept
     {
@@ -1388,12 +1663,12 @@ public:
 
     inline void mkThunk(Env * e, Expr * ex) noexcept
     {
-        setStorage(ClosureThunk{.env = e, .expr = ex});
+        setStorage(Thunk{.env = e, .expr = ex});
     }
 
     inline void mkApp(Value * l, Value * r) noexcept
     {
-        setStorage(FunctionApplicationThunk{.left = l, .right = r});
+        setStorage(App{.left = l, .right = r});
     }
 
     inline void mkLambda(Env * e, ExprLambda * f) noexcept
@@ -1401,13 +1676,11 @@ public:
         setStorage(Lambda{.env = e, .fun = f});
     }
 
-    inline void mkBlackhole();
-
     void mkPrimOp(PrimOp * p);
 
     inline void mkPrimOpApp(Value * l, Value * r) noexcept
     {
-        setStorage(PrimOpApplicationThunk{.left = l, .right = r});
+        setStorage(PrimOpApp{.left = l, .right = r});
     }
 
     /**
@@ -1425,9 +1698,9 @@ public:
         setStorage(n);
     }
 
-    inline void mkFailed(std::exception_ptr e, Value * recovery) noexcept
+    inline void mkFailed() noexcept
     {
-        setStorage(new Value::Failed(e, recovery));
+        setStorage(new Value::Failed{.ex = std::current_exception()});
     }
 
     bool isList() const noexcept
@@ -1446,13 +1719,6 @@ public:
     }
 
     PosIdx determinePos(const PosIdx pos) const;
-
-    /**
-     * Check whether forcing this value requires a trivial amount of
-     * computation. In particular, function applications are
-     * non-trivial.
-     */
-    bool isTrivial() const;
 
     SourcePath path() const
     {
@@ -1515,19 +1781,21 @@ public:
         return getStorage<Lambda>();
     }
 
-    ClosureThunk thunk() const noexcept
+    // FIXME: remove this since reading it is racy.
+    Thunk thunk() const noexcept
     {
-        return getStorage<ClosureThunk>();
+        return getStorage<Thunk>();
     }
 
-    PrimOpApplicationThunk primOpApp() const noexcept
+    PrimOpApp primOpApp() const noexcept
     {
-        return getStorage<PrimOpApplicationThunk>();
+        return getStorage<PrimOpApp>();
     }
 
-    FunctionApplicationThunk app() const noexcept
+    // FIXME: remove this since reading it is racy.
+    App app() const noexcept
     {
-        return getStorage<FunctionApplicationThunk>();
+        return getStorage<App>();
     }
 
     const char * pathStr() const noexcept
@@ -1545,43 +1813,13 @@ public:
         return getStorage<Path>().accessor;
     }
 
-    Failed & failed() const noexcept
+    Failed * failed() const noexcept
     {
-        auto p = getStorage<Failed *>();
-        assert(p);
-        return *p;
+        return getStorage<Failed *>();
     }
 };
 
-extern ExprBlackHole eBlackHole;
-
-bool Value::isBlackhole() const
-{
-    return isThunk() && thunk().expr == (Expr *) &eBlackHole;
-}
-
-void Value::mkBlackhole()
-{
-    mkThunk(nullptr, (Expr *) &eBlackHole);
-}
-
 typedef std::vector<Value *, traceable_allocator<Value *>> ValueVector;
-typedef boost::unordered_flat_map<
-    Symbol,
-    Value *,
-    std::hash<Symbol>,
-    std::equal_to<Symbol>,
-    traceable_allocator<std::pair<const Symbol, Value *>>>
-    ValueMap;
-typedef std::map<Symbol, ValueVector, std::less<Symbol>, traceable_allocator<std::pair<const Symbol, ValueVector>>>
-    ValueVectorMap;
-
-/**
- * A value allocated in traceable memory.
- */
-typedef std::shared_ptr<Value *> RootValue;
-
-RootValue allocRootValue(Value * v);
 
 void forceNoNullByte(std::string_view s, std::function<Pos()> = nullptr);
 } // namespace nix

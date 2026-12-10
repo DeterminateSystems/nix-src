@@ -5,6 +5,7 @@
 #include "nix/util/sync.hh"
 #include "nix/util/terminal.hh"
 
+#include <mutex>
 #include <thread>
 
 namespace nix {
@@ -15,7 +16,7 @@ void Cancelled::anchor() {}
 
 std::atomic<bool> unix::_isInterrupted = false;
 
-thread_local std::function<bool()> unix::interruptCheck;
+[[gnu::tls_model("initial-exec")]] thread_local std::function<bool()> unix::interruptCheck;
 
 void unix::_interrupted()
 {
@@ -29,11 +30,11 @@ void unix::_interrupted()
 
 //////////////////////////////////////////////////////////////////////
 
-/* We keep track of interrupt callbacks using integer tokens, so we can iterate
+/* We keep track of signal callbacks using integer tokens, so we can iterate
    safely without having to lock the data structure while executing arbitrary
    functions.
  */
-struct InterruptCallbacks
+struct SignalCallbacks
 {
     typedef int64_t Token;
 
@@ -41,21 +42,58 @@ struct InterruptCallbacks
        handler because of an erroneous double delete. */
     Token nextToken = 0;
 
-    /* Used as a list, see InterruptCallbacks comment. */
-    std::map<Token, fun<void()>> callbacks;
+    /* Each per-signal map is used as a list, see SignalCallbacks comment. */
+    std::map<SignalType, std::map<Token, fun<void()>>> callbacks;
 };
 
 InterruptCallback::~InterruptCallback() {}
 
 /* Required to avoid static initialization order fiasco. This allows global
    objects to safely register callbacks. */
-static Sync<InterruptCallbacks> & getInterruptCallbacks()
+static Sync<SignalCallbacks> & getSignalCallbacks()
 {
     /* Intentionally leak, according to the Construct On First Use Idiom.
        An alternative is to use the Nifty Counter Idiom, but
-       InterruptCallbacks' destructor is not very important. */
-    static Sync<InterruptCallbacks> * _interruptCallbacks = new Sync<InterruptCallbacks>();
-    return *_interruptCallbacks;
+       SignalCallbacks' destructor is not very important. */
+    static Sync<SignalCallbacks> * _signalCallbacks = new Sync<SignalCallbacks>();
+    return *_signalCallbacks;
+}
+
+/* Held while looking up and running a callback, and while deregistering
+   one, so that deregistration waits for running callbacks. This is
+   necessary because callbacks typically refer to objects that are
+   destroyed right after deregistration. */
+static std::mutex & getCallbackMutex()
+{
+    static std::mutex * callbackMutex = new std::mutex();
+    return *callbackMutex;
+}
+
+static void triggerSignalCallbacks(SignalType type)
+{
+    SignalCallbacks::Token i = 0;
+    while (true) {
+        std::lock_guard callbackLock(getCallbackMutex());
+        std::function<void()> callback;
+        {
+            auto signalCallbacks(getSignalCallbacks().lock());
+            auto it = signalCallbacks->callbacks.find(type);
+            if (it == signalCallbacks->callbacks.end())
+                break;
+            auto lb = it->second.lower_bound(i);
+            if (lb == it->second.end())
+                break;
+
+            callback = lb->second;
+            i = lb->first + 1;
+        }
+
+        try {
+            callback();
+        } catch (...) {
+            ignoreExceptionInDestructor();
+        }
+    }
 }
 
 static void signalHandlerThread(sigset_t set)
@@ -70,7 +108,35 @@ static void signalHandlerThread(sigset_t set)
 
         else if (signal == SIGWINCH) {
             updateWindowSize();
+            triggerSignalCallbacks(SignalType::Winch);
         }
+
+        else if (signal == SIGCONT) {
+            /* The terminal may have been resized while we were
+               stopped, and we won't have received SIGWINCH for it,
+               since the kernel only sends it to the foreground process
+               group. */
+            updateWindowSize();
+            triggerSignalCallbacks(SignalType::Cont);
+        }
+
+#ifndef __FreeBSD__
+        else if (signal == SIGTSTP) {
+            triggerSignalCallbacks(SignalType::Stop);
+            /* Since we consumed SIGTSTP via sigwait(), its default
+               action (stopping the process) no longer happens, so stop
+               ourselves explicitly. SIGSTOP cannot be blocked. On
+               resumption, SIGCONT is delivered via sigwait() as
+               usual.
+
+               FIXME: This races with the shell. The rest of the process
+               group stops right away, so the shell may already have
+               continued the job (e.g. a scripted `fg`) before we get
+               here. That SIGCONT doesn't cancel this SIGSTOP, so we stay
+               stopped. */
+            kill(getpid(), SIGSTOP);
+        }
+#endif
     }
 }
 
@@ -78,31 +144,44 @@ void unix::triggerInterrupt()
 {
     _isInterrupted = true;
 
-    {
-        InterruptCallbacks::Token i = 0;
-        while (true) {
-            std::function<void()> callback;
-            {
-                auto interruptCallbacks(getInterruptCallbacks().lock());
-                auto lb = interruptCallbacks->callbacks.lower_bound(i);
-                if (lb == interruptCallbacks->callbacks.end())
-                    break;
+    triggerSignalCallbacks(SignalType::Int);
+}
 
-                callback = lb->second;
-                i = lb->first + 1;
-            }
+void unix::suspend()
+{
+    Sync<bool> resumed{false};
+    std::condition_variable resumedCV;
 
-            try {
-                callback();
-            } catch (...) {
-                ignoreExceptionInDestructor();
-            }
-        }
-    }
+    auto contCallback = createSignalCallback(SignalType::Cont, [&]() {
+        *resumed.lock() = true;
+        resumedCV.notify_all();
+    });
+
+    /* Like the terminal, stop the entire process group, so that a
+       parent in the same group (such as a non-interactive shell running
+       us) is stopped as well. Otherwise the shell that started the job
+       wouldn't regain control.
+
+       Use SIGSTOP rather than SIGTSTP. The signal handler thread
+       consumes SIGTSTP and only then stops this process, so the other
+       processes in the group could be stopped and continued by the
+       shell before that happens, leaving us stopped. With SIGSTOP, the
+       kernel stops us, and a SIGCONT that arrives before we've stopped
+       cancels the stop. */
+    if (kill(0, SIGSTOP))
+        throw SysError("stopping the process group");
+
+    /* kill() may return before this process has stopped (e.g. if the
+       kernel delivered the signal to another thread), so wait for the
+       SIGCONT that resumes us. */
+    auto state(resumed.lock());
+    state.wait(resumedCV, [&]() { return *state; });
 }
 
 static sigset_t savedSignalMask;
 static bool savedSignalMaskIsSet = false;
+
+static std::optional<struct sigaction> savedSigxfszAction;
 
 void unix::saveSignalMask()
 {
@@ -125,8 +204,25 @@ void unix::startSignalHandlerThread()
     sigaddset(&set, SIGHUP);
     sigaddset(&set, SIGPIPE);
     sigaddset(&set, SIGWINCH);
+    sigaddset(&set, SIGCONT);
+#ifndef __FreeBSD__
+    /* Not on FreeBSD, where SIGTSTP doubles as NIX_SIG_MULTI_INT and is
+       delivered to specific threads using pthread_kill(). */
+    sigaddset(&set, SIGTSTP);
+#endif
     if (pthread_sigmask(SIG_BLOCK, &set, nullptr))
         throw SysError("blocking signals");
+
+    /* Ignore SIGXFSZ, so that a write that exceeds the file size limit
+       (RLIMIT_FSIZE) fails with EFBIG rather than killing the
+       process. */
+    struct sigaction act, oldAct;
+    sigemptyset(&act.sa_mask);
+    act.sa_flags = 0;
+    act.sa_handler = SIG_IGN;
+    if (sigaction(SIGXFSZ, &act, &oldAct))
+        throw SysError("ignoring SIGXFSZ");
+    savedSigxfszAction = oldAct;
 
     std::thread(signalHandlerThread, set).detach();
 }
@@ -149,6 +245,10 @@ void unix::restoreSignals()
 
     if (sigprocmask(SIG_SETMASK, &savedSignalMask, nullptr))
         throw SysError("restoring signals");
+
+    /* Ignored signals stay ignored across execve(). */
+    if (savedSigxfszAction && sigaction(SIGXFSZ, &*savedSigxfszAction, nullptr))
+        throw SysError("restoring SIGXFSZ");
 }
 
 namespace {
@@ -156,10 +256,12 @@ namespace {
 /* RAII helper to automatically deregister a callback. */
 struct InterruptCallbackImpl : InterruptCallback
 {
-    InterruptCallbacks::Token token;
+    SignalType type;
+    SignalCallbacks::Token token;
 
-    InterruptCallbackImpl(InterruptCallbacks::Token token)
-        : token(token)
+    InterruptCallbackImpl(SignalType type, SignalCallbacks::Token token)
+        : type(type)
+        , token(token)
     {
     }
 
@@ -170,19 +272,25 @@ struct InterruptCallbackImpl : InterruptCallback
 
     ~InterruptCallbackImpl() override
     {
-        auto interruptCallbacks(getInterruptCallbacks().lock());
-        interruptCallbacks->callbacks.erase(token);
+        std::lock_guard callbackLock(getCallbackMutex());
+        auto signalCallbacks(getSignalCallbacks().lock());
+        signalCallbacks->callbacks[type].erase(token);
     }
 };
 
 } // namespace
 
+std::unique_ptr<InterruptCallback> createSignalCallback(SignalType type, fun<void()> callback)
+{
+    auto signalCallbacks(getSignalCallbacks().lock());
+    auto token = signalCallbacks->nextToken++;
+    signalCallbacks->callbacks[type].emplace(token, callback);
+    return std::make_unique<InterruptCallbackImpl>(type, token);
+}
+
 std::unique_ptr<InterruptCallback> createInterruptCallback(fun<void()> callback)
 {
-    auto interruptCallbacks(getInterruptCallbacks().lock());
-    auto token = interruptCallbacks->nextToken++;
-    interruptCallbacks->callbacks.emplace(token, callback);
-    return std::make_unique<InterruptCallbackImpl>(token);
+    return createSignalCallback(SignalType::Int, std::move(callback));
 }
 
 } // namespace nix

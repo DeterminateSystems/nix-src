@@ -27,6 +27,8 @@
 #include "nix/fetchers/tarball.hh"
 #include "nix/fetchers/input-cache.hh"
 #include "nix/util/current-process.hh"
+#include "nix/store/async-path-writer.hh"
+#include "nix/expr/parallel-eval.hh"
 
 #include "parser-tab.hh"
 
@@ -48,6 +50,11 @@
 #include <nlohmann/json.hpp>
 #include <boost/container/small_vector.hpp>
 #include <boost/unordered/concurrent_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
+
+#ifndef _WIN32 // TODO use portable implementation
+#  include <sys/resource.h>
+#endif
 
 #include "nix/util/strings-inline.hh"
 
@@ -63,7 +70,7 @@ static char * allocString(size_t size)
     char * t;
     t = (char *) GC_MALLOC_ATOMIC(size);
     if (!t)
-        throw std::bad_alloc();
+        outOfMemory();
     return t;
 }
 
@@ -87,9 +94,7 @@ static const char * makeImmutableString(std::string_view s)
 
 StringData & StringData::alloc(EvalMemory & mem, size_t size)
 {
-    void * t = mem.allocBytes(sizeof(StringData) + size + 1);
-    if (!t)
-        throw std::bad_alloc();
+    void * t = mem.allocBytes<char, sizeof(StringData) + 1>(size);
     auto res = new (t) StringData(size);
     return *res;
 }
@@ -102,11 +107,6 @@ const StringData & StringData::make(EvalMemory & mem, std::string_view s)
     std::memcpy(&res.data_, s.data(), s.size());
     res.data_[s.size()] = '\0';
     return res;
-}
-
-RootValue allocRootValue(Value * v)
-{
-    return std::allocate_shared<Value *>(traceable_allocator<Value *>(), v);
 }
 
 // Pretty print types for assertion errors
@@ -167,6 +167,13 @@ std::string_view showType(ValueType type, bool withArticle)
 
 std::string showType(const Value & v)
 {
+    /* Note: `v` may not have been forced, and other threads may be
+       forcing it, so we can't look at the contents of thunks
+       (e.g. to distinguish between thunks and function
+       applications). */
+    if (!v.isFinished())
+        return v.isBlackhole() ? "a black hole" : "a thunk";
+
 // Allow selecting a subset of enum values
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch-enum"
@@ -179,10 +186,6 @@ std::string showType(const Value & v)
         return fmt("the partially applied built-in function '%s'", v.primOpAppPrimOp()->name);
     case tExternal:
         return v.external()->showType();
-    case tThunk:
-        return v.isBlackhole() ? "a black hole" : "a thunk";
-    case tApp:
-        return "a function application";
     default:
         return std::string(showType(v.type()));
     }
@@ -191,6 +194,12 @@ std::string showType(const Value & v)
 
 PosIdx Value::determinePos(const PosIdx pos) const
 {
+    /* This is often called on values that haven't been forced and
+       that other threads may be forcing, so check that it's safe to
+       look at the value. */
+    if (!isFinished())
+        return pos;
+
 // Allow selecting a subset of enum values
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wswitch-enum"
@@ -199,20 +208,48 @@ PosIdx Value::determinePos(const PosIdx pos) const
         return attrs()->pos;
     case tLambda:
         return lambda().fun->pos;
+#if 0
+    // FIXME: disabled because reading from an app is racy.
     case tApp:
         return app().left->determinePos(pos);
+#endif
     default:
         return pos;
     }
 #pragma GCC diagnostic pop
 }
 
-bool Value::isTrivial() const
+template<>
+bool ValueStorage<sizeof(void *)>::isTrivial() const
 {
-    return !isa<tApp, tPrimOpApp>()
-           && (!isa<tThunk>()
-               || (dynamic_cast<ExprAttrs *>(thunk().expr) && ((ExprAttrs *) thunk().expr)->dynamicAttrs->empty())
-               || dynamic_cast<ExprLambda *>(thunk().expr) || dynamic_cast<ExprList *>(thunk().expr));
+    auto p0_ = p0Atomic().load(std::memory_order_acquire);
+
+    auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+
+    if (pd == pdThunk) {
+        PackedPointer p1_ = loadP1Speculative(std::memory_order_acquire);
+
+        /* `p1` is only valid as a thunk payload if no other thread
+           has started forcing the thunk in the meantime, since
+           `finish()` overwrites `p1` before it updates `p0`. So check
+           that the value is still a thunk. */
+        if (p0Atomic().load(std::memory_order_acquire) != p0_)
+            /* The thunk is now pending, awaited or finished. */
+            return true;
+
+        bool isApp = p1_ & discriminatorMask;
+        if (isApp)
+            return false;
+        auto expr = untagPointer<Expr *>(p1_);
+        return (dynamic_cast<ExprAttrs *>(expr) && ((ExprAttrs *) expr)->dynamicAttrs->empty())
+               || dynamic_cast<ExprLambda *>(expr) || dynamic_cast<ExprList *>(expr);
+    }
+
+    else
+        /* Note: if the value is pending or awaited, we can't safely
+           inspect its expression, so treat it as trivial (i.e. the
+           caller will wait for the thread that is forcing it). */
+        return true;
 }
 
 static Symbol getName(const AttrName & name, EvalState & state, Env & env)
@@ -232,6 +269,23 @@ static constexpr size_t BASE_ENV_SIZE = 128;
 EvalMemory::EvalMemory()
 {
     assertGCInitialized();
+}
+
+[[gnu::tls_model("initial-exec")]] thread_local EvalState::EvalContext EvalState::evalContext;
+
+EvalState::Extension::~Extension() {}
+
+static Sync<std::vector<EvalState::ExtensionFactory>> & extensionFactories()
+{
+    static Sync<std::vector<EvalState::ExtensionFactory>> factories;
+    return factories;
+}
+
+size_t EvalState::registerExtension(ExtensionFactory factory)
+{
+    auto factories(extensionFactories().lock());
+    factories->push_back(factory);
+    return factories->size() - 1;
 }
 
 EvalState::EvalState(
@@ -276,8 +330,10 @@ EvalState::EvalState(
            instance if we're evaluating a file from the physical
            /nix/store while using a chroot store, and also for lazy
            mounted fetchTree. */
-        auto accessor = settings.pureEval ? storeFS.cast<SourceAccessor>()
-                                          : makeUnionSourceAccessor({getFSSourceAccessor(), storeFS});
+        auto accessor = settings.pureEval
+                            ? storeFS.cast<SourceAccessor>()
+                            : makeUnionSourceAccessor({getFSSourceAccessor(), storeFS}, storeFS.cast<SourceAccessor>());
+
         /* Cache positive lstat/readlink results to speed up resolveSymlinks. */
         accessor = makeCachingSourceAccessor(accessor);
 
@@ -308,11 +364,11 @@ EvalState::EvalState(
     , debugRepl(nullptr)
     , debugStop(false)
     , trylevel(0)
+    , asyncPathWriter(AsyncPathWriter::make(store))
     , importResolutionCache(make_ref<decltype(importResolutionCache)::element_type>())
     , fileEvalCache(make_ref<decltype(fileEvalCache)::element_type>())
     , positionToDocComment(make_ref<decltype(positionToDocComment)::element_type>())
     , lookupPathResolved(make_ref<decltype(lookupPathResolved)::element_type>())
-    , regexCache(makeRegexCache())
 #if NIX_USE_BOEHMGC
     , baseEnvP(std::allocate_shared<Env *>(traceable_allocator<Env *>(), &mem.allocEnv(BASE_ENV_SIZE)))
     , baseEnv(**baseEnvP)
@@ -320,6 +376,11 @@ EvalState::EvalState(
     , baseEnv(mem.allocEnv(BASE_ENV_SIZE))
 #endif
     , staticBaseEnv{std::make_shared<StaticEnv>(nullptr, nullptr)}
+    , countCalls(getEnv("NIX_COUNT_CALLS").value_or("0") != "0")
+    , primOpCalls(make_ref<decltype(primOpCalls)::element_type>())
+    , functionCalls(make_ref<decltype(functionCalls)::element_type>())
+    , attrSelects(make_ref<decltype(attrSelects)::element_type>())
+    , executor{make_ref<Executor>(settings)}
 {
 #ifndef _WIN32
     static std::once_flag stackSizeBumped;
@@ -334,8 +395,6 @@ EvalState::EvalState(
 
     corepkgsFS->setPathDisplay("<nix", ">");
     internalFS->setPathDisplay("«nix-internal»", "");
-
-    countCalls = getEnv("NIX_COUNT_CALLS").value_or("0") != "0";
 
     static_assert(sizeof(Env) <= 16, "environment must be <= 16 bytes");
 
@@ -367,6 +426,14 @@ EvalState::EvalState(
     );
 
     createBaseEnv(settings);
+
+    /* Create the extensions. This is done after creating the base
+       environment so that they can evaluate Nix code. Copy the
+       factories so we don't hold the lock while calling them. */
+    auto factories = *extensionFactories().lock();
+    extensions.reserve(factories.size());
+    for (auto & factory : factories)
+        extensions.push_back(factory(*this));
 
     /* Register function call tracer. */
     if (settings.traceFunctionCalls)
@@ -477,7 +544,8 @@ void EvalState::checkURI(const std::string & uri0)
 Value * EvalState::addConstant(const std::string & name, Value & v, Constant info)
 {
     Value * v2 = allocValue();
-    *v2 = v;
+    // Do a raw copy since `operator =` barfs on thunks.
+    memcpy((char *) v2, (char *) &v, sizeof(Value));
     addConstant(name, v2, info);
     return v2;
 }
@@ -493,8 +561,10 @@ void EvalState::addConstant(const std::string & name, Value * v, Constant info)
 
            We might know the type of a thunk in advance, so be allowed
            to just write it down in that case. */
-        if (auto gotType = v->type</*invalidIsThunk=*/true>(); gotType != nThunk)
-            assert(info.type == gotType);
+        if (v->isFinished()) {
+            if (auto gotType = v->type(); gotType != nThunk)
+                assert(info.type == gotType);
+        }
 
         /* Install value the base environment. */
         staticBaseEnv->vars.emplace_back(symbols.create(name), baseEnvDispl);
@@ -564,7 +634,7 @@ Value * EvalState::addPrimOp(PrimOp && primOp)
     v->mkPrimOp(new PrimOp(primOp));
 
     if (primOp.internal)
-        internalPrimOps.emplace(primOp.name, v);
+        internalPrimOps.emplace(primOp.name, RootValue(v));
     else {
         staticBaseEnv->vars.emplace_back(envName, baseEnvDispl);
         baseEnv.values[baseEnvDispl++] = v;
@@ -688,7 +758,7 @@ static void printStaticEnvBindings(const SymbolTable & st, const StaticEnv & se)
 // just for the current level of Env, not the whole chain.
 static void printWithBindings(const SymbolTable & st, const Env & env)
 {
-    if (!env.values[0]->isThunk()) {
+    if (env.values[0]->isFinished()) {
         std::cout << "with: ";
         std::cout << ANSI_MAGENTA;
         auto * bindings = env.values[0]->attrs();
@@ -742,14 +812,14 @@ void mapStaticEnvBindings(const SymbolTable & st, const StaticEnv & se, const En
     if (env.up && se.up) {
         mapStaticEnvBindings(st, *se.up, *env.up, vm);
 
-        if (se.isWith && !env.values[0]->isThunk()) {
+        if (se.isWith && env.values[0]->isFinished()) {
             // add 'with' bindings.
             for (auto & j : *env.values[0]->attrs())
-                vm.insert_or_assign(std::string(st[j.name]), j.value);
+                vm.insert_or_assign(std::string(st[j.name]), RootValue(j.value));
         } else {
             // iterate through staticenv bindings and add them.
             for (auto & i : se.vars)
-                vm.insert_or_assign(std::string(st[i.first]), env.values[i.second]);
+                vm.insert_or_assign(std::string(st[i.first]), RootValue(env.values[i.second]));
         }
     }
 }
@@ -869,13 +939,16 @@ void EvalState::addErrorTrace(Error & e, const PosIdx pos, const Args &... forma
     e.addTrace(positions[pos], HintFmt(formatArgs...));
 }
 
+/* This is kept out of line because its temporaries would otherwise be
+   part of the stack frame of its callers on every call, even when not
+   using the debugger. */
 template<typename... Args>
-static std::unique_ptr<DebugTraceStacker> makeDebugTraceStacker(
-    EvalState & state, Expr & expr, Env & env, std::variant<Pos, PosIdx> pos, const Args &... formatArgs)
+[[gnu::noinline, gnu::cold]]
+static std::unique_ptr<DebugTraceStacker>
+makeDebugTraceStacker(EvalState & state, Expr & expr, Env & env, PosIdx pos, const Args &... formatArgs)
 {
     return std::make_unique<DebugTraceStacker>(
-        state,
-        DebugTrace{.pos = std::move(pos), .expr = expr, .env = env, .hint = HintFmt(formatArgs...), .isError = false});
+        state, DebugTrace{.pos = pos, .expr = expr, .env = env, .hint = HintFmt(formatArgs...), .isError = false});
 }
 
 DebugTraceStacker::DebugTraceStacker(EvalState & evalState, DebugTrace t)
@@ -892,13 +965,28 @@ void Value::mkString(std::string_view s, EvalMemory & mem)
     mkStringNoCopy(StringData::make(mem, s));
 }
 
+Value::Value(std::string_view s, EvalMemory & mem)
+    : Value(StringData::make(mem, s))
+{
+}
+
+Value::Value(std::string_view s, const NixStringContext & context, EvalMemory & mem)
+    : Value(StringData::make(mem, s), Value::StringWithContext::Context::fromBuilder(context, mem))
+{
+}
+
+Value::Value(const SourcePath & path, EvalMemory & mem)
+    : Value(Path{.accessor = &*path.accessor, .path = &StringData::make(mem, path.path.abs())})
+{
+}
+
 Value::StringWithContext::Context *
 Value::StringWithContext::Context::fromBuilder(const NixStringContext & context, EvalMemory & mem)
 {
     if (context.empty())
         return nullptr;
 
-    auto ctx = new (mem.allocBytes(sizeof(Context) + context.size() * sizeof(value_type))) Context(context.size());
+    auto ctx = new (mem.allocBytes<value_type, sizeof(Context)>(context.size())) Context(context.size());
     std::ranges::transform(
         context, ctx->elems, [&](const NixStringContextElem & elt) { return &StringData::make(mem, elt.to_string()); });
     return ctx;
@@ -938,7 +1026,7 @@ void Value::mkPath(const SourcePath & path, EvalMemory & mem)
         forceAttrs(*env->values[0], fromWith->pos, "while evaluating the first subexpression of a with expression");
         if (auto j = env->values[0]->attrs()->get(var.name)) {
             if (countCalls) [[unlikely]]
-                attrSelects[j->pos]++;
+                incrAttrSelect(j->pos);
             return j->value;
         }
         if (!fromWith->parentWith) [[unlikely]]
@@ -954,7 +1042,7 @@ void Value::mkPath(const SourcePath & path, EvalMemory & mem)
 
 ListBuilder::ListBuilder(EvalMemory & mem, size_t size)
     : size(size)
-    , elems(size <= 2 ? inlineElems : (Value **) mem.allocBytes(size * sizeof(Value *)))
+    , elems(size <= 2 ? inlineElems : (Value **) mem.allocBytes<Value *>(size))
 {
 }
 
@@ -963,12 +1051,21 @@ Value * EvalState::getBool(bool b)
     return b ? &Value::vTrue : &Value::vFalse;
 }
 
-static Counter nrThunks;
+NIX_COUNTER(nrThunks);
 
 static inline void mkThunk(Value & v, Env & env, Expr * expr)
 {
     v.mkThunk(&env, expr);
     nrThunks++;
+}
+
+/**
+ * Allocate a thunk for `expr` in `env`.
+ */
+static inline Value * allocThunk(EvalState & state, Env & env, Expr * expr)
+{
+    nrThunks++;
+    return state.allocValue(Value::Thunk{.env = &env, .expr = expr});
 }
 
 void EvalState::mkThunk_(Value & v, Expr * expr)
@@ -981,7 +1078,16 @@ void EvalState::mkPos(Value & v, PosIdx p)
     auto origin = positions.originOf(p);
     if (auto path = std::get_if<SourcePath>(&origin)) {
         auto attrs = buildBindings(3);
-        attrs.alloc(s.file).mkString(path->path.abs(), mem);
+        auto storePath = store->maybeToStorePath(path->path);
+        if (path->accessor == rootFS && storePath)
+            // FIXME: only do this for virtual store paths?
+            attrs.alloc(
+                s.file,
+                path->path.abs(),
+                NixStringContext{NixStringContextElem::Path{.storePath = std::move(storePath->first)}},
+                mem);
+        else
+            attrs.alloc(s.file, path->path.abs(), mem);
         makePositionThunks(*this, p, attrs.alloc(s.line), attrs.alloc(s.column));
         v.mkAttrs(attrs);
     } else
@@ -1029,6 +1135,7 @@ std::string EvalState::mkSingleDerivedPathStringRaw(const SingleDerivedPath & p)
                 auto optStaticOutputPath = std::visit(
                     overloaded{
                         [&](const SingleDerivedPath::Opaque & o) {
+                            waitForPath(o.path);
                             auto drv = store->readDerivation(o.path);
                             auto i = drv.outputs.find(b.output);
                             if (i == drv.outputs.end())
@@ -1058,9 +1165,7 @@ void EvalState::mkSingleDerivedPathString(const SingleDerivedPath & p, Value & v
 
 Value * Expr::maybeThunk(EvalState & state, Env & env)
 {
-    Value * v = state.allocValue();
-    mkThunk(*v, env, this);
-    return v;
+    return allocThunk(state, env, this);
 }
 
 Value * ExprVar::maybeThunk(EvalState & state, Env & env)
@@ -1072,7 +1177,7 @@ Value * ExprVar::maybeThunk(EvalState & state, Env & env)
         state.nrAvoided++;
         return v;
     }
-    return Expr::maybeThunk(state, env);
+    [[gnu::musttail]] return Expr::maybeThunk(state, env);
 }
 
 Value * ExprString::maybeThunk(EvalState & state, Env & env)
@@ -1099,6 +1204,15 @@ Value * ExprPath::maybeThunk(EvalState & state, Env & env)
     return &v;
 }
 
+Value * ExprLambda::maybeThunk(EvalState & state, Env & env)
+{
+    /* A thunk for a lambda would hold the same environment and
+       expression as the lambda value that it evaluates to, so create
+       the latter right away. */
+    state.nrAvoided++;
+    return state.allocValue(Value::Lambda{.env = &env, .fun = this});
+}
+
 namespace {
 
 /**
@@ -1106,10 +1220,9 @@ namespace {
  * from a thunk, ensuring that every file is parsed/evaluated only
  * once (via the thunk stored in `EvalState::fileEvalCache`).
  */
-struct ExprParseFile : Expr, gc
+struct ExprParseFile : Expr
 {
-    // FIXME: make this a reference (see below).
-    SourcePath path;
+    SourcePath & path;
     bool mustBeTrivial;
 
     ExprParseFile(SourcePath & path, bool mustBeTrivial)
@@ -1155,28 +1268,27 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
         importResolutionCache->emplace(path, *resolvedPath);
     }
 
-    if (auto v2 = getConcurrent(*fileEvalCache, *resolvedPath)) {
-        forceValue(**v2, noPos);
-        v = **v2;
-        return;
+    {
+        Value * v2 = nullptr;
+        fileEvalCache->cvisit(*resolvedPath, [&](auto & i) { v2 = *i.second; });
+        if (v2) {
+            forceValue(*v2, noPos);
+            v = *v2;
+            return;
+        }
     }
 
     Value * vExpr;
-    // FIXME: put ExprParseFile on the stack instead of the heap once
-    // https://github.com/NixOS/nix/pull/13930 is merged. That will ensure
-    // the post-condition that `expr` is unreachable after
-    // `forceValue()` returns.
-    auto expr = new ExprParseFile{*resolvedPath, mustBeTrivial};
+    ExprParseFile expr{*resolvedPath, mustBeTrivial};
 
     fileEvalCache->try_emplace_and_cvisit(
         *resolvedPath,
-        nullptr,
+        RootValue(nullptr),
         [&](auto & i) {
-            vExpr = allocValue();
-            vExpr->mkThunk(&baseEnv, expr);
-            i.second = vExpr;
+            vExpr = allocValue(Value::Thunk{.env = &baseEnv, .expr = &expr});
+            *i.second = vExpr;
         },
-        [&](auto & i) { vExpr = i.second; });
+        [&](auto & i) { vExpr = *i.second; });
 
     forceValue(*vExpr, noPos);
 
@@ -1190,11 +1302,34 @@ void EvalState::resetFileCache()
     inputCache->clear();
     lookupPathResolved->clear();
     rootFS->invalidateCache();
+    for (auto & ext : extensions)
+        ext->resetFileCache();
 }
 
 void EvalState::eval(Expr * e, Value & v)
 {
     e->eval(*this, baseEnv, v);
+}
+
+/* The cold paths of EvalState::evalBool(). They are kept out of line
+   because their temporaries would otherwise be part of its stack frame
+   on every call. */
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void throwNotBool(EvalState & state, Value & v, Env & env, Expr & e, PosIdx pos)
+{
+    state
+        .error<TypeError>(
+            "expected a Boolean but found %1%: %2%", showType(v), ValuePrinter(state, v, errorPrintOptions))
+        .atPos(pos)
+        .withFrame(env, e)
+        .debugThrow();
+}
+
+[[gnu::noinline, gnu::cold]]
+static void addEvalTrace(EvalState & state, Error & e, PosIdx pos, std::string_view errorCtx)
+{
+    e.addTrace(state.positions[pos], errorCtx);
 }
 
 inline bool EvalState::evalBool(Env & env, Expr * e, const PosIdx pos, std::string_view errorCtx)
@@ -1203,14 +1338,10 @@ inline bool EvalState::evalBool(Env & env, Expr * e, const PosIdx pos, std::stri
         Value v;
         e->eval(*this, env, v);
         if (v.type() != nBool)
-            error<TypeError>(
-                "expected a Boolean but found %1%: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
-                .atPos(pos)
-                .withFrame(env, *e)
-                .debugThrow();
+            throwNotBool(*this, v, env, *e, pos);
         return v.boolean();
     } catch (Error & e) {
-        e.addTrace(positions[pos], errorCtx);
+        addEvalTrace(*this, e, pos, errorCtx);
         throw;
     }
 }
@@ -1269,34 +1400,42 @@ Env * ExprAttrs::buildInheritFromEnv(EvalState & state, Env & up)
 
 void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
 {
-    auto bindings = state.buildBindings(attrs->size() + dynamicAttrs->size());
     auto dynamicEnv = &env;
     bool sort = false;
+
+    /* For a `rec` set: the environment that contains its attributes,
+       and the attributes of its `__overrides` attribute, if any. */
+    Env * recEnv = nullptr;
+    const Bindings * overridesAttrs = nullptr;
+
+    /* Note: we don't know how many attributes the set will have until
+       the names of the dynamic attributes have been evaluated (since
+       those that evaluate to `null` are skipped), so the `Bindings`
+       is only allocated after that. This matters because Nixpkgs uses
+       `${if cond then "name" else null} = ...` a lot. */
 
     if (recursive) {
         /* Create a new environment that contains the attributes in
            this `rec'. */
-        Env & env2(state.mem.allocEnv(attrs->size()));
+        Env & env2(state.mem.allocEnv(defs.size()));
         env2.up = &env;
-        dynamicEnv = &env2;
+        dynamicEnv = recEnv = &env2;
         Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env2) : nullptr;
 
-        AttrDefs::iterator overrides = attrs->find(state.s.overrides);
-        bool hasOverrides = overrides != attrs->end();
+        auto overrides = findDef(state.s.overrides);
+        bool hasOverrides = overrides != nullptr;
 
         /* The recursive attributes are evaluated in the new
            environment, while the inherited attributes are evaluated
            in the original environment. */
         Displacement displ = 0;
-        for (auto & i : *attrs) {
+        for (auto & def : defs) {
             Value * vAttr;
-            if (hasOverrides && i.second.kind != AttrDef::Kind::Inherited) {
-                vAttr = state.allocValue();
-                mkThunk(*vAttr, *i.second.chooseByKind(&env2, &env, inheritEnv), i.second.e);
+            if (hasOverrides && def.kind != AttrDef::Kind::Inherited) {
+                vAttr = allocThunk(state, *def.chooseByKind(&env2, &env, inheritEnv), def.e);
             } else
-                vAttr = i.second.e->maybeThunk(state, *i.second.chooseByKind(&env2, &env, inheritEnv));
+                vAttr = def.e->maybeThunk(state, *def.chooseByKind(&env2, &env, inheritEnv));
             env2.values[displ++] = vAttr;
-            bindings.insert(i.first, vAttr, i.second.pos);
         }
 
         /* If the rec contains an attribute called `__overrides', then
@@ -1308,32 +1447,28 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
            been substituted into the bodies of the other attributes.
            Hence we need __overrides.) */
         if (hasOverrides) {
-            Value * vOverrides = (*bindings.bindings)[overrides->second.displ].value;
+            Value * vOverrides = env2.values[overrides->displ];
             state.forceAttrs(
                 *vOverrides,
                 [&]() { return vOverrides->determinePos(noPos); },
                 "while evaluating the `__overrides` attribute");
-            bindings.grow(state.buildBindings(bindings.capacity() + vOverrides->attrs()->size()));
-            for (auto & i : *vOverrides->attrs()) {
-                AttrDefs::iterator j = attrs->find(i.name);
-                if (j != attrs->end()) {
-                    (*bindings.bindings)[j->second.displ] = i;
-                    env2.values[j->second.displ] = i.value;
-                } else
-                    bindings.push_back(i);
-            }
-            sort = true;
+            overridesAttrs = vOverrides->attrs();
+            for (auto & i : *overridesAttrs)
+                if (auto j = findDef(i.name))
+                    env2.values[j->displ] = i.value;
         }
     }
 
-    else {
-        Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env) : nullptr;
-        for (auto & i : *attrs)
-            bindings.insert(
-                i.first, i.second.e->maybeThunk(state, *i.second.chooseByKind(&env, &env, inheritEnv)), i.second.pos);
-    }
+    /* Evaluate the names of the dynamic attributes. Dynamic attrs
+       apply *after* rec and __overrides. */
+    struct DynamicAttr
+    {
+        Symbol name;
+        const DynamicAttrDef * def;
+    };
 
-    /* Dynamic attrs apply *after* rec and __overrides. */
+    boost::container::small_vector<DynamicAttr, 8> dynamics;
+
     for (auto & i : *dynamicAttrs) {
         Value nameVal;
         i.nameExpr->eval(state, *dynamicEnv, nameVal);
@@ -1342,24 +1477,69 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
             continue;
         state.forceStringNoCtx(nameVal, i.pos, "while evaluating the name of a dynamic attribute");
         auto nameSym = state.symbols.create(nameVal.string_view());
-        if (sort)
-            // FIXME: inefficient
-            bindings.bindings->sort();
-        if (auto j = bindings.bindings->get(nameSym))
+
+        /* Check for duplicates here, rather than when inserting into
+           the `Bindings`, so that the error is thrown before the
+           names of later dynamic attributes are evaluated. */
+        auto prevPos = [&]() -> std::optional<PosIdx> {
+            if (overridesAttrs)
+                if (auto j = overridesAttrs->get(nameSym))
+                    return j->pos;
+            if (auto j = findDef(nameSym))
+                return j->pos;
+            for (auto & d : dynamics)
+                if (d.name == nameSym)
+                    return d.def->pos;
+            return std::nullopt;
+        }();
+        if (prevPos)
             state
                 .error<EvalError>(
-                    "dynamic attribute '%1%' already defined at %2%", state.symbols[nameSym], state.positions[j->pos])
+                    "dynamic attribute '%1%' already defined at %2%", state.symbols[nameSym], state.positions[*prevPos])
                 .atPos(i.pos)
                 .withFrame(env, *this)
                 .debugThrow();
 
-        i.valueExpr->setName(nameSym);
-        /* Keep sorted order so find can catch duplicates */
-        bindings.insert(nameSym, i.valueExpr->maybeThunk(state, *dynamicEnv), i.pos);
+        dynamics.push_back({nameSym, &i});
+    }
+
+    /* Now that we know the size of the set, build it. */
+    auto bindings = state.buildBindings(defs.size() + (overridesAttrs ? overridesAttrs->size() : 0) + dynamics.size());
+
+    if (recEnv) {
+        Displacement displ = 0;
+        for (auto & def : defs)
+            bindings.insert(def.name, recEnv->values[displ++], def.pos);
+
+        if (overridesAttrs) {
+            for (auto & i : *overridesAttrs) {
+                if (auto j = findDef(i.name))
+                    (*bindings.bindings)[j->displ] = i;
+                else
+                    bindings.push_back(i);
+            }
+            sort = true;
+        }
+    }
+
+    else {
+        Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env) : nullptr;
+        for (auto & def : defs)
+            bindings.insert(def.name, def.e->maybeThunk(state, *def.chooseByKind(&env, &env, inheritEnv)), def.pos);
+    }
+
+    for (auto & d : dynamics) {
+        d.def->valueExpr->setName(d.name);
+        bindings.insert(d.name, d.def->valueExpr->maybeThunk(state, *dynamicEnv), d.def->pos);
         sort = true;
     }
 
-    bindings.bindings->pos = pos;
+    /* Empty attrsets share the static Bindings::emptyBindings, which we
+       must not write to: apart from being a data race, it causes false
+       sharing on emptyBindings' cache line (which may also hold other hot
+       globals) between all evaluator threads. */
+    if (bindings.bindings != &Bindings::emptyBindings)
+        bindings.bindings->pos = pos;
 
     v.mkAttrs(sort ? bindings.finish() : bindings.alreadySorted());
 }
@@ -1368,7 +1548,7 @@ void ExprLet::eval(EvalState & state, Env & env, Value & v)
 {
     /* Create a new environment that contains the attributes in this
        `let'. */
-    Env & env2(state.mem.allocEnv(attrs->attrs->size()));
+    Env & env2(state.mem.allocEnv(attrs->defs.size()));
     env2.up = &env;
 
     Env * inheritEnv = attrs->inheritFromExprs ? attrs->buildInheritFromEnv(state, env2) : nullptr;
@@ -1377,15 +1557,15 @@ void ExprLet::eval(EvalState & state, Env & env, Value & v)
        while the inherited attributes are evaluated in the original
        environment. */
     Displacement displ = 0;
-    for (auto & i : *attrs->attrs) {
-        env2.values[displ++] = i.second.e->maybeThunk(state, *i.second.chooseByKind(&env2, &env, inheritEnv));
+    for (auto & def : attrs->defs)
+        env2.values[displ++] = def.e->maybeThunk(state, *def.chooseByKind(&env2, &env, inheritEnv));
+
+    if (state.debugRepl) {
+        auto dts = makeDebugTraceStacker(state, *this, env2, getPos(), "while evaluating a '%1%' expression", "let");
+        return body->eval(state, env2, v);
+    } else {
+        [[gnu::musttail]] return body->eval(state, env2, v);
     }
-
-    auto dts = state.debugRepl
-                   ? makeDebugTraceStacker(state, *this, env2, getPos(), "while evaluating a '%1%' expression", "let")
-                   : nullptr;
-
-    body->eval(state, env2, v);
 }
 
 void ExprList::eval(EvalState & state, Env & env, Value & v)
@@ -1432,23 +1612,86 @@ static std::string showAttrSelectionPath(EvalState & state, Env & env, std::span
     return out.str();
 }
 
+[[gnu::noinline, gnu::cold]]
+void EvalState::incrAttrSelect(PosIdx pos)
+{
+    attrSelects->try_emplace_or_visit(pos, 1, [](auto & i) { i.second++; });
+}
+
+/* The functions below, and EvalState::incrAttrSelect() above, are the
+   cold paths of ExprSelect::eval(). They are kept out of line because
+   their locals would otherwise be part of its stack frame on every
+   call, which limits how long a chain of selections through thunks can
+   get before overflowing the stack. */
+
+[[gnu::noinline, gnu::cold]]
+static std::unique_ptr<DebugTraceStacker> makeSelectDebugTraceStacker(EvalState & state, ExprSelect & expr, Env & env)
+{
+    return makeDebugTraceStacker(
+        state,
+        expr,
+        env,
+        expr.getPos(),
+        "while evaluating the attribute '%1%'",
+        showAttrSelectionPath(state, env, expr.getAttrPath()));
+}
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void throwAttrMissing(EvalState & state, Env & env, ExprSelect & expr, Value & vAttrs, Symbol name)
+{
+    StringSet allAttrNames;
+    for (auto & attr : *vAttrs.attrs())
+        allAttrNames.insert(std::string(state.symbols[attr.name]));
+    auto suggestions = Suggestions::bestMatches(allAttrNames, state.symbols[name]);
+    state.error<EvalError>("attribute '%1%' missing", state.symbols[name])
+        .atPos(expr.pos)
+        .withSuggestions(suggestions)
+        .withFrame(env, expr)
+        .debugThrow();
+}
+
+[[gnu::noinline, gnu::cold]]
+static bool isDerivationInternalPos(EvalState & state, PosIdx pos)
+{
+    auto posr = state.positions[pos];
+    auto origin = std::get_if<SourcePath>(&posr.origin);
+    return origin && *origin == state.derivationInternal;
+}
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void rethrowWithAttrTrace(EvalState & state, Env & env, ExprSelect & expr, std::exception_ptr error, PosIdx pos)
+{
+    /* Show the attribute path outside of the catch handler: it
+       evaluates dynamic attribute names, which may force thunks and
+       thereby suspend the current fiber, which is not allowed while an
+       exception is being handled. */
+    auto attrPath = showAttrSelectionPath(state, env, expr.getAttrPath());
+    try {
+        std::rethrow_exception(error);
+    } catch (Error & e) {
+        state.addErrorTrace(e, pos, "while evaluating the attribute '%1%'", attrPath);
+        throw;
+    }
+}
+
 void ExprSelect::eval(EvalState & state, Env & env, Value & v)
 {
+    /* A chain of attribute selections through thunks (e.g. overlays
+       doing `x = prev.x`) recurses through here without any function
+       calls, so count selections towards `max-call-depth` to get an
+       error rather than a stack overflow. */
+    auto _level = state.addCallDepth(pos);
+
     Value vTmp;
     PosIdx pos2;
     Value * vAttrs = &vTmp;
 
     e->eval(state, env, vTmp);
 
+    std::exception_ptr error;
+
     try {
-        auto dts = state.debugRepl ? makeDebugTraceStacker(
-                                         state,
-                                         *this,
-                                         env,
-                                         getPos(),
-                                         "while evaluating the attribute '%1%'",
-                                         showAttrSelectionPath(state, env, getAttrPath()))
-                                   : nullptr;
+        auto dts = state.debugRepl ? makeSelectDebugTraceStacker(state, *this, env) : nullptr;
 
         for (auto & i : getAttrPath()) {
             state.nrLookups++;
@@ -1462,36 +1705,27 @@ void ExprSelect::eval(EvalState & state, Env & env, Value & v)
                 }
             } else {
                 state.forceAttrs(*vAttrs, pos, "while selecting an attribute");
-                if (!(j = vAttrs->attrs()->get(name))) {
-                    StringSet allAttrNames;
-                    for (auto & attr : *vAttrs->attrs())
-                        allAttrNames.insert(std::string(state.symbols[attr.name]));
-                    auto suggestions = Suggestions::bestMatches(allAttrNames, state.symbols[name]);
-                    state.error<EvalError>("attribute '%1%' missing", state.symbols[name])
-                        .atPos(pos)
-                        .withSuggestions(suggestions)
-                        .withFrame(env, *this)
-                        .debugThrow();
-                }
+                if (!(j = vAttrs->attrs()->get(name)))
+                    throwAttrMissing(state, env, *this, *vAttrs, name);
             }
             vAttrs = j->value;
             pos2 = j->pos;
             if (state.countCalls)
-                state.attrSelects[pos2]++;
+                state.incrAttrSelect(pos2);
         }
 
-        state.forceValue(*vAttrs, (pos2 ? pos2 : this->pos));
+        state.forceValue(*vAttrs, pos2 ? pos2 : this->pos);
 
-    } catch (Error & e) {
-        if (pos2) {
-            auto pos2r = state.positions[pos2];
-            auto origin = std::get_if<SourcePath>(&pos2r.origin);
-            if (!(origin && *origin == state.derivationInternal))
-                state.addErrorTrace(
-                    e, pos2, "while evaluating the attribute '%1%'", showAttrSelectionPath(state, env, getAttrPath()));
-        }
-        throw;
+    } catch (Error &) {
+        if (!pos2)
+            throw;
+        if (isDerivationInternalPos(state, pos2))
+            throw;
+        error = std::current_exception();
     }
+
+    if (error)
+        rethrowWithAttrTrace(state, env, *this, error, pos2);
 
     v = *vAttrs;
 }
@@ -1539,6 +1773,166 @@ void ExprLambda::eval(EvalState & state, Env & env, Value & v)
     v.mkLambda(&env, this);
 }
 
+[[gnu::tls_model("initial-exec")]] thread_local size_t CallDepth::callDepth = 0;
+
+/* The functions below, and EvalState::incrPrimOpCall(), are the paths
+   of EvalState::callFunction() that aren't needed for calling a lambda.
+   They are kept out of line because their locals would otherwise be
+   part of its stack frame on every call, which limits the depth of Nix
+   function calls before overflowing the stack. */
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void throwMissingArgument(EvalState & state, ExprLambda & lambda, const Env & env, Symbol name, PosIdx pos)
+{
+    state
+        .error<TypeError>(
+            "function '%1%' called without required argument '%2%'",
+            (lambda.name ? std::string(state.symbols[lambda.name]) : "anonymous lambda"),
+            state.symbols[name])
+        .atPos(lambda.pos)
+        .withTrace(pos, "from call site")
+        .withFrame(env, lambda)
+        .debugThrow();
+}
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void
+throwUnexpectedArgument(EvalState & state, ExprLambda & lambda, const Env & env, const Bindings & attrs, PosIdx pos)
+{
+    auto formals = lambda.getFormals();
+    for (auto & i : attrs)
+        if (!formals->has(i.name)) {
+            StringSet formalNames;
+            for (auto & formal : formals->formals)
+                formalNames.insert(std::string(state.symbols[formal.name]));
+            auto suggestions = Suggestions::bestMatches(formalNames, state.symbols[i.name]);
+            state
+                .error<TypeError>(
+                    "function '%1%' called with unexpected argument '%2%'",
+                    (lambda.name ? std::string(state.symbols[lambda.name]) : "anonymous lambda"),
+                    state.symbols[i.name])
+                .atPos(lambda.pos)
+                .withTrace(pos, "from call site")
+                .withSuggestions(suggestions)
+                .withFrame(env, lambda)
+                .debugThrow();
+        }
+    unreachable();
+}
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void throwNotAFunction(EvalState & state, Value & v, PosIdx pos)
+{
+    state
+        .error<TypeError>(
+            "attempt to call something which is not a function but %1%: %2%",
+            showType(v),
+            ValuePrinter(state, v, errorPrintOptions))
+        .atPos(pos)
+        .debugThrow();
+}
+
+[[gnu::noinline, gnu::cold]]
+static std::unique_ptr<DebugTraceStacker> makeLambdaDebugTraceStacker(EvalState & state, ExprLambda & lambda, Env & env)
+{
+    return makeDebugTraceStacker(
+        state,
+        *lambda.body,
+        env,
+        lambda.pos,
+        "while calling %s",
+        lambda.name ? concatStrings("'", state.symbols[lambda.name], "'") : "anonymous lambda");
+}
+
+[[gnu::noinline, gnu::cold]]
+static void addCallSiteTrace(EvalState & state, Error & e, PosIdx pos)
+{
+    if (pos)
+        e.addTrace(state.positions[pos], "from call site");
+}
+
+[[gnu::noinline, gnu::cold]]
+static void addLambdaCallTrace(EvalState & state, Error & e, ExprLambda & lambda, PosIdx pos)
+{
+    if (loggerSettings.showTrace.get()) {
+        state.addErrorTrace(
+            e,
+            lambda.pos,
+            "while calling %s",
+            lambda.name ? concatStrings("'", state.symbols[lambda.name], "'") : "anonymous lambda");
+        if (pos)
+            state.addErrorTrace(e, pos, "from call site");
+    }
+}
+
+/**
+ * Store in `vRes` the tPrimOpApp chain that applies `vCur` to `args`.
+ */
+[[gnu::noinline]]
+static void makeAppChain(EvalState & state, Value & vCur, std::span<Value *> args, Value & vRes)
+{
+    for (auto arg : args) {
+        auto fun2 = state.allocValue(vCur);
+        vCur.reset();
+        vCur.mkPrimOpApp(fun2, arg);
+    }
+    vRes = vCur;
+}
+
+/**
+ * Call a primop whose first `argsDone` arguments are in the tPrimOpApp
+ * chain `vCur`, with the remaining `argsLeft` arguments from `args`.
+ */
+[[gnu::noinline]]
+static void callPrimOpApp(
+    EvalState & state,
+    Value & vCur,
+    const PrimOp & fn,
+    size_t argsDone,
+    size_t argsLeft,
+    std::span<Value *> args,
+    PosIdx pos)
+{
+    Value * vArgs[maxPrimOpArity];
+    auto n = argsDone;
+    for (Value * arg = &vCur; arg->isPrimOpApp(); arg = arg->primOpApp().left)
+        vArgs[--n] = arg->primOpApp().right;
+
+    for (size_t i = 0; i < argsLeft; ++i)
+        vArgs[argsDone + i] = args[i];
+
+    try {
+        // TODO:
+        // 1. Unify this and the code in callFunction(). Heavily redundant.
+        // 2. Create a fake env (arg1, arg2, etc.) and a fake expr (arg1: arg2: etc: builtins.name arg1 arg2
+        // etc)
+        //    so the debugger allows to inspect the wrong parameters passed to the builtin.
+        auto pos2 = vCur.determinePos(noPos);
+        vCur.reset();
+        fn.impl(state, pos2, vArgs, vCur);
+    } catch (Error & e) {
+        if (fn.addTrace)
+            state.addErrorTrace(e, pos, "while calling the '%1%' builtin", fn.name);
+        throw;
+    }
+}
+
+[[gnu::noinline]]
+static void callFunctor(EvalState & state, Value & vCur, const Attr & functor, Value * arg, PosIdx pos)
+{
+    /* 'vCur' may be allocated on the stack of the calling function, but
+       for functors we may keep a reference, so heap-allocate a copy and
+       use that instead. */
+    Value * args2[] = {state.allocValue(vCur), arg};
+    vCur.reset();
+    try {
+        state.callFunction(*functor.value, args2, vCur, functor.pos);
+    } catch (Error & e) {
+        e.addTrace(state.positions[pos], "while calling a functor (an attribute set with a '__functor' attribute)");
+        throw;
+    }
+}
+
 void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes, const PosIdx pos)
 {
     auto _level = addCallDepth(pos);
@@ -1554,16 +1948,7 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
 
     forceValue(fun, pos);
 
-    Value vCur(fun);
-
-    auto makeAppChain = [&]() {
-        for (auto arg : args) {
-            auto fun2 = allocValue();
-            *fun2 = vCur;
-            vCur.mkPrimOpApp(fun2, arg);
-        }
-        vRes = vCur;
-    };
+    Value vCur = fun;
 
     const Attr * functor;
 
@@ -1583,8 +1968,7 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
                 try {
                     forceAttrs(*args[0], lambda.pos, "while evaluating the value passed for the lambda argument");
                 } catch (Error & e) {
-                    if (pos)
-                        e.addTrace(positions[pos], "from call site");
+                    addCallSiteTrace(*this, e, pos);
                     throw;
                 }
 
@@ -1598,16 +1982,8 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
                 for (auto & i : formals->formals) {
                     auto j = args[0]->attrs()->get(i.name);
                     if (!j) {
-                        if (!i.def) {
-                            error<TypeError>(
-                                "function '%1%' called without required argument '%2%'",
-                                (lambda.name ? std::string(symbols[lambda.name]) : "anonymous lambda"),
-                                symbols[i.name])
-                                .atPos(lambda.pos)
-                                .withTrace(pos, "from call site")
-                                .withFrame(*vCur.lambda().env, lambda)
-                                .debugThrow();
-                        }
+                        if (!i.def)
+                            throwMissingArgument(*this, lambda, *vCur.lambda().env, i.name, pos);
                         env2.values[displ++] = i.def->maybeThunk(*this, env2);
                     } else {
                         attrsUsed++;
@@ -1617,27 +1993,10 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
 
                 /* Check that each actual argument is listed as a formal
                    argument (unless the attribute match specifies a `...'). */
-                if (!formals->ellipsis && attrsUsed != args[0]->attrs()->size()) {
+                if (!formals->ellipsis && attrsUsed != args[0]->attrs()->size())
                     /* Nope, so show the first unexpected argument to the
                        user. */
-                    for (auto & i : *args[0]->attrs())
-                        if (!formals->has(i.name)) {
-                            StringSet formalNames;
-                            for (auto & formal : formals->formals)
-                                formalNames.insert(std::string(symbols[formal.name]));
-                            auto suggestions = Suggestions::bestMatches(formalNames, symbols[i.name]);
-                            error<TypeError>(
-                                "function '%1%' called with unexpected argument '%2%'",
-                                (lambda.name ? std::string(symbols[lambda.name]) : "anonymous lambda"),
-                                symbols[i.name])
-                                .atPos(lambda.pos)
-                                .withTrace(pos, "from call site")
-                                .withSuggestions(suggestions)
-                                .withFrame(*vCur.lambda().env, lambda)
-                                .debugThrow();
-                        }
-                    unreachable();
-                }
+                    throwUnexpectedArgument(*this, lambda, *vCur.lambda().env, *args[0]->attrs(), pos);
             } else {
                 env2.values[displ++] = args[0];
             }
@@ -1648,27 +2007,12 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
 
             /* Evaluate the body. */
             try {
-                auto dts = debugRepl
-                               ? makeDebugTraceStacker(
-                                     *this,
-                                     *lambda.body,
-                                     env2,
-                                     lambda.pos,
-                                     "while calling %s",
-                                     lambda.name ? concatStrings("'", symbols[lambda.name], "'") : "anonymous lambda")
-                               : nullptr;
+                auto dts = debugRepl ? makeLambdaDebugTraceStacker(*this, lambda, env2) : nullptr;
 
+                vCur.reset();
                 lambda.body->eval(*this, env2, vCur);
             } catch (Error & e) {
-                if (loggerSettings.showTrace.get()) {
-                    addErrorTrace(
-                        e,
-                        lambda.pos,
-                        "while calling %s",
-                        lambda.name ? concatStrings("'", symbols[lambda.name], "'") : "anonymous lambda");
-                    if (pos)
-                        addErrorTrace(e, pos, "from call site");
-                }
+                addLambdaCallTrace(*this, e, lambda, pos);
                 throw;
             }
 
@@ -1681,7 +2025,7 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
 
             if (args.size() < argsLeft) {
                 /* We don't have enough arguments, so create a tPrimOpApp chain. */
-                makeAppChain();
+                makeAppChain(*this, vCur, args, vRes);
                 return;
             } else {
                 /* We have all the arguments, so call the primop. */
@@ -1689,10 +2033,12 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
 
                 nrPrimOpCalls++;
                 if (countCalls)
-                    primOpCalls[fn->name]++;
+                    incrPrimOpCall(fn->name);
 
                 try {
-                    fn->impl(*this, vCur.determinePos(noPos), args.data(), vCur);
+                    auto pos = vCur.determinePos(noPos);
+                    vCur.reset();
+                    fn->impl(*this, pos, args.data(), vCur);
                 } catch (Error & e) {
                     if (fn->addTrace)
                         addErrorTrace(e, pos, "while calling the '%1%' builtin", fn->name);
@@ -1714,70 +2060,42 @@ void EvalState::callFunction(Value & fun, std::span<Value *> args, Value & vRes,
             assert(primOp->isPrimOp());
             auto arity = primOp->primOp()->arity;
             auto argsLeft = arity - argsDone;
+            assert(argsLeft);
 
             if (args.size() < argsLeft) {
                 /* We still don't have enough arguments, so extend the tPrimOpApp chain. */
-                makeAppChain();
+                makeAppChain(*this, vCur, args, vRes);
                 return;
             } else {
                 /* We have all the arguments, so call the primop with
                    the previous and new arguments. */
-
-                Value * vArgs[maxPrimOpArity];
-                auto n = argsDone;
-                for (Value * arg = &vCur; arg->isPrimOpApp(); arg = arg->primOpApp().left)
-                    vArgs[--n] = arg->primOpApp().right;
-
-                for (size_t i = 0; i < argsLeft; ++i)
-                    vArgs[argsDone + i] = args[i];
-
                 auto fn = primOp->primOp();
                 nrPrimOpCalls++;
                 if (countCalls)
-                    primOpCalls[fn->name]++;
+                    incrPrimOpCall(fn->name);
 
-                try {
-                    // TODO:
-                    // 1. Unify this and above code. Heavily redundant.
-                    // 2. Create a fake env (arg1, arg2, etc.) and a fake expr (arg1: arg2: etc: builtins.name arg1 arg2
-                    // etc)
-                    //    so the debugger allows to inspect the wrong parameters passed to the builtin.
-                    fn->impl(*this, vCur.determinePos(noPos), vArgs, vCur);
-                } catch (Error & e) {
-                    if (fn->addTrace)
-                        addErrorTrace(e, pos, "while calling the '%1%' builtin", fn->name);
-                    throw;
-                }
+                callPrimOpApp(*this, vCur, *fn, argsDone, argsLeft, args, pos);
 
                 args = args.subspan(argsLeft);
             }
         }
 
         else if (vCur.type() == nAttrs && (functor = vCur.attrs()->get(s.functor))) {
-            /* 'vCur' may be allocated on the stack of the calling
-               function, but for functors we may keep a reference, so
-               heap-allocate a copy and use that instead. */
-            Value * args2[] = {allocValue(), args[0]};
-            *args2[0] = vCur;
-            try {
-                callFunction(*functor->value, args2, vCur, functor->pos);
-            } catch (Error & e) {
-                e.addTrace(positions[pos], "while calling a functor (an attribute set with a '__functor' attribute)");
-                throw;
-            }
+            callFunctor(*this, vCur, *functor, args[0], pos);
             args = args.subspan(1);
         }
 
         else
-            error<TypeError>(
-                "attempt to call something which is not a function but %1%: %2%",
-                showType(vCur),
-                ValuePrinter(*this, vCur, errorPrintOptions))
-                .atPos(pos)
-                .debugThrow();
+            throwNotAFunction(*this, vCur, pos);
     }
 
     vRes = vCur;
+}
+
+[[gnu::noinline, gnu::cold]]
+void EvalState::incrPrimOpCall(const std::string & name)
+{
+    primOpCalls->try_emplace_or_visit(name, 1, [](auto & i) { i.second++; });
 }
 
 void ExprCall::eval(EvalState & state, Env & env, Value & v)
@@ -1805,7 +2123,7 @@ void ExprCall::eval(EvalState & state, Env & env, Value & v)
 // prevents tail-call optimisation.
 void EvalState::incrFunctionCall(ExprLambda * fun)
 {
-    functionCalls[fun]++;
+    functionCalls->try_emplace_or_visit(fun, 1, [](auto & i) { i.second++; });
 }
 
 void EvalState::autoCallFunction(const Bindings & args, Value & fun, Value & res)
@@ -1820,7 +2138,7 @@ void EvalState::autoCallFunction(const Bindings & args, Value & fun, Value & res
             Value * v = allocValue();
             callFunction(*found->value, fun, *v, pos);
             forceValue(*v, pos);
-            return autoCallFunction(args, *v, res);
+            [[gnu::musttail]] return autoCallFunction(args, *v, res);
         }
     }
 
@@ -1859,7 +2177,7 @@ https://nix.dev/manual/nix/stable/language/syntax.html#functions.)",
         }
     }
 
-    callFunction(fun, allocValue()->mkAttrs(attrs), res, pos);
+    [[gnu::musttail]] return callFunction(fun, *allocValue(attrs.finish()), res, pos);
 }
 
 void ExprWith::eval(EvalState & state, Env & env, Value & v)
@@ -1868,13 +2186,14 @@ void ExprWith::eval(EvalState & state, Env & env, Value & v)
     env2.up = &env;
     env2.values[0] = attrs->maybeThunk(state, env);
 
-    body->eval(state, env2, v);
+    [[gnu::musttail]] return body->eval(state, env2, v);
 }
 
 void ExprIf::eval(EvalState & state, Env & env, Value & v)
 {
     // We cheat in the parser, and pass the position of the condition as the position of the if itself.
-    (state.evalBool(env, cond, pos, "while evaluating a branch condition") ? then : else_)->eval(state, env, v);
+    [[gnu::musttail]] return (state.evalBool(env, cond, pos, "while evaluating a branch condition") ? then : else_)
+        ->eval(state, env, v);
 }
 
 void ExprAssert::eval(EvalState & state, Env & env, Value & v)
@@ -1899,7 +2218,7 @@ void ExprAssert::eval(EvalState & state, Env & env, Value & v)
 
         state.error<AssertionError>("assertion '%1%' failed", exprStr).atPos(pos).withFrame(env, *this).debugThrow();
     }
-    body->eval(state, env, v);
+    [[gnu::musttail]] return body->eval(state, env, v);
 }
 
 void ExprOpNot::eval(EvalState & state, Env & env, Value & v)
@@ -1946,8 +2265,107 @@ void ExprOpImpl::eval(EvalState & state, Env & env, Value & v)
         || state.evalBool(env, e2, pos, "in the right operand of the IMPL (->) operator"));
 }
 
-void ExprOpUpdate::eval(EvalState & state, Value & v, Value & v1, Value & v2)
+/**
+ * Return the number of attributes that occur in both `a` and `b`.
+ */
+static size_t countCommonAttrs(const Bindings & a, const Bindings & b)
 {
+    size_t count = 0;
+
+    auto & small = a.size() <= b.size() ? a : b;
+    auto & large = a.size() <= b.size() ? b : a;
+
+    /* If one set is much smaller than the other, look up each of its
+       attributes in the other set, which is O(|small| * log(|large|)).
+       Otherwise do a simultaneous scan of both sets, which is
+       O(|small| + |large|). */
+    if (small.size() * 16 <= large.size()) {
+        for (auto & attr : small)
+            if (large.get(attr.name))
+                ++count;
+    } else {
+        std::set_intersection(
+            a.begin(),
+            a.end(),
+            b.begin(),
+            b.end(),
+            boost::make_function_output_iterator([&]([[maybe_unused]] auto && _) { ++count; }));
+    }
+
+    return count;
+}
+
+/**
+ * Store in `v` the result of `v1 // v2` by merging the attributes of
+ * `v1` and `v2` into a new set. Both must be non-empty attribute
+ * sets. Returns the number of attributes copied.
+ *
+ * This is not part of `ExprOpUpdate::eval()` because that function is
+ * recursive (via the evaluation of its operands), so we don't want
+ * the iterators used here to be part of its stack frame.
+ */
+[[gnu::noinline]]
+static size_t mergeBindings(EvalState & state, Value & v1, Value & v2, Value & v)
+{
+    const Bindings & bindings1 = *v1.attrs();
+    const Bindings & bindings2 = *v2.attrs();
+
+    /* Count the attributes that occur in both sets, so that we can
+       allocate a result of exactly the right size. Since the sum of
+       the sizes can be a gross overestimate (e.g. when updating a
+       package set with an almost equal one), this is worth the extra
+       pass. */
+    auto nrCommon = countCommonAttrs(bindings1, bindings2);
+
+    if (nrCommon == bindings1.size()) {
+        /* Every attribute in the first set is overridden by the
+           second set, so the result is the second set. */
+        v = v2;
+        return 0;
+    }
+
+    auto attrs = state.buildBindings(bindings1.size() + bindings2.size() - nrCommon);
+
+    /* Merge the sets, preferring values from the second set.  Make
+       sure to keep the resulting vector in sorted order. */
+    auto i = bindings1.begin();
+    auto j = bindings2.begin();
+
+    while (i != bindings1.end() && j != bindings2.end()) {
+        if (i->name == j->name) {
+            attrs.insert(*j);
+            ++i;
+            ++j;
+        } else if (i->name < j->name) {
+            attrs.insert(*i);
+            ++i;
+        } else {
+            attrs.insert(*j);
+            ++j;
+        }
+    }
+
+    while (i != bindings1.end()) {
+        attrs.insert(*i);
+        ++i;
+    }
+
+    while (j != bindings2.end()) {
+        attrs.insert(*j);
+        ++j;
+    }
+
+    v.mkAttrs(attrs.alreadySorted());
+
+    return v.attrs()->size();
+}
+
+void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
+{
+    Value v1, v2;
+    state.evalAttrs(env, e1, v1, pos, "in the left operand of the update (//) operator");
+    state.evalAttrs(env, e2, v2, pos, "in the right operand of the update (//) operator");
+
     state.nrOpUpdates++;
 
     const Bindings & bindings1 = *v1.attrs();
@@ -1985,76 +2403,7 @@ void ExprOpUpdate::eval(EvalState & state, Value & v, Value & v1, Value & v2)
         return;
     }
 
-    auto attrs = state.buildBindings(bindings1.size() + bindings2.size());
-
-    /* Merge the sets, preferring values from the second set.  Make
-       sure to keep the resulting vector in sorted order. */
-    auto i = bindings1.begin();
-    auto j = bindings2.begin();
-
-    while (i != bindings1.end() && j != bindings2.end()) {
-        if (i->name == j->name) {
-            attrs.insert(*j);
-            ++i;
-            ++j;
-        } else if (i->name < j->name) {
-            attrs.insert(*i);
-            ++i;
-        } else {
-            attrs.insert(*j);
-            ++j;
-        }
-    }
-
-    while (i != bindings1.end()) {
-        attrs.insert(*i);
-        ++i;
-    }
-
-    while (j != bindings2.end()) {
-        attrs.insert(*j);
-        ++j;
-    }
-
-    v.mkAttrs(attrs.alreadySorted());
-
-    state.nrOpUpdateValuesCopied += v.attrs()->size();
-}
-
-void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
-{
-    UpdateQueue q;
-    evalForUpdate(state, env, q);
-
-    Value vTmp;
-    vTmp.mkAttrs(&Bindings::emptyBindings);
-
-    for (auto & rhs : std::views::reverse(q)) {
-        /* Remember that queue is sorted rightmost attrset first. */
-        eval(state, /*v=*/vTmp, /*v1=*/vTmp, /*v2=*/rhs);
-    }
-
-    v = vTmp;
-}
-
-void Expr::evalForUpdate(EvalState & state, Env & env, UpdateQueue & q, std::string_view errorCtx)
-{
-    Value v;
-    state.evalAttrs(env, this, v, getPos(), errorCtx);
-    q.push_back(v);
-}
-
-void ExprOpUpdate::evalForUpdate(EvalState & state, Env & env, UpdateQueue & q)
-{
-    /* Output rightmost attrset first to the merge queue as the one
-       with the most priority. */
-    e2->evalForUpdate(state, env, q, "in the right operand of the update (//) operator");
-    e1->evalForUpdate(state, env, q, "in the left operand of the update (//) operator");
-}
-
-void ExprOpUpdate::evalForUpdate(EvalState & state, Env & env, UpdateQueue & q, std::string_view errorCtx)
-{
-    evalForUpdate(state, env, q);
+    state.nrOpUpdateValuesCopied += mergeBindings(state, v1, v2, v);
 }
 
 void ExprOpConcatLists::eval(EvalState & state, Env & env, Value & v)
@@ -2176,7 +2525,7 @@ void ExprConcatStrings::eval(EvalState & state, Env & env, Value & v)
     } else if (firstType == nFloat) {
         v.mkFloat(nf);
     } else if (firstType == nPath) {
-        if (!context.empty())
+        if (hasContext(context))
             state.error<EvalError>("a string that refers to a store path cannot be appended to a path")
                 .atPos(pos)
                 .withFrame(env, *this)
@@ -2204,83 +2553,10 @@ void ExprPos::eval(EvalState & state, Env & env, Value & v)
     state.mkPos(v, pos);
 }
 
-void ExprBlackHole::eval(EvalState & state, [[maybe_unused]] Env & env, Value & v)
+void EvalState::fixupBlackHolePos(InfiniteRecursionError & e, PosIdx pos)
 {
-    throwInfiniteRecursionError(state, v);
-}
-
-[[gnu::noinline]] [[noreturn]] void ExprBlackHole::throwInfiniteRecursionError(EvalState & state, Value & v)
-{
-    state.error<InfiniteRecursionError>("infinite recursion encountered").atPos(v.determinePos(noPos)).debugThrow();
-}
-
-// always force this to be separate, otherwise forceValue may inline it and take
-// a massive perf hit
-[[gnu::noinline]]
-void EvalState::handleEvalExceptionForThunk(Env * env, Expr * expr, Value & v, const PosIdx pos)
-{
-    if (!env)
-        tryFixupBlackHolePos(v, pos);
-
-    auto e = std::current_exception();
-    Value * recovery = nullptr;
-    try {
-        std::rethrow_exception(e);
-    } catch (const Interrupted & e) {
-        recovery = allocValue();
-    } catch (const RecoverableEvalError & e) {
-        recovery = allocValue();
-    } catch (...) {
-    }
-    if (recovery) {
-        recovery->mkThunk(env, expr);
-    }
-    v.mkFailed(e, recovery);
-}
-
-[[gnu::noinline]]
-void EvalState::handleEvalExceptionForApp(Value & v, const Value & savedApp)
-{
-    auto e = std::current_exception();
-    Value * recovery = nullptr;
-    try {
-        std::rethrow_exception(e);
-    } catch (const Interrupted & e) {
-        recovery = allocValue();
-    } catch (const RecoverableEvalError & e) {
-        recovery = allocValue();
-    } catch (...) {
-    }
-    if (recovery) {
-        *recovery = savedApp;
-    }
-    v.mkFailed(e, recovery);
-}
-
-[[gnu::noinline]]
-void EvalState::handleEvalFailed(Value & v, const PosIdx pos)
-{
-    assert(v.isFailed());
-    if (auto recoveryValue = v.failed().recoveryValue) {
-        v = *recoveryValue;
-        forceValue(v, pos);
-    } else {
-        v.failed().rethrow();
-    }
-}
-
-void EvalState::tryFixupBlackHolePos(Value & v, PosIdx pos)
-{
-    if (!v.isBlackhole())
-        return;
-    auto e = std::current_exception();
-    try {
-        std::rethrow_exception(e);
-    } catch (InfiniteRecursionError & e) {
-        if (!e.hasPos())
-            e.atPos(positions[pos]);
-    } catch (...) {
-    }
+    if (!e.hasPos())
+        e.atPos(positions[pos]);
 }
 
 void EvalState::forceValueDeep(Value & v)
@@ -2299,6 +2575,7 @@ void EvalState::forceValueDeep(Value & v)
             for (auto & i : *v.attrs())
                 try {
                     // If the value is a thunk, we're evaling. Otherwise no trace necessary.
+                    // FIXME: race, thunk might be updated by another thread
                     auto dts = state.debugRepl && i.value->isThunk() ? makeDebugTraceStacker(
                                                                            state,
                                                                            *i.value->thunk().expr,
@@ -2451,13 +2728,17 @@ std::string_view EvalState::forceStringNoCtx(Value & v, const PosIdx pos, std::s
 {
     auto s = forceString(v, pos, errorCtx);
     if (v.context()) {
-        auto ctxElem = NixStringContextElem::parse((*v.context()->begin())->view());
-        error<EvalError>(
-            "the string '%1%' is not allowed to refer to a store path (such as '%2%')",
-            v.string_view(),
-            ctxElem.display(*store))
-            .withTrace(pos, errorCtx)
-            .debugThrow();
+        NixStringContext context;
+        copyContext(v, context);
+        if (hasContext(context)) {
+            auto ctxElem = NixStringContextElem::parse((*v.context()->begin())->view());
+            error<EvalError>(
+                "the string '%1%' is not allowed to refer to a store path (such as '%2%')",
+                v.string_view(),
+                ctxElem.display(*store))
+                .withTrace(pos, errorCtx)
+                .debugThrow();
+        }
     }
     return s;
 }
@@ -2495,6 +2776,100 @@ EvalState::tryAttrsToString(const PosIdx pos, Value & v, NixStringContext & cont
     return {};
 }
 
+/* The functions below are the less common paths of
+   EvalState::coerceToString(). They are kept out of line because their
+   locals would otherwise be part of its stack frame on every call. In
+   particular, std::to_string() on an integer puts a 201-byte table on
+   the stack. */
+
+[[gnu::noinline]]
+static std::string intToString(NixInt::Inner n)
+{
+    return std::to_string(n);
+}
+
+[[gnu::noinline]]
+static std::string floatToString(NixFloat n)
+{
+    return std::to_string(n);
+}
+
+[[noreturn, gnu::noinline, gnu::cold]]
+static void throwCannotCoerce(EvalState & state, Value & v, PosIdx pos, std::string_view errorCtx)
+{
+    state.error<TypeError>("cannot coerce %1% to a string: %2%", showType(v), ValuePrinter(state, v, errorPrintOptions))
+        .withTrace(pos, errorCtx)
+        .debugThrow();
+}
+
+[[gnu::noinline, gnu::cold]]
+static BackedStringView coerceExternalToString(
+    EvalState & state,
+    PosIdx pos,
+    Value & v,
+    NixStringContext & context,
+    std::string_view errorCtx,
+    bool coerceMore,
+    bool copyToStore)
+{
+    try {
+        return v.external()->coerceToString(state, pos, context, coerceMore, copyToStore);
+    } catch (Error & e) {
+        e.addTrace(nullptr, errorCtx);
+        throw;
+    }
+}
+
+[[gnu::noinline]]
+static BackedStringView
+coercePathToString(EvalState & state, PosIdx pos, Value & v, NixStringContext & context, bool copyToStore)
+{
+    if (copyToStore) {
+        return state.store->printStorePath(state.copyPathToStore(context, v.path(), v.determinePos(pos)));
+    } else {
+        auto path = v.path();
+        if (path.accessor == state.rootFS)
+            if (auto storePath = state.store->maybeToStorePath(path.path))
+                context.insert(NixStringContextElem::Path{.storePath = std::move(storePath->first)});
+        return std::string(path.path.abs());
+    }
+}
+
+[[gnu::noinline]]
+static BackedStringView coerceListToString(
+    EvalState & state,
+    PosIdx pos,
+    Value & v,
+    NixStringContext & context,
+    std::string_view errorCtx,
+    bool coerceMore,
+    bool copyToStore,
+    bool canonicalizePath)
+{
+    std::string result;
+    auto listView = v.listView();
+    for (auto [n, v2] : enumerate(listView)) {
+        try {
+            result += *state.coerceToString(
+                pos,
+                *v2,
+                context,
+                "while evaluating one element of the list",
+                coerceMore,
+                copyToStore,
+                canonicalizePath);
+        } catch (Error & e) {
+            e.addTrace(state.positions[pos], errorCtx);
+            throw;
+        }
+        if (n < v.listSize() - 1
+            /* !!! not quite correct */
+            && (!v2->isList() || v2->listSize() != 0))
+            result += " ";
+    }
+    return result;
+}
+
 BackedStringView EvalState::coerceToString(
     const PosIdx pos,
     Value & v,
@@ -2514,15 +2889,15 @@ BackedStringView EvalState::coerceToString(
     }
 
     if (v.type() == nPath) {
+        // FIXME: instead of copying the path to the store, we could
+        // return a virtual store path that lazily copies the path to
+        // the store in devirtualize().
         if (!canonicalizePath && !copyToStore) {
             // FIXME: hack to preserve path literals that end in a
             // slash, as in /foo/${x}.
             return v.pathStrView();
-        } else if (copyToStore) {
-            return store->printStorePath(copyPathToStore(context, v.path()));
-        } else {
-            return std::string{v.path().path.abs()};
         }
+        return coercePathToString(*this, pos, v, context, copyToStore);
     }
 
     if (v.type() == nAttrs) {
@@ -2530,23 +2905,13 @@ BackedStringView EvalState::coerceToString(
         if (maybeString)
             return std::move(*maybeString);
         auto i = v.attrs()->get(s.outPath);
-        if (!i) {
-            error<TypeError>(
-                "cannot coerce %1% to a string: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
-                .withTrace(pos, errorCtx)
-                .debugThrow();
-        }
+        if (!i)
+            throwCannotCoerce(*this, v, pos, errorCtx);
         return coerceToString(pos, *i->value, context, errorCtx, coerceMore, copyToStore, canonicalizePath);
     }
 
-    if (v.type() == nExternal) {
-        try {
-            return v.external()->coerceToString(*this, pos, context, coerceMore, copyToStore);
-        } catch (Error & e) {
-            e.addTrace(nullptr, errorCtx);
-            throw;
-        }
-    }
+    if (v.type() == nExternal)
+        return coerceExternalToString(*this, pos, v, context, errorCtx, coerceMore, copyToStore);
 
     if (coerceMore) {
         /* Note that `false' is represented as an empty string for
@@ -2556,44 +2921,20 @@ BackedStringView EvalState::coerceToString(
         if (v.type() == nBool && !v.boolean())
             return "";
         if (v.type() == nInt)
-            return std::to_string(v.integer().value);
+            return intToString(v.integer().value);
         if (v.type() == nFloat)
-            return std::to_string(v.fpoint());
+            return floatToString(v.fpoint());
         if (v.type() == nNull)
             return "";
 
-        if (v.isList()) {
-            std::string result;
-            auto listView = v.listView();
-            for (auto [n, v2] : enumerate(listView)) {
-                try {
-                    result += *coerceToString(
-                        pos,
-                        *v2,
-                        context,
-                        "while evaluating one element of the list",
-                        coerceMore,
-                        copyToStore,
-                        canonicalizePath);
-                } catch (Error & e) {
-                    e.addTrace(positions[pos], errorCtx);
-                    throw;
-                }
-                if (n < v.listSize() - 1
-                    /* !!! not quite correct */
-                    && (!v2->isList() || v2->listSize() != 0))
-                    result += " ";
-            }
-            return result;
-        }
+        if (v.isList())
+            return coerceListToString(*this, pos, v, context, errorCtx, coerceMore, copyToStore, canonicalizePath);
     }
 
-    error<TypeError>("cannot coerce %1% to a string: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
-        .withTrace(pos, errorCtx)
-        .debugThrow();
+    throwCannotCoerce(*this, v, pos, errorCtx);
 }
 
-StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePath & path)
+StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePath & path, PosIdx pos)
 {
     if (nix::isDerivation(path.path.abs()))
         error<EvalError>("file names are not allowed to end in '%1%'", drvExtension).debugThrow();
@@ -2603,7 +2944,7 @@ StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePat
         *store,
         path.resolveSymlinks(SymlinkResolution::Ancestors),
         settings.isReadOnly() ? FetchMode::DryRun : FetchMode::Copy,
-        path.baseName(),
+        computeBaseName(path, pos),
         ContentAddressMethod::Raw::NixArchive,
         nullptr,
         repair);
@@ -2651,7 +2992,9 @@ EvalState::coerceToStorePath(const PosIdx pos, Value & v, NixStringContext & con
     auto path = coerceToString(pos, v, context, errorCtx, false, false, true).toOwned();
     if (auto storePath = store->maybeParseStorePath(path))
         return *storePath;
-    error<EvalError>("path '%1%' is not in the Nix store", path).withTrace(pos, errorCtx).debugThrow();
+    error<EvalError>("cannot coerce '%s' to a store path because it is not a subpath of the Nix store", path)
+        .withTrace(pos, errorCtx)
+        .debugThrow();
 }
 
 std::pair<SingleDerivedPath, std::string_view> EvalState::coerceToSingleDerivedPathUnchecked(
@@ -2675,6 +3018,9 @@ std::pair<SingleDerivedPath, std::string_view> EvalState::coerceToSingleDerivedP
                     .debugThrow();
             },
             [&](NixStringContextElem::Built && b) -> SingleDerivedPath { return std::move(b); },
+            [&](NixStringContextElem::Path && p) -> SingleDerivedPath {
+                error<EvalError>("string '%s' has no context", s).withTrace(pos, errorCtx).debugThrow();
+            },
         },
         ((NixStringContextElem &&) *context.begin()).raw);
     return {
@@ -3036,11 +3382,15 @@ bool EvalState::fullGC()
 #endif
 }
 
-bool Counter::enabled = getEnv("NIX_SHOW_STATS").value_or("0") != "0";
+static bool showStats = getEnv("NIX_SHOW_STATS").value_or("0") != "0";
 
 void EvalState::maybePrintStats()
 {
-    if (Counter::enabled) {
+    if (showStats) {
+        /* Join the worker threads, which makes them add their
+           thread-local counter values to the global totals. */
+        executor->shutdown();
+
         // Make the final heap size more deterministic.
 #if NIX_USE_BOEHMGC
         if (!fullGC()) {
@@ -3078,6 +3428,10 @@ void EvalState::printStatistics()
     if (outPath != "-")
         fs.open(outPath, std::fstream::out);
     json topObj = json::object();
+
+    for (auto & [name, value] : getCounters())
+        topObj[json::json_pointer("/" + replaceStrings(std::string(name), ".", "/"))] = value;
+
     topObj["cpuTime"] = cpuTime;
     topObj["time"] = {
         {"cpu", cpuTime},
@@ -3086,43 +3440,22 @@ void EvalState::printStatistics()
         {GC_is_incremental_mode() ? "gcNonIncrementalFraction" : "gcFraction", gcFullOnlyTime / cpuTime},
 #endif
     };
-    topObj["envs"] = {
-        {"number", memstats.nrEnvs.load()},
-        {"elements", memstats.nrValuesInEnvs.load()},
-        {"bytes", bEnvs},
-    };
-    topObj["nrExprs"] = Expr::nrExprs.load();
-    topObj["list"] = {
-        {"elements", memstats.nrListElems.load()},
-        {"bytes", bLists},
-        {"concats", nrListConcats.load()},
-    };
-    topObj["values"] = {
-        {"number", memstats.nrValues.load()},
-        {"bytes", bValues},
-    };
+    topObj["envs"]["bytes"] = bEnvs;
+    topObj["list"]["bytes"] = bLists;
+    topObj["values"]["bytes"] = bValues;
     topObj["symbols"] = {
         {"number", symbols.size()},
         {"bytes", symbols.totalSize()},
     };
-    topObj["sets"] = {
-        {"number", memstats.nrAttrsets.load()},
-        {"bytes", bAttrsets},
-        {"elements", memstats.nrAttrsInAttrsets.load()},
-    };
+    topObj["sets"]["bytes"] = bAttrsets;
     topObj["sizes"] = {
         {"Env", sizeof(Env)},
         {"Value", sizeof(Value)},
         {"Bindings", sizeof(Bindings)},
         {"Attr", sizeof(Attr)},
     };
-    topObj["nrOpUpdates"] = nrOpUpdates.load();
-    topObj["nrOpUpdateValuesCopied"] = nrOpUpdateValuesCopied.load();
-    topObj["nrThunks"] = nrThunks.load();
-    topObj["nrAvoided"] = nrAvoided.load();
-    topObj["nrLookups"] = nrLookups.load();
-    topObj["nrPrimOpCalls"] = nrPrimOpCalls.load();
-    topObj["nrFunctionCalls"] = nrFunctionCalls.load();
+    /* Overwrite the counter value (in microseconds) with seconds. */
+    topObj["waitingTime"] = microsecondsWaiting / (double) 1000000;
 #if NIX_USE_BOEHMGC
     topObj["gc"] = {
         {"heapSize", heapSize},
@@ -3131,12 +3464,20 @@ void EvalState::printStatistics()
     };
 #endif
 
+    for (auto & ext : extensions)
+        ext->addStatistics(topObj);
+
     if (countCalls) {
-        topObj["primops"] = primOpCalls;
+        {
+            auto & obj = topObj["primops"];
+            obj = json::object();
+            primOpCalls->visit_all([&](auto & i) { obj[i.first] = i.second; });
+        }
         {
             auto & list = topObj["functions"];
             list = json::array();
-            for (auto & [fun, count] : functionCalls) {
+            functionCalls->visit_all([&](auto & i) {
+                auto & [fun, count] = i;
                 json obj = json::object();
                 if (fun->name)
                     obj["name"] = (std::string_view) symbols[fun->name];
@@ -3150,12 +3491,12 @@ void EvalState::printStatistics()
                 }
                 obj["count"] = count;
                 list.push_back(obj);
-            }
+            });
         }
         {
-            auto list = topObj["attributes"];
+            auto & list = topObj["attributes"];
             list = json::array();
-            for (auto & i : attrSelects) {
+            attrSelects->visit_all([&](auto & i) {
                 json obj = json::object();
                 if (auto pos = positions[i.first]) {
                     if (auto path = std::get_if<SourcePath>(&pos.origin))
@@ -3165,15 +3506,15 @@ void EvalState::printStatistics()
                 }
                 obj["count"] = i.second;
                 list.push_back(obj);
-            }
+            });
         }
     }
 
     if (getEnv("NIX_SHOW_SYMBOLS").value_or("0") != "0") {
+        auto list = json::array();
+        symbols.dump([&](std::string_view s) { list.emplace_back(std::string(s)); });
         // XXX: overrides earlier assignment
-        topObj["symbols"] = json::array();
-        auto & list = topObj["symbols"];
-        symbols.dump([&](std::string_view s) { list.emplace_back(s); });
+        topObj["symbols"] = std::move(list);
     }
     if (outPath == "-") {
         std::cerr << topObj.dump(2) << std::endl;
@@ -3362,9 +3703,9 @@ EvalState::resolveLookupPathPath(const LookupPath::Path & value0, bool initAcces
         /* Allow access to paths in the search path. */
         if (initAccessControl) {
             allowPathLegacy(path.path.abs());
-            if (store->isInStore(path.path.abs())) {
+            if (auto storePath = store->maybeToStorePath(path.path)) {
                 try {
-                    allowClosure(store->toStorePath(path.path.abs()).first);
+                    allowClosure(storePath->first);
                 } catch (InvalidPath &) {
                 }
             }
@@ -3478,6 +3819,26 @@ void forceNoNullByte(std::string_view s, std::function<Pos()> pos)
         }
         throw std::move(error);
     }
+}
+
+void EvalState::waitForPath(const StorePath & path)
+{
+    asyncPathWriter->waitForPath(path);
+}
+
+void EvalState::waitForPath(const SingleDerivedPath & path)
+{
+    std::visit(
+        overloaded{
+            [&](const DerivedPathOpaque & p) { waitForPath(p.path); },
+            [&](const SingleDerivedPathBuilt & p) { waitForPath(*p.drvPath); },
+        },
+        path.raw());
+}
+
+void EvalState::waitForAllPaths()
+{
+    asyncPathWriter->waitForAllPaths();
 }
 
 } // namespace nix

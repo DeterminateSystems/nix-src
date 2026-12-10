@@ -18,7 +18,7 @@ Bindings * EvalMemory::allocBindings(size_t capacity)
         throw Error("attribute set of size %d is too big", capacity);
     stats.nrAttrsets++;
     stats.nrAttrsInAttrsets += capacity;
-    return new (allocBytes(sizeof(Bindings) + sizeof(Attr) * capacity)) Bindings();
+    return new (allocBytes<Attr, sizeof(Bindings)>(capacity)) Bindings();
 }
 
 Value & BindingsBuilder::alloc(Symbol name, PosIdx pos)
@@ -38,10 +38,14 @@ void Bindings::sort()
     std::sort(attrs, attrs + numAttrs);
 }
 
-Value & Value::mkAttrs(BindingsBuilder & bindings)
+Value::Value(BindingsBuilder & bindings)
+    : Value(bindings.finish())
+{
+}
+
+void Value::mkAttrs(BindingsBuilder & bindings)
 {
     mkAttrs(bindings.finish());
-    return *this;
 }
 
 } // namespace nix

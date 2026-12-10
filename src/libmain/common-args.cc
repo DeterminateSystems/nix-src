@@ -98,7 +98,6 @@ void MixCommonArgs::initialFlagsProcessed()
 template<typename T, typename>
 void MixPrintJSON::printJSON(const T /* nlohmann::json */ & json)
 {
-    auto suspension = logger->suspend();
     if (outputPretty) {
         logger->writeToStdout(json.dump(2));
     } else {

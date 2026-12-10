@@ -7,13 +7,23 @@
 #include <cstdlib>
 #include <sstream>
 
+#include <boost/unordered/concurrent_flat_map.hpp>
+
 #include "nix/util/strings-inline.hh"
 
 namespace nix {
 
-Counter Expr::nrExprs;
+Exprs::Exprs()
+    : pathAccessors(make_ref<decltype(pathAccessors)::element_type>())
+{
+}
 
-ExprBlackHole eBlackHole;
+ExprPath * Exprs::addPath(const ref<SourceAccessor> & accessor, std::string_view path)
+{
+    /* Note: this only copies `accessor` if it's not already in the map. */
+    pathAccessors->try_emplace(accessor->number, accessor);
+    return add<ExprPath>(alloc, *accessor, path);
+}
 
 // FIXME: remove, because *symbols* are abstract and do not have a single
 //        textual representation; see printIdentifier()
@@ -74,29 +84,35 @@ void ExprOpHasAttr::show(const SymbolTable & symbols, std::ostream & str) const
 
 void ExprAttrs::showBindings(const SymbolTable & symbols, std::ostream & str) const
 {
-    typedef const AttrDefs::value_type * Attr;
+    /* Note: the attributes are in `attrs` if this expression hasn't
+       been bound yet, and in `defs` otherwise. */
+    typedef std::pair<Symbol, const AttrDef *> Attr;
     std::vector<Attr> sorted;
-    for (auto & i : *attrs)
-        sorted.push_back(&i);
-    std::sort(sorted.begin(), sorted.end(), [&](Attr a, Attr b) {
-        std::string_view sa = symbols[a->first], sb = symbols[b->first];
+    if (attrs)
+        for (auto & i : *attrs)
+            sorted.emplace_back(i.first, &i.second);
+    else
+        for (auto & def : defs)
+            sorted.emplace_back(def.name, &def);
+    std::sort(sorted.begin(), sorted.end(), [&](const Attr & a, const Attr & b) {
+        std::string_view sa = symbols[a.first], sb = symbols[b.first];
         return sa < sb;
     });
     std::vector<Symbol> inherits;
     // We can use the displacement as a proxy for the order in which the symbols were parsed.
     // The assignment of displacements should be deterministic, so that showBindings is deterministic.
     std::map<Displacement, std::vector<Symbol>> inheritsFrom;
-    for (auto & i : sorted) {
-        switch (i->second.kind) {
+    for (auto & [name, def] : sorted) {
+        switch (def->kind) {
         case AttrDef::Kind::Plain:
             break;
         case AttrDef::Kind::Inherited:
-            inherits.push_back(i->first);
+            inherits.push_back(name);
             break;
         case AttrDef::Kind::InheritedFrom: {
-            auto & select = dynamic_cast<ExprSelect &>(*i->second.e);
+            auto & select = dynamic_cast<ExprSelect &>(*def->e);
             auto & from = dynamic_cast<ExprInheritFrom &>(*select.e);
-            inheritsFrom[from.displ].push_back(i->first);
+            inheritsFrom[from.displ].push_back(name);
             break;
         }
         }
@@ -115,10 +131,10 @@ void ExprAttrs::showBindings(const SymbolTable & symbols, std::ostream & str) co
             str << " " << symbols[sym];
         str << "; ";
     }
-    for (auto & i : sorted) {
-        if (i->second.kind == AttrDef::Kind::Plain) {
-            str << symbols[i->first] << " = ";
-            i->second.e->show(symbols, str);
+    for (auto & [name, def] : sorted) {
+        if (def->kind == AttrDef::Kind::Plain) {
+            str << symbols[name] << " = ";
+            def->e->show(symbols, str);
             str << "; ";
         }
     }
@@ -401,8 +417,22 @@ ExprAttrs::bindInheritSources(EvalState & es, const std::shared_ptr<const Static
 
 void ExprAttrs::moveDataToAllocator(std::pmr::polymorphic_allocator<char> & alloc)
 {
-    AttrDefs newAttrs{std::move(*attrs), alloc};
-    attrs.emplace(std::move(newAttrs), alloc);
+    /* Move the static attributes from the map to an array, in the
+       order of the map. (If this function is called again, then
+       that's been done already.) */
+    if (attrs) {
+        auto size = attrs->size();
+        auto array = alloc.allocate_object<AttrDef>(size);
+        Displacement displ = 0;
+        for (auto & [name, def] : *attrs) {
+            auto & def2 = *new (&array[displ]) AttrDef(def);
+            def2.name = name;
+            def2.displ = displ++;
+        }
+        defs = {array, size};
+        attrs.reset();
+    }
+
     DynamicAttrDefs newDynamicAttrs{std::move(*dynamicAttrs), alloc};
     dynamicAttrs.emplace(std::move(newDynamicAttrs), alloc);
     if (inheritFromExprs)
@@ -418,19 +448,18 @@ void ExprAttrs::bindVars(EvalState & es, const std::shared_ptr<const StaticEnv> 
 
     if (recursive) {
         auto newEnv = [&]() -> std::shared_ptr<const StaticEnv> {
-            auto newEnv = std::make_shared<StaticEnv>(nullptr, env, attrs->size());
+            auto newEnv = std::make_shared<StaticEnv>(nullptr, env, defs.size());
 
-            Displacement displ = 0;
-            for (auto & i : *attrs)
-                newEnv->vars.emplace_back(i.first, i.second.displ = displ++);
+            for (auto & def : defs)
+                newEnv->vars.emplace_back(def.name, def.displ);
             return newEnv;
         }();
 
-        // No need to sort newEnv since attrs is in sorted order.
+        // No need to sort newEnv since defs is in sorted order.
 
         auto inheritFromEnv = bindInheritSources(es, newEnv);
-        for (auto & i : *attrs)
-            i.second.e->bindVars(es, i.second.chooseByKind(newEnv, env, inheritFromEnv));
+        for (auto & def : defs)
+            def.e->bindVars(es, def.chooseByKind(newEnv, env, inheritFromEnv));
 
         for (auto & i : *dynamicAttrs) {
             i.nameExpr->bindVars(es, newEnv);
@@ -439,8 +468,8 @@ void ExprAttrs::bindVars(EvalState & es, const std::shared_ptr<const StaticEnv> 
     } else {
         auto inheritFromEnv = bindInheritSources(es, env);
 
-        for (auto & i : *attrs)
-            i.second.e->bindVars(es, i.second.chooseByKind(env, env, inheritFromEnv));
+        for (auto & def : defs)
+            def.e->bindVars(es, def.chooseByKind(env, env, inheritFromEnv));
 
         for (auto & i : *dynamicAttrs) {
             i.nameExpr->bindVars(es, env);
@@ -506,19 +535,18 @@ void ExprLet::bindVars(EvalState & es, const std::shared_ptr<const StaticEnv> & 
 {
     attrs->moveDataToAllocator(es.mem.exprs.alloc);
     auto newEnv = [&]() -> std::shared_ptr<const StaticEnv> {
-        auto newEnv = std::make_shared<StaticEnv>(nullptr, env, attrs->attrs->size());
+        auto newEnv = std::make_shared<StaticEnv>(nullptr, env, attrs->defs.size());
 
-        Displacement displ = 0;
-        for (auto & i : *attrs->attrs)
-            newEnv->vars.emplace_back(i.first, i.second.displ = displ++);
+        for (auto & def : attrs->defs)
+            newEnv->vars.emplace_back(def.name, def.displ);
         return newEnv;
     }();
 
-    // No need to sort newEnv since attrs->attrs is in sorted order.
+    // No need to sort newEnv since attrs->defs is in sorted order.
 
     auto inheritFromEnv = attrs->bindInheritSources(es, newEnv);
-    for (auto & i : *attrs->attrs)
-        i.second.e->bindVars(es, i.second.chooseByKind(newEnv, env, inheritFromEnv));
+    for (auto & def : attrs->defs)
+        def.e->bindVars(es, def.chooseByKind(newEnv, env, inheritFromEnv));
 
     if (es.debugRepl)
         es.exprEnvs.insert(std::make_pair(this, newEnv));
@@ -626,15 +654,6 @@ void ExprLambda::setDocComment(DocComment docComment)
         // belongs in the same conditional.
         body->setDocComment(docComment);
     }
-};
-
-/* Symbol table. */
-
-size_t SymbolTable::totalSize() const
-{
-    size_t n = 0;
-    dump([&](SymbolStr s) { n += s.size(); });
-    return n;
 }
 
 std::string DocComment::getInnerText(const PosTable & positions) const

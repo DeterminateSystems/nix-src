@@ -8,7 +8,6 @@
 #include <memory_resource>
 #include <algorithm>
 
-#include "nix/expr/gc-small-vector.hh"
 #include "nix/expr/value.hh"
 #include "nix/expr/symbol-table.hh"
 #include "nix/expr/eval-error.hh"
@@ -18,6 +17,8 @@
 #include "nix/util/pos-table.hh"
 #include "nix/util/error.hh"
 #include "nix/util/bump-memory-resource.hh"
+
+#include <boost/unordered/concurrent_flat_map_fwd.hpp>
 
 namespace nix {
 
@@ -92,8 +93,6 @@ typedef std::vector<AttrName> AttrSelectionPath;
 
 std::string showAttrSelectionPath(const SymbolTable & symbols, std::span<const AttrName> attrPath);
 
-using UpdateQueue = SmallTemporaryValueVector<conservativeStackReservation>;
-
 /* Abstract syntax of Nix expressions. */
 
 struct Expr
@@ -103,7 +102,7 @@ struct Expr
         Symbol sub, lessThan, mul, div, or_, findFile, nixPath, body;
     };
 
-    static Counter nrExprs;
+    NIX_COUNTER(nrExprs);
 
     Expr()
     {
@@ -120,18 +119,12 @@ struct Expr
     /**
      * Create a thunk for the delayed computation of the given expression
      * in the given environment. But if the expression is a variable,
-     * then look it up right away. This significantly reduces the number
-     * of thunks allocated.
+     * then look it up right away, and if it is a literal or a lambda,
+     * return its value directly, since those are already in weak head
+     * normal form. This significantly reduces the number of thunks
+     * allocated.
      */
     virtual Value * maybeThunk(EvalState & state, Env & env);
-
-    /**
-     * Only called when performing an attrset update: `//` or similar.
-     * Instead of writing to a Value &, this function writes to an UpdateQueue.
-     * This allows the expression to perform multiple updates in a delayed manner, gathering up all the updates before
-     * applying them.
-     */
-    virtual void evalForUpdate(EvalState & state, Env & env, UpdateQueue & q, std::string_view errorCtx);
     virtual void setName(Symbol name);
     virtual void setDocComment(DocComment docComment) {};
 
@@ -209,13 +202,15 @@ struct ExprString : Expr
 
 struct ExprPath : Expr
 {
-    ref<SourceAccessor> accessor;
     Value v;
 
-    ExprPath(std::pmr::polymorphic_allocator<char> & alloc, ref<SourceAccessor> accessor, std::string_view sv)
-        : accessor(accessor)
+    /**
+     * @param accessor Must outlive this `ExprPath`. Use
+     * `Exprs::addPath()`, which ensures that.
+     */
+    ExprPath(std::pmr::polymorphic_allocator<char> & alloc, SourceAccessor & accessor, std::string_view sv)
     {
-        v.mkPath(&*accessor, StringData::make(*alloc.resource(), sv));
+        v.mkPath(&accessor, StringData::make(*alloc.resource(), sv));
     }
 
     Value * maybeThunk(EvalState & state, Env & env) override;
@@ -372,9 +367,19 @@ struct ExprAttrs : Expr
         };
 
         Kind kind;
+        /**
+         * The name of the attribute. This is only set for the
+         * elements of `ExprAttrs::defs`; in `ExprAttrs::attrs`, the
+         * name is the key.
+         */
+        Symbol name;
         Expr * e;
         PosIdx pos;
-        Displacement displ = 0; // displacement
+        /**
+         * The displacement of the attribute in the environment of a
+         * `rec` or a `let`, which is its index in `ExprAttrs::defs`.
+         */
+        Displacement displ = 0;
         AttrDef(Expr * e, const PosIdx & pos, Kind kind = Kind::Plain)
             : kind(kind)
             , e(e)
@@ -398,10 +403,28 @@ struct ExprAttrs : Expr
 
     typedef std::pmr::map<Symbol, AttrDef> AttrDefs;
     /**
-     * attrs will never be null. we use std::optional so that we can call emplace() to re-initialize the value with a
-     * new pmr::map using a different allocator (move assignment will copy into the old allocator)
+     * The static attributes while this expression is being parsed, which requires looking up and inserting attributes
+     * by name. `bindVars()` moves them to `defs` (see `moveDataToAllocator()`), after which this is unset.
      */
     std::optional<AttrDefs> attrs;
+
+    /**
+     * The static attributes once this expression has been bound (see `bindVars()`), sorted by name. Evaluation only
+     * needs to traverse them in order, and occasionally to look one up (see `findDef()`), for which an array is faster
+     * than a map. The index of an attribute is also its displacement in the environment of a `rec` or a `let`.
+     */
+    std::span<AttrDef> defs;
+
+    /**
+     * Look up a static attribute in `defs`. Returns a null pointer if there is no attribute named `name`.
+     */
+    const AttrDef * findDef(Symbol name) const
+    {
+        auto i = std::lower_bound(
+            defs.begin(), defs.end(), name, [](const AttrDef & def, Symbol name) { return def.name < name; });
+        return i != defs.end() && i->name == name ? &*i : nullptr;
+    }
+
     std::unique_ptr<std::pmr::vector<Expr *>> inheritFromExprs;
 
     struct DynamicAttrDef
@@ -416,7 +439,8 @@ struct ExprAttrs : Expr
 
     typedef std::pmr::vector<DynamicAttrDef> DynamicAttrDefs;
     /**
-     * dynamicAttrs will never be null. See comment on AttrDefs above.
+     * dynamicAttrs will never be null. We use std::optional so that we can call emplace() to re-initialize the value
+     * with a new pmr::vector using a different allocator (move assignment will copy into the old allocator)
      */
     std::optional<DynamicAttrDefs> dynamicAttrs;
     ExprAttrs(const PosIdx & pos)
@@ -439,6 +463,11 @@ struct ExprAttrs : Expr
     std::shared_ptr<const StaticEnv> bindInheritSources(EvalState & es, const std::shared_ptr<const StaticEnv> & env);
     Env * buildInheritFromEnv(EvalState & state, Env & up);
     void showBindings(const SymbolTable & symbols, std::ostream & str) const;
+
+    /**
+     * Move the data of this expression to `alloc`. The static attributes are moved from the map `attrs` to the array
+     * `defs`, which gives them their displacements.
+     */
     void moveDataToAllocator(std::pmr::polymorphic_allocator<char> & alloc);
 };
 
@@ -580,6 +609,7 @@ public:
         : ExprLambda(positions, alloc, pos, Symbol(), formals, body) {};
 
     void setName(Symbol name) override;
+    Value * maybeThunk(EvalState & state, Env & env) override;
     std::string showNamePos(const EvalState & state) const;
 
     PosIdx getPos() const override
@@ -595,7 +625,7 @@ struct ExprCall : Expr
 {
     Expr * fun;
     /**
-     * args will never be null. See comment on ExprAttrs::AttrDefs below.
+     * args will never be null. See comment on ExprAttrs::dynamicAttrs above.
      */
     std::optional<std::pmr::vector<Expr *>> args;
     PosIdx pos;
@@ -739,7 +769,7 @@ struct ExprOpNot : Expr
     struct name : Expr            \
     {                             \
         MakeBinOpMembers(name, s) \
-    }
+    };
 
 MakeBinOp(ExprOpEq, "==");
 MakeBinOp(ExprOpNEq, "!=");
@@ -750,14 +780,7 @@ MakeBinOp(ExprOpConcatLists, "++");
 
 struct ExprOpUpdate : Expr
 {
-private:
-    /** Special case for merging of two attrsets. */
-    void eval(EvalState & state, Value & v, Value & v1, Value & v2);
-    void evalForUpdate(EvalState & state, Env & env, UpdateQueue & q);
-
-public:
-    MakeBinOpMembers(ExprOpUpdate, "//");
-    virtual void evalForUpdate(EvalState & state, Env & env, UpdateQueue & q, std::string_view errorCtx) override;
+    MakeBinOpMembers(ExprOpUpdate, "//")
 };
 
 struct ExprConcatStrings : Expr
@@ -812,28 +835,27 @@ struct ExprPos : Expr
     COMMON_METHODS
 };
 
-/* only used to mark thunks as black holes. */
-struct ExprBlackHole : Expr
-{
-    void show(const SymbolTable & symbols, std::ostream & str) const override {}
-
-    void eval(EvalState & state, Env & env, Value & v) override;
-
-    void bindVars(EvalState & es, const std::shared_ptr<const StaticEnv> & env) override {}
-
-    [[noreturn]] static void throwInfiniteRecursionError(EvalState & state, Value & v);
-};
-
-extern ExprBlackHole eBlackHole;
-
 class Exprs
 {
     /* Thread-safe fallback resource, which might be a bit slower. */
     std::pmr::synchronized_pool_resource fallbackResource;
     BumpMemoryResource buffer{BumpMemoryResource::defaultReserveSize, &fallbackResource};
 
+    /**
+     * The source accessors referenced by `ExprPath`s, indexed by
+     * their numbers. `Expr`s are allocated in an arena and never
+     * destroyed, so they can't own these themselves: that would keep
+     * the accessors (and anything they refer to, such as the store)
+     * alive forever.
+     */
+    const ref<boost::concurrent_flat_map<size_t, ref<SourceAccessor>>> pathAccessors;
+
 public:
     std::pmr::polymorphic_allocator<char> alloc{&buffer};
+
+    Exprs();
+
+    ExprPath * addPath(const ref<SourceAccessor> & accessor, std::string_view path);
 
     template<class C>
     [[gnu::always_inline]]

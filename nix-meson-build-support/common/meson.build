@@ -92,11 +92,28 @@ if is_using_libstdcxx
   add_project_arguments('-D_GLIBCXX_USE_TBB_PAR_BACKEND=0', language : 'cpp')
 endif
 
-# Darwin ld doesn't like "X.Y.ZpreABCD+W"
-nix_soversion = meson.project_version().split('+')[0].split('pre')[0]
+# Unless assertions are disabled, every operation on a Boost concurrent
+# container (e.g. boost::concurrent_flat_map) checks that it's not being called
+# reentrantly from a visitation function of the same container. This check
+# keeps a per-thread list of the containers being accessed, which requires a
+# call to __tls_get_addr() per operation, so disable it.
+add_project_arguments(
+  '-DBOOST_UNORDERED_DISABLE_REENTRANCY_CHECK',
+  language : 'cpp',
+)
+
+cxx = meson.get_compiler('cpp')
+
+# Clang does not support prelinking on static builds
+if cxx.get_id() == 'clang' and get_option('default_library') == 'static'
+  prelink = false
+else
+  prelink = true
+endif
 
 subdir('assert-fail')
 subdir('asan-options')
+subdir('cxa-throw')
 if not meson.is_subproject()
   subdir('clang-tidy')
 endif

@@ -1,3 +1,4 @@
+#include "nix/store/async-path-writer.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/expr/eval-inline.hh"
@@ -10,15 +11,18 @@
 #include "nix/store/names.hh"
 #include "nix/store/path-references.hh"
 #include "nix/store/store-api.hh"
-#include "nix/util/mounted-source-accessor.hh"
 #include "nix/util/util.hh"
 #include "nix/util/os-string.hh"
 #include "nix/util/processes.hh"
 #include "nix/expr/value-to-json.hh"
 #include "nix/expr/value-to-xml.hh"
 #include "nix/expr/primops.hh"
+#include "nix/expr/parallel-eval.hh"
 #include "nix/fetchers/fetch-to-store.hh"
 #include "nix/util/sort.hh"
+#include "nix/util/mounted-source-accessor.hh"
+#include "nix/expr/provenance.hh"
+#include "nix/util/override-provenance-source-accessor.hh"
 
 #include <boost/container/small_vector.hpp>
 #include <boost/unordered/concurrent_flat_map.hpp>
@@ -32,7 +36,6 @@
 #include <algorithm>
 #include <cstring>
 #include <sstream>
-#include <regex>
 
 #ifndef _WIN32
 #  include <dlfcn.h>
@@ -52,19 +55,12 @@ RegisterPrimOp::PrimOps & RegisterPrimOp::primOps()
  * Miscellaneous
  *************************************************************/
 
-static inline Value * mkString(EvalState & state, const std::csub_match & match)
-{
-    Value * v = state.allocValue();
-    v->mkString({match.first, match.second}, state.mem);
-    return v;
-}
-
 std::string EvalState::realiseString(Value & s, StorePathSet * storePathsOutMaybe, bool isIFD, const PosIdx pos)
 {
     nix::NixStringContext stringContext;
     auto rawStr = coerceToString(pos, s, stringContext, "while realising a string").toOwned();
     auto rewrites = realiseContext(stringContext, storePathsOutMaybe, isIFD);
-    ensureLazyPathsCopied(stringContext);
+
     return nix::rewriteStrings(rawStr, rewrites);
 }
 
@@ -75,6 +71,7 @@ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathS
 
     for (auto & c : context) {
         auto ensureValid = [&](const StorePath & p) {
+            waitForPath(p);
             if (!store->isValidPath(p))
                 error<InvalidPathError>(p).debugThrow();
         };
@@ -89,9 +86,8 @@ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathS
                     ensureValid(b.drvPath->getBaseStorePath());
                 },
                 [&](const NixStringContextElem::Opaque & o) {
-                    /* If the path happens to be mounted on the storeFS, that means it's lazy path string and would get
-                       copied to the store on-demand (when referenced in a derivation). The string is equal to final
-                       store path where the store object would end up (the path is hashed before mounting). */
+                    // We consider virtual store paths valid here. They'll
+                    // be devirtualized if needed elsewhere.
                     if (!storeFS->getMount(CanonPath(store->printStorePath(o.path))))
                         ensureValid(o.path);
                     if (maybePathsOut)
@@ -102,6 +98,9 @@ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathS
                     ensureValid(d.drvPath);
                     if (maybePathsOut)
                         maybePathsOut->emplace(d.drvPath);
+                },
+                [&](const NixStringContextElem::Path & p) {
+                    // FIXME: do something?
                 },
             },
             c.raw);
@@ -163,8 +162,7 @@ StringMap EvalState::realiseContext(const NixStringContext & context, StorePathS
     return res;
 }
 
-SourcePath EvalState::realisePath(
-    const PosIdx pos, Value & v, std::optional<SymlinkResolution> resolveSymlinks, CopyLazyPaths copyLazyPaths)
+SourcePath EvalState::realisePath(const PosIdx pos, Value & v, std::optional<SymlinkResolution> resolveSymlinks)
 {
     NixStringContext context;
 
@@ -173,8 +171,6 @@ SourcePath EvalState::realisePath(
     try {
         if (!context.empty() && path.accessor == rootFS) {
             auto rewrites = realiseContext(context);
-            if (copyLazyPaths == CopyLazyPaths::Copy)
-                ensureLazyPathsCopied(context);
             path = {path.accessor, CanonPath(rewriteStrings(path.path.abs(), rewrites))};
         }
         return resolveSymlinks ? path.resolveSymlinks(*resolveSymlinks) : path;
@@ -228,29 +224,26 @@ void derivationToValue(
     auto path2 = path.path.abs();
     Derivation drv = state.store->readDerivation(storePath);
     auto attrs = state.buildBindings(3 + drv.outputs.size());
-    attrs.alloc(state.s.drvPath)
-        .mkString(
-            path2,
-            {
-                NixStringContextElem::DrvDeep{.drvPath = storePath},
-            },
-            state.mem);
-    attrs.alloc(state.s.name).mkString(drv.env["name"], state.mem);
+    attrs.alloc(
+        state.s.drvPath,
+        path2,
+        NixStringContext{
+            NixStringContextElem::DrvDeep{.drvPath = storePath},
+        },
+        state.mem);
+    attrs.alloc(state.s.name, drv.env["name"], state.mem);
 
     auto list = state.buildList(drv.outputs.size());
     for (const auto & [i, o] : enumerate(drv.outputs)) {
         mkOutputString(state, attrs, storePath, o);
-        (list[i] = state.allocValue())->mkString(o.first, state.mem);
+        list[i] = state.allocValue(o.first, state.mem);
     }
-    attrs.alloc(state.s.outputs).mkList(list);
-
-    auto w = state.allocValue();
-    w->mkAttrs(attrs);
+    attrs.alloc(state.s.outputs, list);
 
     auto vImportedDrvToDerivation = state.allocValue();
     state.evalFile(state.importedDrvToDerivation, *vImportedDrvToDerivation); // has caching
 
-    v.mkApp(vImportedDrvToDerivation, w);
+    v.mkApp(vImportedDrvToDerivation, state.allocValue(attrs.finish()));
     state.forceAttrs(v, pos, "while calling imported-drv-to-derivation.nix.gen.hh");
 }
 
@@ -296,10 +289,13 @@ static void import(EvalState & state, const PosIdx pos, Value & vPath, Value * v
 
     // FIXME
     auto isValidDerivationInStore = [&]() -> std::optional<StorePath> {
-        if (!state.store->isStorePath(path2))
+        /* Check the extension first, since `isStorePath()` is
+           relatively expensive if it fails. */
+        if (!isDerivation(path2) || !state.store->isStorePath(path2))
             return std::nullopt;
         auto storePath = state.store->parseStorePath(path2);
-        if (!(state.store->isValidPath(storePath) && isDerivation(path2)))
+        state.waitForPath(storePath);
+        if (!state.store->isValidPath(storePath))
             return std::nullopt;
         return storePath;
     };
@@ -441,11 +437,10 @@ static RegisterPrimOp primop_import(
 /* !!! Should we pass the Pos or the file name too? */
 extern "C" typedef void (*ValueInitializer)(EvalState & state, Value & v);
 
-/* Load a ValueInitializer from a DSO and return whatever it initializes. FIXME: This doesn't
-   work with chroot stores. */
+/* Load a ValueInitializer from a DSO and return whatever it initializes */
 void prim_importNative(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
-    auto path = state.realisePath(pos, *args[0], SymlinkResolution::Full, EvalState::CopyLazyPaths::Copy);
+    auto path = state.realisePath(pos, *args[0]);
 
     std::string sym(
         state.forceStringNoCtx(*args[1], pos, "while evaluating the second argument passed to builtins.importNative"));
@@ -472,7 +467,7 @@ void prim_importNative(EvalState & state, const PosIdx pos, Value ** args, Value
     /* We don't dlclose because v may be a primop referencing a function in the shared object file */
 }
 
-/* Execute a program and parse its output. FIXME: This doesn't work with chroot stores. */
+/* Execute a program and parse its output */
 void prim_exec(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
     state.forceList(*args[0], pos, "while evaluating the first argument passed to builtins.exec");
@@ -510,7 +505,6 @@ void prim_exec(EvalState & state, const PosIdx pos, Value ** args, Value & v)
             .debugThrow();
     }
 
-    state.ensureLazyPathsCopied(context);
     auto output = runProgram(program, true, toOsStrings(std::move(commandArgs)));
     Expr * parsed;
     try {
@@ -783,10 +777,12 @@ struct CompareValues
     }
 };
 
-typedef std::list<Value *, gc_allocator<Value *>> ValueList;
-
 static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
+    /* The values are rooted via RootValue, so the lists themselves
+       don't need to be visible to the GC. */
+    using ValueList = std::list<RootValue>;
+
     state.forceAttrs(*args[0], noPos, "while evaluating the first argument passed to builtins.genericClosure");
 
     /* Get the start set. */
@@ -800,7 +796,7 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
 
     ValueList workSet;
     for (auto elem : startSet->value->listView())
-        workSet.push_back(elem);
+        workSet.push_back(RootValue(elem));
 
     if (startSet->value->listSize() == 0) {
         v = *startSet->value;
@@ -821,7 +817,7 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
     auto cmp = CompareValues(state, noPos, "");
     std::map<Value *, Value *, decltype(cmp)> keyToElem(cmp);
     while (!workSet.empty()) {
-        Value * e = *(workSet.begin());
+        Value * e = **workSet.begin();
         workSet.pop_front();
 
         try {
@@ -866,7 +862,7 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
             }
             throw;
         }
-        res.push_back(e);
+        res.push_back(RootValue(e));
 
         /* Call the `operator' function with `e' as argument. */
         Value newElements;
@@ -881,7 +877,7 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
             for (auto elem : newElements.listView()) {
                 state.forceValue(*elem, noPos); // "while evaluating one one of the elements returned by the `operator`
                                                 // passed to builtins.genericClosure");
-                workSet.push_back(elem);
+                workSet.push_back(RootValue(elem));
             }
         } catch (Error & err) {
             err.addTrace(
@@ -896,7 +892,7 @@ static void prim_genericClosure(EvalState & state, const PosIdx pos, Value ** ar
     /* Create the result list. */
     auto list = state.buildList(res.size());
     for (const auto & [n, i] : enumerate(res))
-        list[n] = i;
+        list[n] = *i;
     v.mkList(list);
 }
 
@@ -1018,20 +1014,32 @@ static RegisterPrimOp primop_throw(
 
 static void prim_addErrorContext(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
+    std::exception_ptr error;
     try {
         state.forceValue(*args[1], pos);
         v = *args[1];
+        return;
+    } catch (Error &) {
+        error = std::current_exception();
+    }
+
+    /* Evaluate the message outside of the catch handler: it may force
+       thunks and thereby suspend the current fiber, which is not
+       allowed while an exception is being handled. */
+    NixStringContext context;
+    auto message = state
+                       .coerceToString(
+                           pos,
+                           *args[0],
+                           context,
+                           "while evaluating the error message passed to builtins.addErrorContext",
+                           false,
+                           false)
+                       .toOwned();
+
+    try {
+        std::rethrow_exception(error);
     } catch (Error & e) {
-        NixStringContext context;
-        auto message = state
-                           .coerceToString(
-                               pos,
-                               *args[0],
-                               context,
-                               "while evaluating the error message passed to builtins.addErrorContext",
-                               false,
-                               false)
-                           .toOwned();
         e.addTrace(nullptr, HintFmt(message), TracePrint::Always);
         throw;
     }
@@ -1179,7 +1187,7 @@ static RegisterPrimOp primop_floor({
         a NixInt and if `*number* < -9007199254740992` or `*number* > 9007199254740992`.
 
         If the datatype of *number* is neither a NixInt (signed 64-bit integer) nor a NixFloat
-        (IEEE-754 double-precision floating-point number), an evaluation error will be thrown.
+        (IEEE-754 double-precision floating-point number), an evaluation error is thrown.
     )",
     .impl = prim_floor,
 });
@@ -1226,7 +1234,7 @@ static RegisterPrimOp primop_tryEval({
       `false` if an error was thrown) and `value`, equalling *e* if
       successful and `false` otherwise. `tryEval` only prevents
       errors created by `throw` or `assert` from being thrown.
-      Errors `tryEval` doesn't catch are, for example, those created
+      Errors that `tryEval` doesn't catch are, for example, those created
       by `abort` and type errors generated by builtins. Also note that
       this doesn't evaluate *e* deeply, so `let e = { x = throw ""; };
       in (builtins.tryEval e).success` is `true`. Using
@@ -1379,7 +1387,7 @@ static RegisterPrimOp primop_warn({
       [`debugger-on-trace`](@docroot@/command-ref/conf-file.md#conf-debugger-on-trace)
       or [`debugger-on-warn`](@docroot@/command-ref/conf-file.md#conf-debugger-on-warn)
       option is set to `true` and the `--debugger` flag is given, the
-      interactive debugger will be started when `warn` is called (like
+      interactive debugger is started when `warn` is called (like
       [`break`](@docroot@/language/builtins.md#builtins-break)).
 
       If the
@@ -1403,20 +1411,34 @@ static void prim_second(EvalState & state, const PosIdx pos, Value ** args, Valu
  * Derivations
  *************************************************************/
 
-static void derivationStrictInternal(EvalState & state, std::string_view name, const Bindings * attrs, Value & v);
+static void derivationStrictInternal(
+    EvalState & state,
+    std::string_view name,
+    const Bindings * attrs,
+    Value & v,
+    std::shared_ptr<const Provenance> provenance,
+    bool acceptMeta);
 
-/* Construct (as a unobservable side effect) a Nix derivation
-   expression that performs the derivation described by the argument
-   set.  Returns the original set extended with the following
-   attributes: `outPath' containing the primary output path of the
-   derivation; `drvPath' containing the path of the Nix expression;
-   and `type' set to `derivation' to indicate that this is a
-   derivation. */
-static void prim_derivationStrict(EvalState & state, const PosIdx pos, Value ** args, Value & v)
+static void prim_derivationStrictGeneric(EvalState & state, const PosIdx pos, Value ** args, Value & v, bool acceptMeta)
 {
     state.forceAttrs(*args[0], pos, "while evaluating the argument passed to builtins.derivationStrict");
 
     auto attrs = args[0]->attrs();
+
+    /* If parallel eval is enabled, then start instantiating the
+       dependencies of this derivation in the background: a single
+       work item walks the attributes (forcing them itself, since
+       they're typically cheap) and spawns the instantiation of every
+       derivation it finds, which in turn does the same for *its*
+       dependencies. Skip this when the workers already have a backlog
+       (e.g. `nix flake show` on a big flake): the background work
+       would then only compete with the main evaluation for the same
+       thunks and cores. */
+    if (state.executor->enabled && !state.executor->hasBacklog()) {
+        Executor::WorkItems work;
+        state.addWork(work, 0, [v(RootValue(args[0])), &state]() { state.forceValueDeepParallel(**v, noPos, false); });
+        state.executor->spawn(std::move(work));
+    }
 
     /* Figure out the name first (for stack backtraces). */
     auto nameAttr =
@@ -1432,7 +1454,7 @@ static void prim_derivationStrict(EvalState & state, const PosIdx pos, Value ** 
     }
 
     try {
-        derivationStrictInternal(state, drvName, attrs, v);
+        derivationStrictInternal(state, drvName, attrs, v, state.evalContext.provenance, acceptMeta);
     } catch (Error & e) {
         Pos pos = state.positions[nameAttr->pos];
         /*
@@ -1463,6 +1485,18 @@ static void prim_derivationStrict(EvalState & state, const PosIdx pos, Value ** 
     }
 }
 
+/* Construct a Nix derivation with metadata provenance */
+static RegisterPrimOp primop_derivationStrictWithMeta(
+    PrimOp{
+        .name = "derivationStrictWithMeta",
+        .arity = 1,
+        .impl =
+            [](EvalState & state, const PosIdx pos, Value ** args, Value & v) {
+                prim_derivationStrictGeneric(state, pos, args, v, /*acceptMeta=*/true);
+            },
+        .internal = true,
+    });
+
 /**
  * Early validation for the derivation name, for better error message.
  * It is checked again when constructing store paths.
@@ -1486,7 +1520,13 @@ static void checkDerivationName(EvalState & state, std::string_view drvName)
     }
 }
 
-static void derivationStrictInternal(EvalState & state, std::string_view drvName, const Bindings * attrs, Value & v)
+static void derivationStrictInternal(
+    EvalState & state,
+    std::string_view drvName,
+    const Bindings * attrs,
+    Value & v,
+    std::shared_ptr<const Provenance> provenance,
+    bool acceptMeta)
 {
     checkDerivationName(state, drvName);
 
@@ -1611,7 +1651,19 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
                the environment. */
             default:
 
-                if (jsonObject) {
+                if (acceptMeta && i->name == EvalState::s.__meta) {
+                    if (experimentalFeatureSettings.isEnabled(Xp::Provenance)) {
+                        state.forceAttrs(*i->value, pos, "while evaluating __meta");
+                        NixStringContext ctx;
+                        auto obj = printValueAsJSON(state, true, *i->value, pos, ctx);
+
+                        if (!ctx.empty())
+                            throw Error("Derivation __meta provenance can't contain string context like store paths.");
+
+                        provenance =
+                            std::make_shared<const DerivationProvenance>(provenance, make_ref<nlohmann::json>(obj));
+                    }
+                } else if (jsonObject) {
 
                     if (i->name == state.s.structuredAttrs)
                         continue;
@@ -1735,6 +1787,10 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
     /* Everything in the context of the strings in the derivation
        attributes should be added as dependencies of the resulting
        derivation. */
+    StringMap rewrites;
+
+    std::optional<std::string> drvS;
+
     for (auto & c : context) {
         std::visit(
             overloaded{
@@ -1746,6 +1802,8 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
                 [&](const NixStringContextElem::DrvDeep & d) {
                     /* !!! This doesn't work if readOnlyMode is set. */
                     StorePathSet refs;
+                    // FIXME: don't need to wait, we only need the references.
+                    state.waitForPath(d.drvPath);
                     state.store->computeFSClosure(d.drvPath, refs);
                     for (auto & j : refs) {
                         drv.inputSrcs.insert(j);
@@ -1758,12 +1816,25 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
                     drv.inputDrvs.ensureSlot(*b.drvPath).value.insert(b.output);
                 },
                 [&](const NixStringContextElem::Opaque & o) {
-                    state.ensureLazyPathCopied(o.path);
-                    drv.inputSrcs.insert(o.path);
+                    drv.inputSrcs.insert(state.devirtualize(o.path, &rewrites));
+                },
+                [&](const NixStringContextElem::Path & p) {
+                    if (!drvS)
+                        drvS = drv.unparse(*state.store, true);
+                    if (drvS->find(p.storePath.to_string()) != drvS->npos) {
+                        auto devirtualized = state.devirtualize(p.storePath, &rewrites);
+                        warn(
+                            "Using 'builtins.derivation' to create a derivation named '%s' that references the store path '%s' without a proper context. "
+                            "The resulting derivation will not have a correct store reference, so this is unreliable and may stop working in the future.",
+                            drvName,
+                            state.store->printStorePath(devirtualized));
+                    }
                 },
             },
             c.raw);
     }
+
+    drv.applyRewrites(rewrites);
 
     /* Do we have all required attributes? */
     if (drv.builder == "")
@@ -1851,13 +1922,11 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
         drv.fillInOutputPaths(*state.store);
     }
 
-    /* Write the resulting term into the Nix store directory.
-
-       Unless we are in read-only mode, that is, in which case we do not
-       write anything. Users commonly do this to speed up evaluation in
-       contexts where they don't actually want to build anything. */
-    auto drvPath =
-        settings.readOnlyMode ? computeStorePath(*state.store, drv) : state.store->writeDerivation(drv, state.repair);
+    /* Write the resulting term into the Nix store directory. The
+       writer handles read-only mode (in which case nothing is written,
+       which users commonly rely on to speed up evaluation in contexts
+       where they don't actually want to build anything). */
+    auto drvPath = state.store->writeDerivation(*state.asyncPathWriter, drv, state.repair, provenance);
     auto drvPathS = state.store->printStorePath(drvPath);
 
     printMsg(lvlChatty, "instantiated '%1%' -> '%2%'", drvName, drvPathS);
@@ -1871,24 +1940,34 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
     }
 
     auto result = state.buildBindings(1 + drv.outputs.size());
-    result.alloc(state.s.drvPath)
-        .mkString(
-            drvPathS,
-            {
-                NixStringContextElem::DrvDeep{.drvPath = drvPath},
-            },
-            state.mem);
+    result.alloc(
+        state.s.drvPath,
+        drvPathS,
+        NixStringContext{
+            NixStringContextElem::DrvDeep{.drvPath = drvPath},
+        },
+        state.mem);
     for (auto & i : drv.outputs)
         mkOutputString(state, result, drvPath, i);
 
     v.mkAttrs(result);
 }
 
+/* Construct (as a unobservable side effect) a Nix derivation
+   expression that performs the derivation described by the argument
+   set.  Returns the original set extended with the following
+   attributes: `outPath' containing the primary output path of the
+   derivation; `drvPath' containing the path of the Nix expression;
+   and `type' set to `derivation' to indicate that this is a
+   derivation. */
 static RegisterPrimOp primop_derivationStrict(
     PrimOp{
         .name = "derivationStrict",
         .arity = 1,
-        .impl = prim_derivationStrict,
+        .impl =
+            [](EvalState & state, const PosIdx pos, Value ** args, Value & v) {
+                prim_derivationStrictGeneric(state, pos, args, v, /*acceptMeta=*/false);
+            },
     });
 
 /* Return a placeholder string for the specified output that will be
@@ -1972,8 +2051,12 @@ static void prim_storePath(EvalState & state, const PosIdx pos, Value ** args, V
     if (!state.store->isInStore(sourcePath.path.abs()))
         state.error<EvalError>("path '%1%' is not in the Nix store", sourcePath).atPos(pos).debugThrow();
     auto storePath = state.store->toStorePath(sourcePath.path.abs()).first;
-    if (!state.storeFS->getMount(CanonPath(state.store->printStorePath(storePath))) && !settings.readOnlyMode)
+    if (!state.storeFS->getMount(CanonPath(state.store->printStorePath(storePath))) && !settings.readOnlyMode) {
+        /* The path may still be being written asynchronously (e.g. by
+           `builtins.toFile`). */
+        state.waitForPath(storePath);
         state.store->ensurePath(storePath);
+    }
     context.insert(NixStringContextElem::Opaque{.path = storePath});
     v.mkString(sourcePath.path.abs(), context, state.mem);
 }
@@ -2123,15 +2206,17 @@ static void prim_readFile(EvalState & state, const PosIdx pos, Value ** args, Va
             .atPos(pos)
             .debugThrow();
     StorePathSet refs;
-    if (state.store->isInStore(path.path.abs())) {
-        try {
-            refs = state.store->queryPathInfo(state.store->toStorePath(path.path.abs()).first)->references;
-        } catch (Error &) { // FIXME: should be InvalidPathError
+    if (auto storePath = state.store->maybeToStorePath(path.path)) {
+        // Skip virtual paths since they don't have references and
+        // don't exist anyway.
+        if (!state.storeFS->getMount(CanonPath(state.store->printStorePath(storePath->first)))) {
+            if (auto info = state.store->maybeQueryPathInfo(storePath->first)) {
+                // Re-scan references to filter down to just the ones that actually occur in the file.
+                auto refsSink = PathRefScanSink::fromPaths(info->references);
+                refsSink << s;
+                refs = refsSink.getResultPaths();
+            }
         }
-        // Re-scan references to filter down to just the ones that actually occur in the file.
-        auto refsSink = PathRefScanSink::fromPaths(refs);
-        refsSink << s;
-        refs = refsSink.getResultPaths();
     }
     NixStringContext context;
     for (auto && p : std::move(refs)) {
@@ -2367,6 +2452,23 @@ static RegisterPrimOp primop_hashFile({
     .impl = prim_hashFile,
 });
 
+static RegisterPrimOp primop_narHash({
+    .name = "__narHash",
+    .args = {"p"},
+    .doc = R"(
+      Return an SRI representation of the SHA-256 hash of the NAR serialisation of the path *p*.
+    )",
+    .impl =
+        [](EvalState & state, const PosIdx pos, Value ** args, Value & v) {
+            auto path = state.realisePath(pos, *args[0]);
+            auto hash =
+                fetchToStore2(state.fetchSettings, *state.store, path.resolveSymlinks(), FetchMode::DryRun).second;
+            v.mkString(hash.to_string(HashFormat::SRI, true), state.mem);
+        },
+    // FIXME: may be useful to expose to the user.
+    .internal = true,
+});
+
 static const Value & fileTypeToString(EvalState & state, SourceAccessor::Type type)
 {
     struct Constants
@@ -2437,15 +2539,13 @@ static void prim_readDir(EvalState & state, const PosIdx pos, Value ** args, Val
 
     for (auto & [name, type] : entries) {
         if (!type) {
-            auto & attr = attrs.alloc(name);
             // Some filesystems or operating systems may not be able to return
             // detailed node info quickly in this case we produce a thunk to
             // query the file type lazily.
-            auto epath = state.allocValue();
-            epath->mkPath(path / name, state.mem);
+            auto epath = state.allocValue(path / name, state.mem);
             if (!readFileType)
                 readFileType = &state.getBuiltin("readFileType");
-            attr.mkApp(readFileType, epath);
+            attrs.alloc(name, Value::App{.left = readFileType, .right = epath});
         } else {
             // This branch of the conditional is much more likely.
             // Here we just stringize the directory entry type.
@@ -2694,15 +2794,24 @@ static void prim_toFile(EvalState & state, const PosIdx pos, Value ** args, Valu
 {
     NixStringContext context;
     auto name = state.forceStringNoCtx(*args[0], pos, "while evaluating the first argument passed to builtins.toFile");
-    auto contents =
-        state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.toFile");
+    std::string contents(
+        state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.toFile"));
 
     StorePathSet refs;
+    StringMap rewrites;
 
     for (auto c : context) {
-        if (auto p = std::get_if<NixStringContextElem::Opaque>(&c.raw)) {
-            state.ensureLazyPathCopied(p->path);
+        if (auto p = std::get_if<NixStringContextElem::Opaque>(&c.raw))
             refs.insert(p->path);
+        else if (auto p = std::get_if<NixStringContextElem::Path>(&c.raw)) {
+            if (contents.find(p->storePath.to_string()) != contents.npos) {
+                auto devirtualized = state.devirtualize(p->storePath, &rewrites);
+                warn(
+                    "Using 'builtins.toFile' to create a file named '%s' that references the store path '%s' without a proper context. "
+                    "The resulting file will not have a correct store reference, so this is unreliable and may stop working in the future.",
+                    name,
+                    state.store->printStorePath(devirtualized));
+            }
         } else
             state
                 .error<EvalError>(
@@ -2714,23 +2823,14 @@ static void prim_toFile(EvalState & state, const PosIdx pos, Value ** args, Valu
                 .debugThrow();
     }
 
-    auto storePath = settings.readOnlyMode ? state.store->makeFixedOutputPathFromCA(
-                                                 name,
-                                                 TextInfo{
-                                                     .hash = hashString(HashAlgorithm::SHA256, contents),
-                                                     .references = std::move(refs),
-                                                 })
-                                           : ({
-                                                 StringSource s{contents};
-                                                 state.store->addToStoreFromDump(
-                                                     s,
-                                                     name,
-                                                     FileSerialisationMethod::Flat,
-                                                     ContentAddressMethod::Raw::Text,
-                                                     HashAlgorithm::SHA256,
-                                                     refs,
-                                                     state.repair);
-                                             });
+    contents = rewriteStrings(contents, rewrites);
+
+    /* Write the file asynchronously. The writer skips paths it has
+       already written during this evaluation and handles read-only
+       mode. Any consumer of the resulting path waits for the write
+       to complete (see `EvalState::waitForPath()`). */
+    auto storePath = state.asyncPathWriter->addPath(
+        std::move(contents), std::string(name), std::move(refs), state.repair, state.evalContext.provenance);
 
     /* Note: we don't need to add `context' to the context of the
        result, since `storePath' itself has references to the paths
@@ -2873,11 +2973,23 @@ static void addPath(
                 name, ContentAddressWithReferences::fromParts(method, *expectedHash, {refs}));
 
         if (!expectedHash || !state.store->isValidPath(*expectedStorePath)) {
+            // FIXME: make this lazy?
             // FIXME: support refs in fetchToStore()?
+            auto path2 = path.resolveSymlinks();
+            // Don't use source path provenance if we have a filter applied, since we can't accurately
+            // record that. Instead, use the current global provenance, since it's better than nothing.
+            auto path3 = filter
+                ? SourcePath{
+                      make_ref<OverrideProvenanceSourceAccessor>(
+                          path2.accessor, state.evalContext.provenance),
+                      path2.path
+                  }
+                : path2;
+
             auto dstPath = refs.empty() ? fetchToStore(
                                               state.fetchSettings,
                                               *state.store,
-                                              path.resolveSymlinks(),
+                                              path3,
                                               settings.readOnlyMode ? FetchMode::DryRun : FetchMode::Copy,
                                               name,
                                               method,
@@ -2885,7 +2997,7 @@ static void addPath(
                                               state.repair)
                                         : state.store->addToStore(
                                               name,
-                                              path.resolveSymlinks(),
+                                              path3,
                                               method,
                                               HashAlgorithm::SHA256,
                                               refs,
@@ -2915,7 +3027,15 @@ static void prim_filterSource(EvalState & state, const PosIdx pos, Value ** args
     state.forceFunction(*args[0], pos, "while evaluating the first argument passed to builtins.filterSource");
 
     addPath(
-        state, pos, path.baseName(), path, args[0], ContentAddressMethod::Raw::NixArchive, std::nullopt, v, context);
+        state,
+        pos,
+        state.computeBaseName(path, pos),
+        path,
+        args[0],
+        ContentAddressMethod::Raw::NixArchive,
+        std::nullopt,
+        v,
+        context);
 }
 
 static RegisterPrimOp primop_filterSource({
@@ -3133,7 +3253,7 @@ void prim_getAttr(EvalState & state, const PosIdx pos, Value ** args, Value & v)
     auto i = state.getAttr(state.symbols.create(attr), args[1]->attrs(), "in the attribute set under consideration");
     // !!! add to stack trace?
     if (state.countCalls && i->pos)
-        state.attrSelects[i->pos]++;
+        state.incrAttrSelect(i->pos);
     state.forceValue(*i->value, pos);
     v = *i->value;
 }
@@ -3209,8 +3329,7 @@ static struct LazyPosAccessors
 
     void operator()(EvalState & state, const PosIdx pos, Value & line, Value & column)
     {
-        Value * posV = state.allocValue();
-        posV->mkInt(pos.id);
+        Value * posV = state.allocValue(NixInt(pos.id));
         line.mkApp(&lineOfPos, posV);
         column.mkApp(&columnOfPos, posV);
     }
@@ -3276,12 +3395,42 @@ static void prim_removeAttrs(EvalState & state, const PosIdx pos, Value ** args,
     }
     std::sort(names.begin(), names.end());
 
+    auto & oldAttrs = *args[0]->attrs();
+
+    /* Count the attributes that will be removed, so that we can
+       allocate a result of exactly the right size. If the list of
+       names is much shorter than the set, look up each name in the
+       set, which is O(k log n). Otherwise, do a simultaneous scan of
+       both, which is O(n + k). Note that `names` can contain
+       duplicates. */
+    size_t nrRemoved = 0;
+    if (names.size() * 16 <= oldAttrs.size()) {
+        Symbol prev;
+        for (auto & name : names) {
+            if (name.name != prev && oldAttrs.get(name.name))
+                ++nrRemoved;
+            prev = name.name;
+        }
+    } else {
+        std::set_intersection(
+            oldAttrs.begin(),
+            oldAttrs.end(),
+            names.begin(),
+            names.end(),
+            boost::make_function_output_iterator([&]([[maybe_unused]] auto && _) { ++nrRemoved; }));
+    }
+
+    if (nrRemoved == 0) {
+        /* Nothing to remove, so the result is the original set. */
+        v = *args[0];
+        return;
+    }
+
     /* Copy all attributes not in that set.  Note that we don't need
        to sort v.attrs because it's a subset of an already sorted
        vector. */
-    auto attrs = state.buildBindings(args[0]->attrs()->size());
-    std::set_difference(
-        args[0]->attrs()->begin(), args[0]->attrs()->end(), names.begin(), names.end(), std::back_inserter(attrs));
+    auto attrs = state.buildBindings(oldAttrs.size() - nrRemoved);
+    std::set_difference(oldAttrs.begin(), oldAttrs.end(), names.begin(), names.end(), std::back_inserter(attrs));
     v.mkAttrs(attrs.alreadySorted());
 }
 
@@ -3392,15 +3541,27 @@ static RegisterPrimOp primop_listToAttrs({
     .impl = prim_listToAttrs,
 });
 
-static void prim_intersectAttrs(EvalState & state, const PosIdx pos, Value ** args, Value & v)
+/**
+ * Store in `v` the attributes of `vRight` that also occur in `left`.
+ *
+ * This is not part of `prim_intersectAttrs()` so that `found` is not
+ * part of the stack frame of the latter while it's forcing its
+ * arguments.
+ */
+[[gnu::noinline]]
+static void intersectAttrs(EvalState & state, const Bindings & left, Value & vRight, Value & v)
 {
-    state.forceAttrs(*args[0], pos, "while evaluating the first argument passed to builtins.intersectAttrs");
-    state.forceAttrs(*args[1], pos, "while evaluating the second argument passed to builtins.intersectAttrs");
+    auto & right = *vRight.attrs();
 
-    auto & left = *args[0]->attrs();
-    auto & right = *args[1]->attrs();
+    /* We don't know the size of the result in advance, and most of
+       the time it's much smaller than the smallest of the two sets
+       (in Nixpkgs, it's usually empty). So we first collect the
+       result in a temporary vector, allowing us to allocate a
+       `Bindings` of exactly the right size.
 
-    auto attrs = state.buildBindings(std::min(left.size(), right.size()));
+       Note: the values in `found` are kept alive by `right`. */
+    boost::container::small_vector<Attr, 64> found;
+    found.reserve(std::min(left.size(), right.size()));
 
     // The current implementation has good asymptotic complexity and is reasonably
     // simple. Further optimization may be possible, but does not seem productive,
@@ -3444,17 +3605,35 @@ static void prim_intersectAttrs(EvalState & state, const PosIdx pos, Value ** ar
         for (auto & l : left) {
             auto r = right.get(l.name);
             if (r)
-                attrs.insert(*r);
+                found.push_back(*r);
         }
     } else {
         for (auto & r : right) {
             auto l = left.get(r.name);
             if (l)
-                attrs.insert(r);
+                found.push_back(r);
         }
     }
 
+    if (found.size() == right.size()) {
+        /* Every attribute in `right` also occurs in `left`, so the
+           result is `right`. */
+        v = vRight;
+        return;
+    }
+
+    auto attrs = state.buildBindings(found.size());
+    for (auto & attr : found)
+        attrs.insert(attr);
     v.mkAttrs(attrs.alreadySorted());
+}
+
+static void prim_intersectAttrs(EvalState & state, const PosIdx pos, Value ** args, Value & v)
+{
+    state.forceAttrs(*args[0], pos, "while evaluating the first argument passed to builtins.intersectAttrs");
+    state.forceAttrs(*args[1], pos, "while evaluating the second argument passed to builtins.intersectAttrs");
+
+    intersectAttrs(state, *args[0]->attrs(), *args[1], v);
 }
 
 static RegisterPrimOp primop_intersectAttrs({
@@ -3562,12 +3741,12 @@ static void prim_mapAttrs(EvalState & state, const PosIdx pos, Value ** args, Va
 
     auto attrs = state.buildBindings(args[1]->attrs()->size());
 
-    for (auto & i : *args[1]->attrs()) {
-        Value * vName = Value::toPtr(state.symbols[i.name]);
-        Value * vFun2 = state.allocValue();
-        vFun2->mkApp(args[0], vName);
-        attrs.alloc(i.name).mkApp(vFun2, i.value);
-    }
+    for (auto & i : *args[1]->attrs())
+        attrs.alloc(
+            i.name,
+            Value::App{
+                .left = state.allocValue(Value::App{.left = args[0], .right = Value::toPtr(state.symbols[i.name])}),
+                .right = i.value});
 
     v.mkAttrs(attrs.alreadySorted());
 }
@@ -3591,57 +3770,138 @@ static RegisterPrimOp primop_mapAttrs({
     .impl = prim_mapAttrs,
 });
 
+static void prim_filterAttrs(EvalState & state, const PosIdx pos, Value ** args, Value & v)
+{
+    state.forceAttrs(*args[1], pos, "while evaluating the second argument passed to builtins.filterAttrs");
+
+    if (args[1]->attrs()->empty()) {
+        v = *args[1];
+        return;
+    }
+
+    state.forceFunction(*args[0], pos, "while evaluating the first argument passed to builtins.filterAttrs");
+
+    auto attrs = state.buildBindings(args[1]->attrs()->size());
+
+    for (auto & i : *args[1]->attrs()) {
+        Value * vName = Value::toPtr(state.symbols[i.name]);
+        Value * callArgs[] = {vName, i.value};
+        Value res;
+        state.callFunction(*args[0], callArgs, res, noPos);
+        if (state.forceBool(
+                res, pos, "while evaluating the return value of the filtering function passed to builtins.filterAttrs"))
+            attrs.insert(i.name, i.value);
+    }
+
+    v.mkAttrs(attrs.alreadySorted());
+}
+
+static RegisterPrimOp primop_filterAttrs({
+    .name = "__filterAttrs",
+    .args = {"f", "attrset"},
+    .doc = R"(
+      Return an attribute set consisting of the attributes in *attrset* for which
+      the function *f* returns `true`. The function *f* is called with two arguments:
+      the name of the attribute and the value of the attribute. For example,
+
+      ```nix
+      builtins.filterAttrs (name: value: name == "foo") { foo = 1; bar = 2; }
+      ```
+
+      evaluates to `{ foo = 1; }`.
+    )",
+    .impl = prim_filterAttrs,
+});
+
+/**
+ * A (name, value) pair collected by primops that group values by name
+ * (`zipAttrsWith`, `groupBy`).
+ *
+ * Note that vectors of these can be invisible to the GC (provided that
+ * the values are reachable in some other way for the duration of the
+ * primop, e.g. from the primop's arguments), which avoids allocating
+ * GC-visible (uncollectable) storage for temporaries. The latter is
+ * expensive and a source of GC allocation lock contention during
+ * parallel evaluation.
+ */
+struct NameValue
+{
+    Symbol name;
+    Value * value;
+};
+
+/**
+ * Stably sort `items` by name, so that the values of equal names form
+ * contiguous runs in their original relative order, and return the
+ * number of distinct names. The resulting order is the same as that of
+ * a std::map<Symbol, ...>.
+ */
+static size_t sortByName(std::vector<NameValue> & items)
+{
+    std::stable_sort(
+        items.begin(), items.end(), [](const NameValue & a, const NameValue & b) { return a.name < b.name; });
+
+    size_t nrNames = 0;
+    for (size_t i = 0; i < items.size(); ++i)
+        if (i == 0 || items[i - 1].name != items[i].name)
+            nrNames++;
+    return nrNames;
+}
+
+/**
+ * Call `f(name, list)` for every distinct name in `items` (which must
+ * have been sorted with `sortByName()`), where `list` is a ListBuilder
+ * containing the values associated with that name.
+ */
+template<typename F>
+static void forEachByName(EvalState & state, const std::vector<NameValue> & items, F f)
+{
+    for (size_t i = 0; i < items.size();) {
+        auto sym = items[i].name;
+        size_t j = i;
+        while (j < items.size() && items[j].name == sym)
+            j++;
+        auto list = state.buildList(j - i);
+        for (size_t k = i; k < j; ++k)
+            list[k - i] = items[k].value;
+        f(sym, list);
+        i = j;
+    }
+}
+
 static void prim_zipAttrsWith(EvalState & state, const PosIdx pos, Value ** args, Value & v)
 {
-    // we will first count how many values are present for each given key.
-    // we then allocate a single attrset and pre-populate it with lists of
-    // appropriate sizes, stash the pointers to the list elements of each,
-    // and populate the lists. after that we replace the list in the every
-    // attribute with the merge function application. this way we need not
-    // use (slightly slower) temporary storage the GC does not know about.
-
-    struct Item
-    {
-        size_t size = 0;
-        size_t pos = 0;
-        std::optional<ListBuilder> list;
-    };
-
-    std::map<Symbol, Item, std::less<Symbol>, traceable_allocator<std::pair<const Symbol, Item>>> attrsSeen;
-
     state.forceFunction(*args[0], pos, "while evaluating the first argument passed to builtins.zipAttrsWith");
     state.forceList(*args[1], pos, "while evaluating the second argument passed to builtins.zipAttrsWith");
     const auto listItems = args[1]->listView();
 
+    size_t nrAttrs = 0;
     for (auto & vElem : listItems) {
         state.forceAttrs(
             *vElem, noPos, "while evaluating a value of the list passed as second argument to builtins.zipAttrsWith");
+        nrAttrs += vElem->attrs()->size();
+    }
+
+    /* The vector is invisible to the GC, but that's fine: the values are
+       kept alive by the attrsets in *args[1]. */
+    std::vector<NameValue> attrsSeen;
+    attrsSeen.reserve(nrAttrs);
+
+    for (auto & vElem : listItems)
         for (auto & attr : *vElem->attrs())
-            attrsSeen.try_emplace(attr.name).first->second.size++;
-    }
+            attrsSeen.push_back({attr.name, attr.value});
 
-    for (auto & [sym, elem] : attrsSeen)
-        elem.list.emplace(state.buildList(elem.size));
+    auto attrs = state.buildBindings(sortByName(attrsSeen));
 
-    for (auto & vElem : listItems) {
-        for (auto & attr : *vElem->attrs()) {
-            auto & item = attrsSeen.at(attr.name);
-            (*item.list)[item.pos++] = attr.value;
-        }
-    }
-
-    auto attrs = state.buildBindings(attrsSeen.size());
-
-    for (auto & [sym, elem] : attrsSeen) {
+    forEachByName(state, attrsSeen, [&](Symbol sym, ListBuilder & list) {
         auto name = Value::toPtr(state.symbols[sym]);
-        auto call1 = state.allocValue();
-        call1->mkApp(args[0], name);
-        auto call2 = state.allocValue();
-        auto arg = state.allocValue();
-        arg->mkList(*elem.list);
-        call2->mkApp(call1, arg);
-        attrs.insert(sym, call2);
-    }
+        attrs.insert(
+            sym,
+            state.allocValue(
+                Value::App{
+                    .left = state.allocValue(Value::App{.left = args[0], .right = name}),
+                    .right = state.allocValue(list)}));
+    });
 
     v.mkAttrs(attrs.alreadySorted());
 }
@@ -3793,7 +4053,7 @@ static void prim_map(EvalState & state, const PosIdx pos, Value ** args, Value &
 
     auto list = state.buildList(args[1]->listSize());
     for (const auto & [n, v] : enumerate(list))
-        (v = state.allocValue())->mkApp(args[0], args[1]->listView()[n]);
+        v = state.allocValue(Value::App{.left = args[0], .right = args[1]->listView()[n]});
     v.mkList(list);
 }
 
@@ -4000,8 +4260,8 @@ static void anyOrAll(bool any, EvalState & state, const PosIdx pos, Value ** arg
     std::string_view errorCtx = any ? "while evaluating the return value of the function passed to builtins.any"
                                     : "while evaluating the return value of the function passed to builtins.all";
 
-    Value vTmp;
     for (auto elem : args[1]->listView()) {
+        Value vTmp;
         state.callFunction(*args[0], *elem, vTmp, pos);
         bool res = state.forceBool(vTmp, pos, errorCtx);
         if (res == any) {
@@ -4059,11 +4319,8 @@ static void prim_genList(EvalState & state, const PosIdx pos, Value ** args, Val
     state.forceFunction(*args[0], noPos, "while evaluating the first argument passed to builtins.genList");
 
     auto list = state.buildList(len);
-    for (const auto & [n, v] : enumerate(list)) {
-        auto arg = state.allocValue();
-        arg->mkInt(n);
-        (v = state.allocValue())->mkApp(args[0], arg);
-    }
+    for (const auto & [n, v] : enumerate(list))
+        v = state.allocValue(Value::App{.left = args[0], .right = state.allocValue(NixInt(n))});
     v.mkList(list);
 }
 
@@ -4225,13 +4482,13 @@ static void prim_partition(EvalState & state, const PosIdx pos, Value ** args, V
     auto rlist = state.buildList(rsize);
     if (rsize)
         memcpy(rlist.elems, right.data(), sizeof(Value *) * rsize);
-    attrs.alloc(state.s.right).mkList(rlist);
+    attrs.alloc(state.s.right, rlist);
 
     auto wsize = wrong.size();
     auto wlist = state.buildList(wsize);
     if (wsize)
         memcpy(wlist.elems, wrong.data(), sizeof(Value *) * wsize);
-    attrs.alloc(state.s.wrong).mkList(wlist);
+    attrs.alloc(state.s.wrong, wlist);
 
     v.mkAttrs(attrs);
 }
@@ -4266,26 +4523,24 @@ static void prim_groupBy(EvalState & state, const PosIdx pos, Value ** args, Val
     state.forceFunction(*args[0], pos, "while evaluating the first argument passed to builtins.groupBy");
     state.forceList(*args[1], pos, "while evaluating the second argument passed to builtins.groupBy");
 
-    ValueVectorMap attrs;
+    const auto listItems = args[1]->listView();
 
-    for (auto vElem : args[1]->listView()) {
+    /* The vector is invisible to the GC, but that's fine: the values are
+       kept alive by the list in *args[1]. */
+    std::vector<NameValue> items;
+    items.reserve(listItems.size());
+
+    for (auto vElem : listItems) {
         Value res;
         state.callFunction(*args[0], *vElem, res, pos);
         auto name = state.forceStringNoCtx(
             res, pos, "while evaluating the return value of the grouping function passed to builtins.groupBy");
-        auto sym = state.symbols.create(name);
-        auto vector = attrs.try_emplace<ValueVector>(sym, {}).first;
-        vector->second.push_back(vElem);
+        items.push_back({state.symbols.create(name), vElem});
     }
 
-    auto attrs2 = state.buildBindings(attrs.size());
+    auto attrs2 = state.buildBindings(sortByName(items));
 
-    for (auto & i : attrs) {
-        auto size = i.second.size();
-        auto list = state.buildList(size);
-        memcpy(list.elems, i.second.data(), sizeof(Value *) * size);
-        attrs2.alloc(i.first).mkList(list);
-    }
+    forEachByName(state, items, [&](Symbol sym, ListBuilder & list) { attrs2.alloc(sym, list); });
 
     v.mkAttrs(attrs2.alreadySorted());
 }
@@ -4694,8 +4949,9 @@ static void prim_hashString(EvalState & state, const PosIdx pos, Value ** args, 
         state.error<EvalError>("unknown hash algorithm '%1%'", algo).atPos(pos).debugThrow();
 
     NixStringContext context; // discarded
-    auto s =
-        state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.hashString");
+    auto s = state.devirtualize(
+        state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.hashString"),
+        context);
 
     v.mkString(hashString(*ha, s).to_string(HashFormat::Base16, false), state.mem);
 }
@@ -4807,214 +5063,6 @@ static RegisterPrimOp primop_convertHash({
       >     "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
     )",
     .impl = prim_convertHash,
-});
-
-struct RegexCache
-{
-    struct Entry
-    {
-        ref<const std::regex> regex;
-
-        Entry(const char * s, size_t count)
-            : regex(make_ref<const std::regex>(s, count, std::regex::extended))
-        {
-        }
-    };
-
-    boost::concurrent_flat_map<std::string, Entry, StringViewHash, std::equal_to<>> cache;
-
-    ref<const std::regex> get(std::string_view re)
-    {
-        std::optional<ref<const std::regex>> regex;
-        cache.try_emplace_and_cvisit(
-            re,
-            /*s=*/re.data(),
-            /*count=*/re.size(),
-            [&regex](const auto & kv) { regex = kv.second.regex; },
-            [&regex](const auto & kv) { regex = kv.second.regex; });
-        return *regex;
-    }
-};
-
-ref<RegexCache> makeRegexCache()
-{
-    return make_ref<RegexCache>();
-}
-
-void prim_match(EvalState & state, const PosIdx pos, Value ** args, Value & v)
-{
-    auto re = state.forceStringNoCtx(*args[0], pos, "while evaluating the first argument passed to builtins.match");
-
-    try {
-
-        auto regex = state.regexCache->get(re);
-
-        NixStringContext context;
-        const auto str =
-            state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.match");
-
-        std::cmatch match;
-        if (!std::regex_match(str.begin(), str.end(), match, *regex)) {
-            v.mkNull();
-            return;
-        }
-
-        // the first match is the whole string
-        auto list = state.buildList(match.size() - 1);
-        for (const auto & [i, v2] : enumerate(list))
-            if (!match[i + 1].matched)
-                v2 = &Value::vNull;
-            else
-                v2 = mkString(state, match[i + 1]);
-        v.mkList(list);
-
-    } catch (std::regex_error & e) {
-        if (e.code() == std::regex_constants::error_space) {
-            // limit is _GLIBCXX_REGEX_STATE_LIMIT for libstdc++
-            state.error<EvalError>("memory limit exceeded by regular expression '%s'", re).atPos(pos).debugThrow();
-        } else
-            state.error<EvalError>("invalid regular expression '%s'", re).atPos(pos).debugThrow();
-    }
-}
-
-static RegisterPrimOp primop_match({
-    .name = "__match",
-    .args = {"regex", "str"},
-    .doc = R"s(
-      Returns a list if the [extended POSIX regular
-      expression](http://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap09.html#tag_09_04)
-      *regex* matches *str* precisely, otherwise returns `null`. Each item
-      in the list is a regex group.
-
-      ```nix
-      builtins.match "ab" "abc"
-      ```
-
-      Evaluates to `null`.
-
-      ```nix
-      builtins.match "abc" "abc"
-      ```
-
-      Evaluates to `[ ]`.
-
-      ```nix
-      builtins.match "a(b)(c)" "abc"
-      ```
-
-      Evaluates to `[ "b" "c" ]`.
-
-      ```nix
-      builtins.match "[[:space:]]+([[:upper:]]+)[[:space:]]+" "  FOO   "
-      ```
-
-      Evaluates to `[ "FOO" ]`.
-    )s",
-    .impl = prim_match,
-});
-
-/* Split a string with a regular expression, and return a list of the
-   non-matching parts interleaved by the lists of the matching groups. */
-void prim_split(EvalState & state, const PosIdx pos, Value ** args, Value & v)
-{
-    auto re = state.forceStringNoCtx(*args[0], pos, "while evaluating the first argument passed to builtins.split");
-
-    try {
-
-        auto regex = state.regexCache->get(re);
-
-        NixStringContext context;
-        const auto str =
-            state.forceString(*args[1], context, pos, "while evaluating the second argument passed to builtins.split");
-
-        auto begin = std::cregex_iterator(str.begin(), str.end(), *regex);
-        auto end = std::cregex_iterator();
-
-        // Any matches results are surrounded by non-matching results.
-        const size_t len = std::distance(begin, end);
-        auto list = state.buildList(2 * len + 1);
-        size_t idx = 0;
-
-        if (len == 0) {
-            list[0] = args[1];
-            v.mkList(list);
-            return;
-        }
-
-        for (auto i = begin; i != end; ++i) {
-            assert(idx <= 2 * len + 1 - 3);
-            const auto & match = *i;
-
-            // Add a string for non-matched characters.
-            list[idx++] = mkString(state, match.prefix());
-
-            // Add a list for matched substrings.
-            const size_t slen = match.size() - 1;
-
-            // Start at 1, because the first match is the whole string.
-            auto list2 = state.buildList(slen);
-            for (const auto & [si, v2] : enumerate(list2)) {
-                if (!match[si + 1].matched)
-                    v2 = &Value::vNull;
-                else
-                    v2 = mkString(state, match[si + 1]);
-            }
-
-            (list[idx++] = state.allocValue())->mkList(list2);
-
-            // Add a string for non-matched suffix characters.
-            if (idx == 2 * len)
-                list[idx++] = mkString(state, match.suffix());
-        }
-
-        assert(idx == 2 * len + 1);
-
-        v.mkList(list);
-
-    } catch (std::regex_error & e) {
-        if (e.code() == std::regex_constants::error_space) {
-            // limit is _GLIBCXX_REGEX_STATE_LIMIT for libstdc++
-            state.error<EvalError>("memory limit exceeded by regular expression '%s'", re).atPos(pos).debugThrow();
-        } else
-            state.error<EvalError>("invalid regular expression '%s'", re).atPos(pos).debugThrow();
-    }
-}
-
-static RegisterPrimOp primop_split({
-    .name = "__split",
-    .args = {"regex", "str"},
-    .doc = R"s(
-      Returns a list composed of non matched strings interleaved with the
-      lists of the [extended POSIX regular
-      expression](http://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap09.html#tag_09_04)
-      *regex* matches of *str*. Each item in the lists of matched
-      sequences is a regex group.
-
-      ```nix
-      builtins.split "(a)b" "abc"
-      ```
-
-      Evaluates to `[ "" [ "a" ] "c" ]`.
-
-      ```nix
-      builtins.split "([ac])" "abc"
-      ```
-
-      Evaluates to `[ "" [ "a" ] "b" [ "c" ] "" ]`.
-
-      ```nix
-      builtins.split "(a)|(c)" "abc"
-      ```
-
-      Evaluates to `[ "" [ "a" null ] "b" [ null "c" ] "" ]`.
-
-      ```nix
-      builtins.split "([[:upper:]]+)" " FOO "
-      ```
-
-      Evaluates to `[ " " [ "FOO" ] " " ]`.
-    )s",
-    .impl = prim_split,
 });
 
 static void prim_concatStringsSep(EvalState & state, const PosIdx pos, Value ** args, Value & v)
@@ -5157,8 +5205,8 @@ static void prim_parseDrvName(EvalState & state, const PosIdx pos, Value ** args
         state.forceStringNoCtx(*args[0], pos, "while evaluating the first argument passed to builtins.parseDrvName");
     DrvName parsed(name);
     auto attrs = state.buildBindings(2);
-    attrs.alloc(state.s.name).mkString(parsed.name, state.mem);
-    attrs.alloc("version").mkString(parsed.version, state.mem);
+    attrs.alloc(state.s.name, parsed.name, state.mem);
+    attrs.alloc("version", parsed.version, state.mem);
     v.mkAttrs(attrs);
 }
 
@@ -5213,7 +5261,7 @@ static void prim_splitVersion(EvalState & state, const PosIdx pos, Value ** args
     }
     auto list = state.buildList(components.size());
     for (const auto & [n, component] : enumerate(components))
-        (list[n] = state.allocValue())->mkString(std::move(component), state.mem);
+        list[n] = state.allocValue(component, state.mem);
     v.mkList(list);
 }
 
@@ -5326,9 +5374,7 @@ void EvalState::createBaseEnv(const EvalSettings & evalSettings)
         )",
         });
 
-    if (!settings.pureEval) {
-        v.mkInt(time(nullptr));
-    }
+    v.mkInt(time(nullptr));
     addConstant(
         "__currentTime",
         v,
@@ -5356,8 +5402,7 @@ void EvalState::createBaseEnv(const EvalSettings & evalSettings)
             .impureOnly = true,
         });
 
-    if (!settings.pureEval)
-        v.mkString(settings.getCurrentSystem(), mem);
+    v.mkString(settings.getCurrentSystem(), mem);
     addConstant(
         "__currentSystem",
         v,
@@ -5479,9 +5524,9 @@ void EvalState::createBaseEnv(const EvalSettings & evalSettings)
     auto list = buildList(lookupPath.elements.size());
     for (const auto & [n, i] : enumerate(lookupPath.elements)) {
         auto attrs = buildBindings(2);
-        attrs.alloc("path").mkString(i.path.s, mem);
-        attrs.alloc("prefix").mkString(i.prefix.s, mem);
-        (list[n] = allocValue())->mkAttrs(attrs);
+        attrs.alloc("path", i.path.s, mem);
+        attrs.alloc("prefix", i.prefix.s, mem);
+        list[n] = allocValue(attrs.finish());
     }
     v.mkList(list);
     addConstant(
@@ -5543,6 +5588,40 @@ void EvalState::createBaseEnv(const EvalSettings & evalSettings)
             .type = nFunction,
         });
 
+    auto vDerivationWithMeta = allocValue();
+    if (experimentalFeatureSettings.isEnabled(Xp::Provenance)) {
+        addConstant(
+            "derivationWithMeta",
+            vDerivationWithMeta,
+            {
+                .type = nFunction,
+                .doc = R"(
+                  Create a derivation with metadata.
+                  `derivationWithMeta` takes the same attributes as [`derivation`](@docroot@/language/derivations.md) plus an optional `__meta` attribute set.
+
+                  Nix records `__meta` as JSON in the [provenance](@docroot@/development/experimental-features.md#xp-feature-provenance) of the derivation and of any outputs that Nix builds from it, while [`nix provenance show`](@docroot@/command-ref/new-cli/nix3-provenance-show.md) displays it.
+                  `__meta` doesn't affect the derivation's store path and Nix doesn't pass it to the builder.
+                  Nix doesn't update the provenance of outputs that already exist, such as outputs that were built earlier or substituted.
+
+                  ```nix
+                  builtins.derivationWithMeta {
+                    name = "hello";
+                    system = builtins.currentSystem;
+                    builder = "/bin/sh";
+                    args = [ "-c" "echo hello > $out" ];
+                    __meta = {
+                      description = "Prints a greeting";
+                      license = "MIT";
+                    };
+                  }
+                  ```
+
+                  See [Derivation metadata](@docroot@/language/derivation-metadata.md) for details.
+                )",
+                .experimentalFeature = Xp::Provenance,
+            });
+    }
+
     /* Now that we've added all primops, sort the `builtins' set,
        because attribute lookups expect it to be sorted. */
     const_cast<Bindings *>(getBuiltins().attrs())->sort();
@@ -5551,7 +5630,14 @@ void EvalState::createBaseEnv(const EvalSettings & evalSettings)
 
     /* Note: we have to initialize the 'derivation' constant *after*
        building baseEnv/staticBaseEnv because it uses 'builtins'. */
-    evalFile(derivationInternal, *vDerivation);
+    auto vDerivationValue = allocValue();
+    evalFile(derivationInternal, *vDerivationValue);
+
+    callFunction(*vDerivationValue, getBuiltin("derivationStrict"), *vDerivation, PosIdx());
+
+    if (experimentalFeatureSettings.isEnabled(Xp::Provenance))
+        callFunction(
+            *vDerivationValue, ***get(internalPrimOps, "derivationStrictWithMeta"), *vDerivationWithMeta, PosIdx());
 }
 
 } // namespace nix
