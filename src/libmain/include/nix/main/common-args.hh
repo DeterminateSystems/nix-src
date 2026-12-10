@@ -76,7 +76,6 @@ struct MixPrintJSON : virtual Args
      * Print an `nlohmann::json` to stdout
      *
      * - respecting `--pretty` / `--no-pretty`.
-     * - suspending the progress bar
      *
      * This is a template to avoid accidental coercions from `string` to `json` in the caller,
      * to avoid mistakenly passing an already serialized JSON to this function.
