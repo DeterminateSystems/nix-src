@@ -1,6 +1,5 @@
 #include "nix/util/signature/local-keys.hh"
 #include "nix/util/base-n.hh"
-#include "nix/util/configuration.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/util.hh"
 #include "nix/util/tests/test-data.hh"
@@ -11,8 +10,6 @@ namespace nix {
 
 TEST(local_keys, signAndVerify)
 {
-    experimentalFeatureSettings.experimentalFeatures.get().insert(Xp::CNSA);
-
     for (auto type : {KeyType::Ed25519, KeyType::MLDSA44, KeyType::MLDSA65, KeyType::MLDSA87, KeyType::ECDSAP384}) {
         auto sk = SecretKey::generate("test-key-1", type);
         auto pk = sk->toPublicKey();
@@ -71,8 +68,6 @@ TEST(local_keys, rfc8032TestVector)
 
 TEST(local_keys, ecdsaP384TestVector)
 {
-    experimentalFeatureSettings.experimentalFeatures.get().insert(Xp::CNSA);
-
     // ECDSA P-384 / SHA-384 test vector from
     // https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/P384_SHA384.pdf.
     // The signature was produced with an explicit (non-RFC-6979) nonce K, so we can only verify it here, not reproduce
@@ -115,8 +110,6 @@ TEST(local_keys, ecdsaP384TestVector)
 
 TEST(local_keys, rfc6979EcdsaP384TestVector)
 {
-    experimentalFeatureSettings.experimentalFeatures.get().insert(Xp::CNSA);
-
     // Test vector A.2.6 from RFC-6979: ECDSA P-384 / SHA-384, message "sample".
     // Our signDetached uses RFC-6979 deterministic nonces, so we can reproduce
     // the expected signature exactly.
@@ -185,8 +178,6 @@ TEST(local_keys, rfc6979EcdsaP384TestVector)
 static void
 runMlDsaAcvpTest(std::string_view variant, std::string_view derPrefixHex, size_t expectedSkSize, size_t expectedSigSize)
 {
-    experimentalFeatureSettings.experimentalFeatures.get().insert(Xp::CNSA);
-
     auto dataDir = getUnitTestData() / "local-keys";
     auto sk = base16::decode(chomp(readFile(dataDir / (std::string(variant) + "-sk.hex"))));
     auto message = base16::decode(chomp(readFile(dataDir / (std::string(variant) + "-message.hex"))));

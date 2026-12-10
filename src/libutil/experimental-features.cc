@@ -308,16 +308,6 @@ constexpr std::array<ExperimentalFeatureDetails, numXpFeatures> xpFeatureDetails
         .trackingUrl = "",
     },
     {
-        .tag = Xp::CNSA,
-        .name = "cnsa",
-        .description = R"(
-            Enable support for keys and signatures using algorithms from the
-            Commercial National Security Algorithm (CNSA) Suite: ECDSA P-384
-            and ML-DSA-44, ML-DSA-65, and ML-DSA-87.
-        )",
-        .trackingUrl = "",
-    },
-    {
         .tag = Xp::BakedDerivations,
         .name = "baked-derivations",
         .description = R"(
@@ -343,7 +333,7 @@ static_assert(
  * A set of previously experimental features that are now considered
  * stable. We don't warn if users have these in `experimental-features`.
  */
-std::set<std::string> stabilizedFeatures{"flakes", "nix-command"};
+std::set<std::string> stabilizedFeatures{"flakes", "nix-command", "cnsa"};
 
 const std::optional<ExperimentalFeature> parseExperimentalFeature(const std::string_view & name)
 {
