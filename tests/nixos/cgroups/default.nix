@@ -72,6 +72,7 @@
           build, service = start_build()
           check_layout(build, service)
           host.succeed(f"nix ps --json | jq -e --arg cgroup '{build}' '.[0].cgroup == $cgroup and .[0].rss != null'")
+          host.succeed("nix ps --json | jq -e '.[0].resourceUsage | .memoryPeak > 0 and .ioReadBytes != null and .ioWriteBytes != null and .oomKilledProcessCount == 0'")
 
       with subtest("restarting the socket doesn't affect running connections"):
           host.succeed("systemctl restart nix-worker.socket")

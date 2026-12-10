@@ -254,11 +254,12 @@ std::vector<ActiveBuildInfo> LocalStore::queryActiveBuilds()
                 if (info.cgroup) {
                     pids = linux::getPidsInCgroup(*info.cgroup);
 
-                    /* Read CPU statistics from the cgroup. */
+                    /* Read resource usage statistics from the cgroup. */
                     auto stats = linux::getCgroupStats(*info.cgroup);
                     info.utime = stats.cpuUser;
                     info.stime = stats.cpuSystem;
                     info.rss = stats.memory;
+                    info.resourceUsage = std::move(stats.resourceUsageByStatisticName);
                 } else
 #  endif
                     pids = getDescendantPids(info.mainPid);
