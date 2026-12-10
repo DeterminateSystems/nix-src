@@ -194,6 +194,7 @@ suites = [
       'symlinks.sh',
       'tarball.sh',
       'nix-daemon-acceptor-trust.sh',
+      'nix-daemon-socket-activation.sh',
       'nix-daemon-stdio-trust.sh',
       'test-infra.sh',
       'timeout.sh',

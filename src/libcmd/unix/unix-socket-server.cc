@@ -67,32 +67,71 @@ PeerInfo getPeerInfo(Descriptor remote)
     return peer;
 }
 
+std::optional<std::vector<ActivationFd>> getActivationFds()
+{
+    static constexpr int SD_LISTEN_FDS_START = 3;
+
+    auto listenFds = getEnv("LISTEN_FDS");
+    if (!listenFds)
+        return std::nullopt;
+
+    if (getEnv("LISTEN_PID") != std::to_string(getpid()))
+        throw Error("unexpected systemd environment variables");
+
+    auto fdNames = tokenizeString<std::vector<std::string>>(getEnv("LISTEN_FDNAMES").value_or(""), ":");
+    auto count = string2Int<unsigned>(*listenFds);
+    if (!count)
+        throw Error("unexpected systemd environment variables");
+
+    unsetEnv("LISTEN_FDS");
+    unsetEnv("LISTEN_PID");
+    unsetEnv("LISTEN_FDNAMES");
+
+    std::vector<ActivationFd> fds;
+    for (unsigned i = 0; i < *count; ++i) {
+        AutoCloseFD fd(SD_LISTEN_FDS_START + i);
+        closeOnExec(fd.get());
+        // Not all implementations of LISTEN_FDS implement names.
+        fds.push_back({std::move(fd), i < fdNames.size() ? std::optional(fdNames[i]) : std::nullopt});
+    }
+
+    return fds;
+}
+
+AutoCloseFD getSocketActivatedConnection()
+{
+    auto fds = getActivationFds();
+    if (!fds)
+        throw Error("no connection was passed through socket activation (`LISTEN_FDS` is not set)");
+    if (fds->size() != 1)
+        throw Error("expected 1 file descriptor from socket activation, got %d", fds->size());
+
+    auto fd = std::move(fds->front().fd);
+
+    /* With `Accept=no`, systemd would pass us the listening socket
+       rather than a connection. */
+    int listening = 0;
+    socklen_t len = sizeof(listening);
+    if (getsockopt(fd.get(), SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) == -1)
+        throw SysError("checking the file descriptor passed through socket activation");
+    if (listening)
+        throw Error(
+            "socket activation passed a listening socket rather than a connection; set Accept=yes in the socket unit");
+
+    return fd;
+}
+
 [[noreturn]] void serveUnixSocket(const ServeUnixSocketOptions & options, UnixSocketHandler handler)
 {
     std::vector<AutoCloseFD> listeningSockets;
 
-    static constexpr int SD_LISTEN_FDS_START = 3;
-
     //  Handle socket-based activation by systemd.
-    auto listenFds = getEnv("LISTEN_FDS");
-    if (listenFds) {
-        if (getEnv("LISTEN_PID") != std::to_string(getpid()))
-            throw Error("unexpected systemd environment variables");
-
-        auto fdNames = tokenizeString<std::vector<std::string>>(getEnv("LISTEN_FDNAMES").value_or(""), ":");
-        auto count = string2Int<unsigned>(*listenFds);
-        if (!count)
-            throw Error("unexpected systemd environment variables");
-
-        for (unsigned i = 0; i < count; ++i) {
-            // Not all implementations of LISTEN_FDS will implement names,
-            // listen anyway if we do not have enough names
-            if (i < fdNames.size() && options.activationName != "" && fdNames[i] != options.activationName)
+    if (auto activationFds = getActivationFds()) {
+        for (auto & [fd, name] : *activationFds) {
+            // Listen anyway if we don't have a name for this file descriptor.
+            if (name && options.activationName != "" && *name != options.activationName)
                 continue;
-
-            AutoCloseFD fdSocket(SD_LISTEN_FDS_START + i);
-            closeOnExec(fdSocket.get());
-            listeningSockets.push_back(std::move(fdSocket));
+            listeningSockets.push_back(std::move(fd));
         }
 
         if (listeningSockets.empty()) {

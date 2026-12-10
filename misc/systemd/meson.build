@@ -1,4 +1,4 @@
-foreach config : [ 'nix-daemon.socket', 'nix-daemon.service' ]
+foreach config : [ 'nix-worker.socket', 'nix-worker@.service' ]
   configure_file(
     input : config + '.in',
     output : config,

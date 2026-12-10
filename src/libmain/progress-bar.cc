@@ -141,6 +141,12 @@ public:
     ProgressBar(bool isTTY)
         : isTTY(isTTY)
         , interruptCallback(createInterruptCallback([&]() {
+            /* Without a terminal, there is no progress bar to
+               replace, and this would end up in logs (e.g. of a
+               daemon whose client disconnected). Note: `isTTY` is
+               also the name of the constructor argument. */
+            if (!this->isTTY)
+                return;
             /* Don't print the current activities, since we're about
                to abort them anyway. */
             pause(false);

@@ -29,6 +29,7 @@ let
 
       hostPkgs = pkgs;
       defaults = {
+        imports = [ ./nix-worker-units.nix ];
         nixpkgs.pkgs = pkgs;
         nix.checkAllErrors = false;
         # TODO: decide which packaging stage to use. `nix-cli` is efficient, but not the same as the user-facing `everything.nix` package (`default`). Perhaps a good compromise is `everything.nix` + `noTests` defined above?
@@ -73,6 +74,8 @@ let
       system.forbiddenDependenciesRegexes = [
         (lib.strings.escapeRegex "nix-${nixComponents.nix-cli.version}")
       ];
+      # Older versions ship `nix-daemon.socket` and `nix-daemon.service`.
+      testing.nixWorkerUnits = false;
     };
 
   otherNixes.nix_2_13.setNixPackage =
@@ -199,6 +202,8 @@ in
   fsync = runNixOSTest ./fsync.nix;
 
   cgroups = runNixOSTest ./cgroups;
+
+  cgroups-forking = runNixOSTest ./cgroups/forking.nix;
 
   fetchurl = runNixOSTest ./fetchurl.nix;
 

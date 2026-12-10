@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <string>
+#include <vector>
 #include <sys/types.h>
 
 namespace nix::unix {
@@ -72,6 +74,38 @@ struct ServeUnixSocketOptions
     std::function<void()> onAuxiliaryFdPollin = nullptr;
 #endif
 };
+
+#ifndef _WIN32
+/**
+ * A file descriptor passed to us by the service manager through socket
+ * activation.
+ */
+struct ActivationFd
+{
+    AutoCloseFD fd;
+
+    /**
+     * The name of the file descriptor from `LISTEN_FDNAMES`, if any.
+     */
+    std::optional<std::string> name;
+};
+
+/**
+ * Get the file descriptors passed to us by systemd-style socket
+ * activation (`LISTEN_FDS`, `LISTEN_PID` and `LISTEN_FDNAMES`), marked
+ * close-on-exec. Returns `std::nullopt` if there are none. The
+ * environment variables are unset so they aren't passed to child
+ * processes.
+ */
+std::optional<std::vector<ActivationFd>> getActivationFds();
+
+/**
+ * Get the client connection passed to us by systemd-style socket
+ * activation with `Accept=yes`, i.e. a single connected stream socket.
+ * Throws if there is no such connection.
+ */
+AutoCloseFD getSocketActivatedConnection();
+#endif
 
 MakeError(AbortServeSocket, BaseError);
 
