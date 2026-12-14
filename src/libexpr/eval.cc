@@ -1529,7 +1529,6 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
     }
 
     for (auto & d : dynamics) {
-        d.def->valueExpr->setName(d.name);
         bindings.insert(d.name, d.def->valueExpr->maybeThunk(state, *dynamicEnv), d.def->pos);
         sort = true;
     }
