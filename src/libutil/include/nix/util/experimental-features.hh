@@ -40,7 +40,6 @@ enum struct ExperimentalFeature {
     WasmBuiltin,
     WasmDerivations,
     Provenance,
-    CNSA,
     BakedDerivations,
 };
 

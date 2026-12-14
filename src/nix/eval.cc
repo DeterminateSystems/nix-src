@@ -94,8 +94,6 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
         }
 
         if (writeTo) {
-            logger->stop();
-
             /* `RestoreSink` creates everything relative to descriptors,
                refusing to overwrite anything or follow symlinks. */
             RestoreSink restoreSink{/*startFsync=*/false};

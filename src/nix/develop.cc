@@ -743,8 +743,6 @@ struct CmdPrintDevEnv : Common, MixJSON
     {
         auto buildEnvironment = getBuildEnvironment(store, installable).first;
 
-        logger->stop();
-
         if (json) {
             printJSON(buildEnvironment.toJSON());
         } else {
