@@ -101,11 +101,4 @@ TEST(ParsedGCSURL, toHttpsUrl)
         p.toHttpsUrl().to_string(), "https://storage.googleapis.com/prod-cache/nix/store/abc.nar.xz?generation=42");
 }
 
-TEST(ParsedGCSURL, toHttpsUrlCustomEndpoint)
-{
-    ParsedGCSURL p{.bucket = "b", .key = {"k"}};
-    EXPECT_EQ(p.toHttpsUrl(parseURL("http://emu.internal:4443")).to_string(), "http://emu.internal:4443/b/k");
-    EXPECT_EQ(p.toHttpsUrl(parseURL("http://server:9000/prefix")).to_string(), "http://server:9000/prefix/b/k");
-}
-
 } // namespace nix

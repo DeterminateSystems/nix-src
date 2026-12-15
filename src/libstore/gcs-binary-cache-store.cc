@@ -28,14 +28,14 @@ protected:
     }
 
     /**
-     * Produce an `http(s)://<endpoint>/<bucket>/<path>` request with the
-     * bearer token attached. This is where the store's configured endpoint is
-     * applied; a `gs://` URL cannot carry one (see `ParsedGCSURL`).
+     * Produce an `https://storage.googleapis.com/<bucket>/<path>`
+     * request with the bearer token attached. There is deliberately
+     * no way to configure another endpoint (see `ParsedGCSURL`).
      */
     FileTransferRequest makeRequest(std::string_view path) override
     {
         auto req = HttpBinaryCacheStore::makeRequest(path);
-        req.uri = ParsedGCSURL::parse(req.uri.parsed()).toHttpsUrl(gcsConfig->resolvedEndpoint);
+        req.uri = ParsedGCSURL::parse(req.uri.parsed()).toHttpsUrl();
 
         if (auto up = gcsConfig->userProject.get(); !up.empty())
             req.headers.emplace_back("x-goog-user-project", up);
@@ -101,12 +101,6 @@ GCSBinaryCacheStoreConfig::GCSBinaryCacheStoreConfig(ParsedURL cacheUri_, const 
     assert(cacheUri.query.empty());
     assert(cacheUri.scheme == "gs");
 
-    if (auto ep = endpoint.get(); !ep.empty()) {
-        if (ep.find("://") == std::string::npos)
-            throw UsageError("GCS 'endpoint' must be a full URL including the scheme, e.g. 'http://localhost:4443'");
-        resolvedEndpoint = parseURL(ep);
-    }
-
     validateMultipartSettings();
 }
 
@@ -118,7 +112,7 @@ GCSBinaryCacheStoreConfig::GCSBinaryCacheStoreConfig(std::string_view bucketName
 
 std::string GCSBinaryCacheStoreConfig::getHumanReadableURI() const
 {
-    return renderHumanReadableUri({&endpoint, &userProject});
+    return renderHumanReadableUri({&userProject});
 }
 
 std::string GCSBinaryCacheStoreConfig::doc()

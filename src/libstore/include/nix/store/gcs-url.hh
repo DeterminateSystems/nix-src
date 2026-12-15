@@ -11,10 +11,10 @@ namespace nix {
 /**
  * Parsed Google Cloud Storage `gs://` URL.
  *
- * We deliberately support no `endpoint`/`scheme` in the URL: bearer tokens are
- * host-independent, so a URL-supplied endpoint would let e.g. `fetchurl`
- * exfiltrate the caller's token.
- * A custom endpoint is a store setting only (see `GCSBinaryCacheStoreConfig`).
+ * We deliberately support no custom endpoint, neither in the URL nor
+ * as a store setting: bearer tokens are host-independent, so a
+ * URL-supplied endpoint would let e.g. `fetchurl` or a flake's
+ * substituter exfiltrate the caller's token.
  */
 struct ParsedGCSURL
 {
@@ -33,11 +33,10 @@ struct ParsedGCSURL
     static ParsedGCSURL parse(const ParsedURL & uri);
 
     /**
-     * Convert to an HTTP(S) URL against the GCS XML API.
-     * Without an endpoint this targets `https://storage.googleapis.com`.
-     * Store code passes a custom endpoint URL from operator configuration.
+     * Convert to an HTTPS URL against the GCS XML API at
+     * `https://storage.googleapis.com`.
      */
-    ParsedURL toHttpsUrl(const std::optional<ParsedURL> & endpoint = std::nullopt) const;
+    ParsedURL toHttpsUrl() const;
 
     auto operator<=>(const ParsedGCSURL & other) const = default;
 };

@@ -31,7 +31,7 @@ try {
      * so the bearer token can never be leaked elsewhere.
      */
     if (getOptionalParam("endpoint") || getOptionalParam("scheme"))
-        throw BadURL("'endpoint' and 'scheme' are not accepted in a gs:// URL; configure them on the store instead");
+        throw BadURL("'endpoint' and 'scheme' are not accepted in a gs:// URL");
 
     if (parsed.path.size() <= 1 || !parsed.path.front().empty())
         throw BadURL("URI has a missing or invalid key");
@@ -61,21 +61,20 @@ try {
     throw;
 }
 
-ParsedURL ParsedGCSURL::toHttpsUrl(const std::optional<ParsedURL> & endpoint) const
+ParsedURL ParsedGCSURL::toHttpsUrl() const
 {
-    /* We always use path-style as it is supported for all bucket names including dotted ones and emulators.
+    /* We always use path-style as it is supported for all bucket names including dotted ones.
      * GCS also supports virtual-hosted-style (`bucket.storage.googleapis.com`)
      */
     /* Only for the VM test, which can't impersonate storage.googleapis.com. */
     static auto testEndpoint = getEnv("_NIX_TEST_GCS_ENDPOINT");
 
-    auto resolved = endpoint       ? *endpoint
-                    : testEndpoint ? parseURL(*testEndpoint)
-                                   : ParsedURL{
-                                         .scheme = "https",
-                                         .authority = ParsedURL::Authority{.host = "storage.googleapis.com"},
-                                         .path = {""},
-                                     };
+    auto resolved = testEndpoint ? parseURL(*testEndpoint)
+                                 : ParsedURL{
+                                       .scheme = "https",
+                                       .authority = ParsedURL::Authority{.host = "storage.googleapis.com"},
+                                       .path = {""},
+                                   };
 
     resolved.path.push_back(bucket);
     resolved.path.insert(resolved.path.end(), key.begin(), key.end());

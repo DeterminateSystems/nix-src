@@ -21,6 +21,8 @@ For workload identity federation only the `file` and `url` subject-token sources
 
 If no credentials are found, requests are sent unauthenticated, which works for public buckets.
 
+Requests always go to `https://storage.googleapis.com`; there is no way to configure another endpoint, so credentials are never sent elsewhere.
+
 Other `gs://` URLs, such as those passed to `builtins.fetchurl`, `nix-prefetch-url` or used as tarball flake inputs, are authenticated the same way.
 For `builtin:fetchurl` derivations (`<nix/fetchurl.nix>`), the credentials are those of the process doing the build, typically the Nix daemon.
 
@@ -47,13 +49,6 @@ Unlike the S3 store, a `403 Forbidden` response is reported as an error rather t
   ```console
   $ nix copy nixpkgs.hello \
     --to 'gs://example-nix-cache?user-project=my-billing-project'
-  ```
-
-- To target a GCS-compatible emulator:
-
-  ```console
-  $ nix copy nixpkgs.hello \
-    --to 'gs://example-nix-cache?endpoint=http://localhost:4443'
   ```
 
 )"

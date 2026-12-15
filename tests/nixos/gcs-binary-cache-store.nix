@@ -57,7 +57,10 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./gcs-mock-server.py} --port ${toString port} --token ${token} --public-bucket public-cache --denied-bucket denied-cache";
       };
-      # For the builtin:fetchurl part of the direct gs:// test.
+      # gs:// URLs always target storage.googleapis.com; redirect them to the mock.
+      # Test commands get this via /etc/profile, the daemon (for builtin:fetchurl)
+      # via its unit.
+      environment.variables._NIX_TEST_GCS_ENDPOINT = "http://localhost:${toString port}";
       systemd.services.nix-daemon.environment = {
         GOOGLE_APPLICATION_CREDENTIALS = "${adcFile}";
         _NIX_TEST_GCS_ENDPOINT = "http://localhost:${toString port}";
@@ -72,11 +75,10 @@ in
 
       PKG_A = "${pkgA}"
       ENV = "GOOGLE_APPLICATION_CREDENTIALS=${adcFile}"
-      ENDPOINT = "endpoint=http://localhost:${toString port}"
 
       def store_url(bucket, **extra):
-          q = "&".join([ENDPOINT] + [f"{k}={v}" for k, v in extra.items()])
-          return f"gs://{bucket}?{q}"
+          q = "&".join(f"{k}={v}" for k, v in extra.items())
+          return f"gs://{bucket}?{q}" if q else f"gs://{bucket}"
 
       machine.wait_for_unit("gcs-mock.service")
       machine.wait_for_open_port(${toString port})
@@ -109,14 +111,12 @@ in
       machine.succeed(f"nix path-info {PKG_A}")
 
       # === direct gs:// downloads use ADC too ===
-      # gs:// URLs always target storage.googleapis.com, so redirect them to the mock.
-      DIRECT = "_NIX_TEST_GCS_ENDPOINT=http://localhost:${toString port}"
       info_url = "gs://private-cache/nix-cache-info"
-      out = machine.fail(f"{DIRECT} nix store prefetch-file {info_url} 2>&1")
+      out = machine.fail(f"nix store prefetch-file {info_url} 2>&1")
       assert "401" in out, out
-      prefetched = json.loads(machine.succeed(f"{DIRECT} {ENV} nix store prefetch-file --json {info_url}"))
+      prefetched = json.loads(machine.succeed(f"{ENV} nix store prefetch-file --json {info_url}"))
       out = machine.succeed(
-          f"{DIRECT} {ENV} nix eval --impure --raw --expr "
+          f"{ENV} nix eval --impure --raw --expr "
           f"'builtins.readFile (builtins.fetchurl \"{info_url}\")'"
       )
       assert "StoreDir" in out, out
@@ -154,7 +154,7 @@ in
       # === builtin:fetchurl gs:// with a URL-supplied endpoint ===
       # A gs:// URL cannot carry an endpoint. Bearer tokens are host-independent
       # and a URL-supplied one would let a derivation exfiltrate the daemon's token.
-      info_url = f"gs://private-cache/nix-cache-info?{ENDPOINT}"
+      info_url = "gs://private-cache/nix-cache-info?endpoint=http://localhost:${toString port}"
       out = machine.fail(
           f"{ENV} nix build --debug --impure --no-link --expr '"
           f'import <nix/fetchurl.nix> {{ name = "gcs-fork-test"; url = "{info_url}"; sha256 = "{"0"*52}"; }}'

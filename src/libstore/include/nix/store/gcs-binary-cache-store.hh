@@ -18,17 +18,6 @@ struct GCSBinaryCacheStoreConfig : S3CompatBinaryCacheStoreConfig
 
     GCSBinaryCacheStoreConfig(std::string_view bucketName, const Params & params);
 
-    Setting<std::string> endpoint{
-        this,
-        "",
-        "endpoint",
-        R"(
-          The GCS endpoint to use. When empty (default), uses
-          `https://storage.googleapis.com`. For GCS-compatible emulators, set
-          this to your service's endpoint as a full URL, e.g.
-          `http://localhost:4443`.
-        )"};
-
     Setting<std::string> userProject{
         this,
         "",
@@ -50,9 +39,6 @@ struct GCSBinaryCacheStoreConfig : S3CompatBinaryCacheStoreConfig
           See the GCS documentation for details:
           https://cloud.google.com/storage/docs/storage-classes
         )"};
-
-    /** `endpoint` parsed once at construction; passed to `toHttpsUrl()`. */
-    std::optional<ParsedURL> resolvedEndpoint;
 
     static const std::string name()
     {

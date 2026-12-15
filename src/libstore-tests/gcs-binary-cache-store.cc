@@ -4,10 +4,9 @@
 
 namespace nix {
 
-TEST(GCSBinaryCacheStore, resolvesEndpointFromParams)
+TEST(GCSBinaryCacheStore, parsesParams)
 {
     Store::Config::Params params{
-        {"endpoint", "http://localhost:4443"},
         {"user-project", "billing-proj"},
         {"storage-class", "NEARLINE"},
     };
@@ -15,7 +14,6 @@ TEST(GCSBinaryCacheStore, resolvesEndpointFromParams)
 
     EXPECT_EQ(config.cacheUri.scheme, "gs");
     EXPECT_TRUE(config.cacheUri.query.empty());
-    EXPECT_EQ(config.resolvedEndpoint, parseURL("http://localhost:4443"));
     EXPECT_EQ(config.userProject.get(), "billing-proj");
     EXPECT_EQ(config.storageClass.get(), std::optional<std::string>{"NEARLINE"});
 }
