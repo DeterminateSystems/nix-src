@@ -119,6 +119,7 @@ suites = [
       'gc-non-blocking.sh',
       'gc-runtime.sh',
       'gc.sh',
+      'gcs-binary-cache.sh',
       'hash-convert.sh',
       'hash-path.sh',
       'help.sh',

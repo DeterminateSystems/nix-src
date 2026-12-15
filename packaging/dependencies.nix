@@ -154,6 +154,57 @@ scope: {
     idnSupport = !stdenv.hostPlatform.isStatic;
   };
 
+  # Link the SDK and Abseil into libnixstore once. Loading Nix then doesn't
+  # require a separate shared library for each Abseil component.
+  abseil-cpp = pkgs.abseil-cpp.overrideAttrs (attrs: {
+    cmakeFlags = attrs.cmakeFlags ++ [
+      (lib.cmakeBool "BUILD_SHARED_LIBS" false)
+      (lib.cmakeBool "CMAKE_POSITION_INDEPENDENT_CODE" true)
+    ];
+    # Abseil's CMake target links CoreFoundation, but its .pc file omits it.
+    postFixup =
+      (attrs.postFixup or "")
+      + lib.optionalString stdenv.hostPlatform.isDarwin ''
+        substituteInPlace "$dev/lib/pkgconfig/absl_time_zone.pc" \
+          --replace-fail "-labsl_time_zone" "-labsl_time_zone -framework CoreFoundation"
+      '';
+  });
+
+  google-cloud-cpp =
+    (pkgs.google-cloud-cpp.override {
+      apis = [
+        "storage"
+        "universe_domain"
+      ];
+      inherit (scope) curl;
+      staticOnly = true;
+    }).overrideAttrs
+      (attrs: {
+        # Keep headers and CMake/pkg-config dependencies out of the runtime closure.
+        outputs = [
+          "out"
+          "dev"
+        ];
+
+        patches = attrs.patches or [ ] ++ [
+          ./patches/google-cloud-cpp-universe-domain-rest.patch
+        ];
+
+        # The REST client needs Abseil directly, without gRPC's propagated inputs.
+        buildInputs = lib.subtractLists [ pkgs.grpc pkgs.protobuf pkgs.c-ares ] attrs.buildInputs ++ [
+          scope.abseil-cpp
+        ];
+
+        cmakeFlags = attrs.cmakeFlags ++ [ (lib.cmakeBool "CMAKE_POSITION_INDEPENDENT_CODE" true) ];
+
+        # Fail the build if a future SDK update brings these back at runtime.
+        disallowedRequisites = [
+          pkgs.grpc
+          pkgs.protobuf
+          pkgs.abseil-cpp
+        ];
+      });
+
   libblake3 =
     (pkgs.libblake3.override {
       inherit stdenv;
