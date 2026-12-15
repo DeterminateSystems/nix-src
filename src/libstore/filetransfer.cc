@@ -1376,6 +1376,16 @@ struct curlFileTransfer : public FileTransfer
 
     const size_t maxQueueSize;
 
+#if NIX_WITH_GCS_AUTH
+    /**
+     * Credentials for `gs://` requests that don't bring their own
+     * provider (e.g. `builtins.fetchurl`, `nix-prefetch-url`). Owned by
+     * this FileTransfer rather than a global so that its lifetime is
+     * bounded by the FileTransfer that its token refreshes go through.
+     */
+    ref<GcpCredentialProvider> gcpCredentialProvider = makeGcpCredentialsProvider();
+#endif
+
     curlFileTransfer(const FileTransferSettings & settings)
         : settings(settings)
         , mt19937(rd())
@@ -1611,6 +1621,14 @@ struct curlFileTransfer : public FileTransfer
                 modifiedRequest->setupForS3();
             } else if (request.uri.scheme() == "gs") {
                 modifiedRequest = request;
+#if NIX_WITH_GCS_AUTH
+                /* Use the ambient credentials, unless the caller
+                   resolved them already (as builtin:fetchurl does,
+                   since it can't reach them from the sandbox). */
+                if (!request.gcpCredentialProvider && !request.gcpCredentialsPreResolved
+                    && !request.preResolvedGcpAccessToken)
+                    modifiedRequest->gcpCredentialProvider = gcpCredentialProvider.get_ptr();
+#endif
                 modifiedRequest->setupForGCS();
             }
         } catch (const nix::BaseError &) {

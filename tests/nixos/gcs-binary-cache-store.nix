@@ -57,12 +57,19 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./gcs-mock-server.py} --port ${toString port} --token ${token} --public-bucket public-cache --denied-bucket denied-cache";
       };
+      # For the builtin:fetchurl part of the direct gs:// test.
+      systemd.services.nix-daemon.environment = {
+        GOOGLE_APPLICATION_CREDENTIALS = "${adcFile}";
+        _NIX_TEST_GCS_ENDPOINT = "http://localhost:${toString port}";
+      };
     };
 
   testScript =
     { nodes }:
     # python
     ''
+      import json
+
       PKG_A = "${pkgA}"
       ENV = "GOOGLE_APPLICATION_CREDENTIALS=${adcFile}"
       ENDPOINT = "endpoint=http://localhost:${toString port}"
@@ -100,6 +107,26 @@ in
       machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
       machine.succeed(f"{WIF_IMP} nix copy --no-check-sigs --from '{url}' {PKG_A}")
       machine.succeed(f"nix path-info {PKG_A}")
+
+      # === direct gs:// downloads use ADC too ===
+      # gs:// URLs always target storage.googleapis.com, so redirect them to the mock.
+      DIRECT = "_NIX_TEST_GCS_ENDPOINT=http://localhost:${toString port}"
+      info_url = "gs://private-cache/nix-cache-info"
+      out = machine.fail(f"{DIRECT} nix store prefetch-file {info_url} 2>&1")
+      assert "401" in out, out
+      prefetched = json.loads(machine.succeed(f"{DIRECT} {ENV} nix store prefetch-file --json {info_url}"))
+      out = machine.succeed(
+          f"{DIRECT} {ENV} nix eval --impure --raw --expr "
+          f"'builtins.readFile (builtins.fetchurl \"{info_url}\")'"
+      )
+      assert "StoreDir" in out, out
+      # builtin:fetchurl in the daemon, which has its own ADC and test endpoint.
+      # (root would otherwise use the local store directly and build in-process.)
+      machine.succeed(
+          "nix build --store daemon --impure --no-link --expr '"
+          f'import <nix/fetchurl.nix> {{ name = "gcs-direct"; url = "{info_url}"; hash = "{prefetched["hash"]}"; }}'
+          "'"
+      )
 
       # === anonymous read from public bucket ===
       pub = store_url("public-cache")

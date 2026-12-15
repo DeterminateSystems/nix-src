@@ -321,7 +321,9 @@ struct FileTransferRequest
 #endif
 
     /**
-     * Credential provider for `gs://` requests. Unset means anonymous.
+     * Credential provider for `gs://` requests. If unset, the
+     * FileTransfer's own Application Default Credentials provider is
+     * used, unless the credentials were pre-resolved (see below).
      */
     std::shared_ptr<GcpCredentialProvider> gcpCredentialProvider;
 

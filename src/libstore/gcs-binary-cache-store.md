@@ -21,6 +21,9 @@ For workload identity federation only the `file` and `url` subject-token sources
 
 If no credentials are found, requests are sent unauthenticated, which works for public buckets.
 
+Other `gs://` URLs, such as those passed to `builtins.fetchurl`, `nix-prefetch-url` or used as tarball flake inputs, are authenticated the same way.
+For `builtin:fetchurl` derivations (`<nix/fetchurl.nix>`), the credentials are those of the process doing the build, typically the Nix daemon.
+
 [adc]: https://cloud.google.com/docs/authentication/application-default-credentials
 
 ### Permissions

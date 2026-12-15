@@ -1,4 +1,5 @@
 #include "nix/store/gcs-url.hh"
+#include "nix/util/environment-variables.hh"
 #include "nix/util/error.hh"
 #include "nix/util/util.hh"
 
@@ -65,12 +66,16 @@ ParsedURL ParsedGCSURL::toHttpsUrl(const std::optional<ParsedURL> & endpoint) co
     /* We always use path-style as it is supported for all bucket names including dotted ones and emulators.
      * GCS also supports virtual-hosted-style (`bucket.storage.googleapis.com`)
      */
-    auto resolved = endpoint.value_or(
-        ParsedURL{
-            .scheme = "https",
-            .authority = ParsedURL::Authority{.host = "storage.googleapis.com"},
-            .path = {""},
-        });
+    /* Only for the VM test, which can't impersonate storage.googleapis.com. */
+    static auto testEndpoint = getEnv("_NIX_TEST_GCS_ENDPOINT");
+
+    auto resolved = endpoint       ? *endpoint
+                    : testEndpoint ? parseURL(*testEndpoint)
+                                   : ParsedURL{
+                                         .scheme = "https",
+                                         .authority = ParsedURL::Authority{.host = "storage.googleapis.com"},
+                                         .path = {""},
+                                     };
 
     resolved.path.push_back(bucket);
     resolved.path.insert(resolved.path.end(), key.begin(), key.end());
