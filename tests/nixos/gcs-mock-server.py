@@ -37,6 +37,23 @@ def make_handler(args):
             # The SA token is yielded by impersonation.
             return got in (f"Bearer {args.token}", f"Bearer {args.federated_token}")
 
+        def _denied(self, bucket: str, key: str) -> bool:
+            """Reject reads like GCS does for a principal without storage.objects.get.
+
+            nix-cache-info is exempt, as if the client had it cached already, so
+            the test reaches the narinfo lookups.
+            """
+            if bucket not in args.denied_buckets or key == "nix-cache-info":
+                return False
+            body = (
+                "<?xml version='1.0' encoding='UTF-8'?><Error><Code>AccessDenied</Code>"
+                "<Message>Access denied.</Message><Details>test@example.iam.gserviceaccount.com "
+                "does not have storage.objects.get access to the Google Cloud Storage object."
+                "</Details></Error>"
+            ).encode()
+            self._send(403, body, {"Content-Type": "application/xml"})
+            return True
+
         def _send(self, code: int, body: bytes = b"", headers: dict | None = None):
             self.send_response(code)
             for k, v in (headers or {}).items():
@@ -117,6 +134,8 @@ def make_handler(args):
             bucket, key, _ = self._parse()
             if not self._authed(bucket):
                 return self._send(401)
+            if self._denied(bucket, key):
+                return
             with LOCK:
                 obj = OBJECTS.get(bucket, {}).get(key)
             self._send(200 if obj is not None else 404)
@@ -125,6 +144,8 @@ def make_handler(args):
             bucket, key, _ = self._parse()
             if not self._authed(bucket):
                 return self._send(401)
+            if self._denied(bucket, key):
+                return
             with LOCK:
                 obj = OBJECTS.get(bucket, {}).get(key)
             if obj is None:
@@ -202,7 +223,12 @@ def main():
     p.add_argument(
         "--public-bucket", dest="public_buckets", action="append", default=[]
     )
+    p.add_argument(
+        "--denied-bucket", dest="denied_buckets", action="append", default=[]
+    )
     args = p.parse_args()
+    for bucket in args.denied_buckets:
+        OBJECTS.setdefault(bucket, {})["nix-cache-info"] = b"StoreDir: /nix/store\n"
     ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(args)).serve_forever()
 
 

@@ -66,6 +66,18 @@ protected:
             headers.emplace_back("x-goog-storage-class", *storageClass);
     }
 
+    /**
+     * Unlike S3, GCS returns 404 for a missing object to a caller that
+     * is allowed to read objects, so a 403 is a real permission problem
+     * (e.g. missing `storage.objects.get`, or credentials for the wrong
+     * principal). Reporting it as a missing file would make a
+     * misconfigured cache look empty.
+     */
+    bool isMissingFile(const FileTransferError & e) const override
+    {
+        return e.error == FileTransfer::NotFound;
+    }
+
 private:
     ref<GCSBinaryCacheStoreConfig> gcsConfig;
 

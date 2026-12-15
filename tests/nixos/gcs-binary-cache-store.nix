@@ -55,7 +55,7 @@ in
       '';
       systemd.services.gcs-mock = {
         wantedBy = [ "multi-user.target" ];
-        serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./gcs-mock-server.py} --port ${toString port} --token ${token} --public-bucket public-cache";
+        serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./gcs-mock-server.py} --port ${toString port} --token ${token} --public-bucket public-cache --denied-bucket denied-cache";
       };
     };
 
@@ -142,5 +142,18 @@ in
           "journalctl -u gcs-mock --no-pager | grep -q user-project=billing-proj",
           timeout=30,
       )
+
+      # === a 403 is a permission error, not a cache miss ===
+      # Unlike S3, GCS returns 404 for missing objects to principals that can read
+      # them, so a 403 must not make the cache look empty.
+      denied = store_url("denied-cache")
+      out = machine.fail(f"{ENV} nix path-info --store '{denied}' {PKG_A} 2>&1")
+      assert "HTTP error 403" in out, out
+      assert "storage.objects.get" in out, out
+      assert "is not valid" not in out, out
+
+      machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
+      out = machine.fail(f"{ENV} nix copy --no-check-sigs --from '{denied}' {PKG_A} 2>&1")
+      assert "HTTP error 403" in out, out
     '';
 }

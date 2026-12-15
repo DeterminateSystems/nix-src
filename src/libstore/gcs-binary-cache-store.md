@@ -29,6 +29,8 @@ For reading, the principal needs the `storage.objects.get` permission on the buc
 
 For writing, the principal additionally needs `storage.objects.create` and `storage.objects.delete` (e.g. the `roles/storage.objectAdmin` role); the latter is required so multipart uploads can be aborted on failure.
 
+Unlike the S3 store, a `403 Forbidden` response is reported as an error rather than treated as a missing file, so missing permissions show up as errors instead of cache misses.
+
 ### Examples
 
 - To upload to a GCS bucket using the ambient ADC credentials:
