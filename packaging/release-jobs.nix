@@ -44,12 +44,15 @@ let
         ;
     };
 
+    buildStatic.nix-cli = hydraJobs.buildStatic.nix-cli;
+
     inherit (hydraJobs)
       manual
       binaryTarball
       binaryTarballCross
       installerScript
-      installerScriptForGHA
+      nixInstaller
+      nixInstallerScript
       dockerImage
       ;
 
