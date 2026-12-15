@@ -5,6 +5,11 @@ let
 
   pkgA = pkgs.writeText "gcs-test-pkg-a" "hello from gcs";
 
+  # Fetched concurrently in the token refresh test.
+  extraPaths = map (i: pkgs.writeText "gcs-test-extra-${toString i}" "extra ${toString i}") (
+    pkgs.lib.range 1 8
+  );
+
   token = "test-access-token";
   port = 4443;
 
@@ -48,7 +53,8 @@ in
     { pkgs, ... }:
     {
       virtualisation.writableStore = true;
-      virtualisation.additionalPaths = [ pkgA ];
+      virtualisation.additionalPaths = [ pkgA ] ++ extraPaths;
+      environment.systemPackages = [ pkgs.curl ];
       nix.extraOptions = ''
         experimental-features = nix-command
         substituters =
@@ -182,5 +188,27 @@ in
       machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
       out = machine.fail(f"{ENV} nix copy --no-check-sigs --from '{denied}' {PKG_A} 2>&1")
       assert "HTTP error 403" in out, out
+
+      # === concurrent 401s share one token refresh ===
+      # The mock rotates its token on the first NAR request, so the NAR
+      # downloads, which run concurrently, all get 401 with the token Nix has cached.
+      EXTRA = "${pkgs.lib.concatStringsSep " " extraPaths}"
+      MOCK = "http://localhost:${toString port}"
+      machine.succeed(f"{ENV} nix copy --to '{url}' {EXTRA}")
+      machine.succeed(f"nix store delete --ignore-liveness {EXTRA}")
+
+      def token_requests():
+          return json.loads(machine.succeed(f"curl -sf {MOCK}/_stats"))["token_requests"]
+
+      machine.succeed(f"curl -sf -X POST {MOCK}/_rotate")
+      before = token_requests()
+      # A fresh narinfo cache, so the lookups actually reach the mock.
+      out = machine.succeed(
+          f"{ENV} XDG_CACHE_HOME=$(mktemp -d) nix copy --no-check-sigs --from '{url}' {EXTRA} 2>&1"
+      )
+      machine.succeed(f"nix path-info {EXTRA}")
+      # One for the initial token, one for the shared refresh.
+      assert token_requests() - before == 2, (token_requests() - before, out)
+      assert "retrying" not in out, out
     '';
 }

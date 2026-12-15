@@ -23,6 +23,7 @@
 #  include <chrono>
 #  include <cstdio>
 #  include <ctime>
+#  include <thread>
 
 namespace nix {
 
@@ -432,81 +433,201 @@ std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::file
  */
 static constexpr auto negativeCacheTtl = std::chrono::seconds(60);
 
-class GcpCredentialProviderImpl final : public GcpCredentialProvider
+std::optional<GcpCredentials> resolveAdc()
 {
+    auto ft = getFileTransfer();
+    if (auto path = gcp_detail::findAdcFile()) {
+        debug("using GCP credentials from '%s'", path->string());
+        try {
+            return fileCredentials(*ft, *path);
+        } catch (FileTransferError & e) {
+            throw GcpAuthError("failed to obtain GCP access token: %s", e.message());
+        }
+    }
+    return metadataServerCredentials(*ft);
+}
+
+/**
+ * Caches the token and makes sure that at most one attempt to obtain a
+ * token is in flight at any time, shared by all callers. Otherwise a
+ * cold start, an expired token or a burst of 401s would make every
+ * in-flight request fetch its own token.
+ */
+class GcpCredentialProviderImpl final : public GcpCredentialProvider,
+                                        public std::enable_shared_from_this<GcpCredentialProviderImpl>
+{
+    using Result = std::optional<GcpCredentials>;
+    using Promise = std::shared_ptr<std::promise<Result>>;
+
     struct CacheEntry
     {
-        std::optional<GcpCredentials> creds; // nullopt = no credentials available
+        Result creds; // nullopt = no credentials available
         std::chrono::steady_clock::time_point validUntil;
     };
 
-    Sync<std::optional<CacheEntry>> cached_;
-
-    std::optional<GcpCredentials> resolve(FileTransfer & ft)
+    struct State
     {
-        if (auto path = gcp_detail::findAdcFile()) {
-            debug("using GCP credentials from '%s'", path->string());
-            try {
-                return fileCredentials(ft, *path);
-            } catch (FileTransferError & e) {
-                throw GcpAuthError("failed to obtain GCP access token: %s", e.message());
-            }
-        }
-        return metadataServerCredentials(ft);
+        std::optional<CacheEntry> cached;
+
+        /**
+         * The fetch in progress, if any. Cleared (under the lock) by the
+         * fetch itself when it completes.
+         */
+        std::optional<std::shared_future<Result>> inFlight;
+
+        /**
+         * The thread of the last fetch started by `refreshCredentials()`.
+         */
+        std::thread thread;
+    };
+
+    Sync<State> state_;
+
+    std::function<Result()> resolve;
+
+    bool isValid(const State & state, std::chrono::steady_clock::time_point now)
+    {
+        return state.cached && state.cached->validUntil > now;
     }
 
-    std::optional<GcpCredentials> store(std::optional<GcpCredentials> fresh, std::chrono::steady_clock::time_point now)
+    /**
+     * Start a fetch. The caller must call `fetch()` with the returned
+     * promise.
+     */
+    Promise startFetch(State & state)
     {
-        auto validUntil = fresh ? fresh->expiresAt : now + negativeCacheTtl;
-        auto cached(cached_.lock());
-        if (fresh || !*cached || (*cached)->validUntil <= now)
-            *cached = CacheEntry{fresh, validUntil};
-        else
-            return (*cached)->creds;
-        return fresh;
+        auto promise = std::make_shared<std::promise<Result>>();
+        state.inFlight = promise->get_future().share();
+        return promise;
     }
 
-public:
-    std::optional<GcpCredentials> maybeGetCredentials() override
+    /**
+     * Obtain a token and complete `promise` with it. Unexpected
+     * exceptions (e.g. `Interrupted`) are passed on through the promise
+     * rather than cached.
+     */
+    void fetch(Promise promise) noexcept
     {
-        auto now = std::chrono::steady_clock::now();
-        {
-            auto cached(cached_.lock());
-            if (*cached && (*cached)->validUntil > now)
-                return (*cached)->creds;
-        }
-        /* Drop the lock across the (potentially slow) network call so concurrent callers don't serialise on it. */
-        std::optional<GcpCredentials> fresh;
+        Result result;
+        std::exception_ptr ex;
         try {
-            fresh = resolve(*getFileTransfer());
+            result = resolve();
         } catch (GcpAuthError & e) {
-            /* A broken/unsupported ADC file should surface to the user (so they don't just see a bare 403),
+            /* A broken/unsupported ADC file should surface to the user (so they don't just see a bare 401/403),
              * but not once per request. Instead treat it as a negative result so it is cached like "no credentials".
              */
             warn("GCP authentication failed, proceeding without credentials: %s", e.message());
         } catch (nlohmann::json::exception & e) {
             warn("GCP authentication failed (malformed JSON field): %s", e.what());
+        } catch (...) {
+            ex = std::current_exception();
         }
-        return store(std::move(fresh), now);
+
+        {
+            auto state(state_.lock());
+            if (!ex) {
+                auto now = std::chrono::steady_clock::now();
+                state->cached = CacheEntry{result, result ? result->expiresAt : now + negativeCacheTtl};
+            }
+            state->inFlight.reset();
+        }
+
+        if (ex)
+            promise->set_exception(ex);
+        else
+            promise->set_value(std::move(result));
     }
 
-    std::optional<GcpCredentials> tryRefreshCredentials(FileTransfer & ft) noexcept override
+public:
+    GcpCredentialProviderImpl(std::function<Result()> resolve)
+        : resolve(std::move(resolve))
     {
-        auto now = std::chrono::steady_clock::now();
-        cached_.lock()->reset();
-        try {
-            return store(resolve(ft), now);
-        } catch (...) {
-            return store(std::nullopt, now);
+    }
+
+    ~GcpCredentialProviderImpl()
+    {
+        /* Join outside the lock, which the fetch needs in order to finish. */
+        auto thread = std::move(state_.lock()->thread);
+        if (thread.joinable()) {
+            /* The fetch thread holds a reference to us, so if it's
+               still running, we're being destroyed by it as it
+               finishes. */
+            if (thread.get_id() == std::this_thread::get_id())
+                thread.detach();
+            else
+                thread.join();
         }
+    }
+
+    Result maybeGetCredentials() override
+    {
+        std::shared_future<Result> future;
+        Promise promise;
+
+        {
+            auto state(state_.lock());
+            if (isValid(*state, std::chrono::steady_clock::now()))
+                return state->cached->creds;
+            if (!state->inFlight)
+                promise = startFetch(*state);
+            future = *state->inFlight;
+        }
+
+        /* Fetch on the caller's thread; concurrent callers wait for us. */
+        if (promise)
+            fetch(promise);
+
+        return future.get();
+    }
+
+    std::shared_future<Result> refreshCredentials(const std::string & staleToken) override
+    {
+        auto state(state_.lock());
+
+        if (state->inFlight)
+            return *state->inFlight;
+
+        if (isValid(*state, std::chrono::steady_clock::now()) && state->cached->creds
+            && state->cached->creds->accessToken != staleToken) {
+            std::promise<Result> ready;
+            ready.set_value(state->cached->creds);
+            return ready.get_future().share();
+        }
+
+        auto promise = startFetch(*state);
+        auto future = *state->inFlight;
+
+        /* Since `inFlight` was empty, the previous fetch thread is past
+           its locked section, so joining it while holding the lock can't
+           deadlock. */
+        if (state->thread.joinable())
+            state->thread.join();
+
+        try {
+            /* Keep ourselves alive until the fetch completes. */
+            state->thread = std::thread([self = shared_from_this(), promise]() { self->fetch(promise); });
+        } catch (std::system_error &) {
+            /* Don't fetch inline: we may be on the FileTransfer worker
+               thread, which the fetch needs. */
+            state->inFlight.reset();
+            promise->set_value(std::nullopt);
+        }
+
+        return future;
     }
 };
 
 } // anonymous namespace
 
+ref<GcpCredentialProvider>
+gcp_detail::makeGcpCredentialsProvider(std::function<std::optional<GcpCredentials>()> resolve)
+{
+    return make_ref<GcpCredentialProviderImpl>(std::move(resolve));
+}
+
 ref<GcpCredentialProvider> makeGcpCredentialsProvider()
 {
-    return make_ref<GcpCredentialProviderImpl>();
+    return gcp_detail::makeGcpCredentialsProvider(resolveAdc);
 }
 
 } // namespace nix

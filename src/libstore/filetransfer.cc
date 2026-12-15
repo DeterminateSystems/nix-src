@@ -295,7 +295,21 @@ struct curlFileTransfer : public FileTransfer
 
         bool bearerRefreshed:1 = false;
 
-        std::optional<std::future<std::optional<std::string>>> pendingBearerRefresh;
+        /**
+         * Whether a 401 response can be retried with a refreshed bearer token.
+         */
+        bool canRefreshBearerToken() const
+        {
+#if NIX_WITH_GCS_AUTH
+            return request.bearerToken && request.gcpCredentialProvider && !bearerRefreshed;
+#else
+            return false;
+#endif
+        }
+
+#if NIX_WITH_GCS_AUTH
+        std::optional<std::shared_future<std::optional<GcpCredentials>>> pendingBearerRefresh;
+#endif
 
         /**
          * Whether progress callback has been invoked and the progress needs to
@@ -755,13 +769,21 @@ struct curlFileTransfer : public FileTransfer
                 "",
                 act().id);
 
+#if NIX_WITH_GCS_AUTH
+            /* If the refresh hasn't finished yet, this attempt uses the
+               old token, and will be retried after another 401. */
             if (pendingBearerRefresh
                 && pendingBearerRefresh->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                if (auto t = pendingBearerRefresh->get())
-                    request.bearerToken = std::move(t);
+                try {
+                    if (auto creds = pendingBearerRefresh->get())
+                        request.bearerToken = creds->accessToken;
+                } catch (...) {
+                    /* Keep the old token; the request will fail with a 401. */
+                }
                 pendingBearerRefresh.reset();
                 bearerRefreshed = true;
             }
+#endif
 
             /* (Re)build the request headers, since the traceparent
                header differs per attempt, and the bearer token may
@@ -1104,8 +1126,7 @@ struct curlFileTransfer : public FileTransfer
 
                 /* A 401 may mean that the bearer token expired, so retry
                    once with a refreshed token. */
-                if (httpStatus == HttpStatus::Unauthorized && err == Unauthorized && request.refreshBearerToken
-                    && !bearerRefreshed)
+                if (httpStatus == HttpStatus::Unauthorized && err == Unauthorized && canRefreshBearerToken())
                     err = Transient;
 
                 std::optional<std::string> response;
@@ -1271,25 +1292,16 @@ struct curlFileTransfer : public FileTransfer
                 return;
             }
 
+            /* An expired or revoked bearer token: retry with a fresh
+               one, without bothering the user. */
+            bool refreshingToken = httpStatus == HttpStatus::Unauthorized && canRefreshBearerToken();
+
             if (httpStatus != HttpStatus::Unauthorized)
                 bearerRefreshed = false;
-            else if (request.refreshBearerToken && !bearerRefreshed && !pendingBearerRefresh) {
-                try {
-                    auto promise = std::make_shared<std::promise<std::optional<std::string>>>();
-                    std::thread([refresh = request.refreshBearerToken, promise]() noexcept {
-                        try {
-                            promise->set_value(refresh());
-                        } catch (...) {
-                            try {
-                                promise->set_value(std::nullopt);
-                            } catch (...) {
-                            }
-                        }
-                    }).detach();
-                    pendingBearerRefresh = promise->get_future();
-                } catch (const std::system_error &) {
-                }
-            }
+#if NIX_WITH_GCS_AUTH
+            else if (refreshingToken && !pendingBearerRefresh)
+                pendingBearerRefresh = request.gcpCredentialProvider->refreshCredentials(*request.bearerToken);
+#endif
 
             auto delay = computeRetryDelayMs(
                 {
@@ -1301,19 +1313,24 @@ struct curlFileTransfer : public FileTransfer
                 },
                 fileTransfer.mt19937);
 
+            std::string msg;
             if (writtenToSink) {
                 if (acceptRanges)
                     requestRange = true;
-                warn(
-                    "%s; retrying from offset %d in %d ms (attempt %d/%d)",
-                    exc.message(),
-                    writtenToSink,
-                    delay.count(),
-                    attempt,
-                    effAttempts);
-            } else {
-                warn("%s; retrying in %d ms (attempt %d/%d)", exc.message(), delay.count(), attempt, effAttempts);
-            }
+                msg =
+                    fmt("%s; retrying from offset %d in %d ms (attempt %d/%d)",
+                        exc.message(),
+                        writtenToSink,
+                        delay.count(),
+                        attempt,
+                        effAttempts);
+            } else
+                msg = fmt("%s; retrying in %d ms (attempt %d/%d)", exc.message(), delay.count(), attempt, effAttempts);
+
+            if (refreshingToken)
+                debug("access token rejected; %s", msg);
+            else
+                warn("%s", msg);
 
             embargo = std::chrono::steady_clock::now() + delay;
             requeue(std::move(exc));
@@ -1774,13 +1791,6 @@ void FileTransferRequest::setupForGCS()
     if (gcpCredentialProvider) {
         if (auto creds = gcpCredentialProvider->maybeGetCredentials())
             bearerToken = creds->accessToken;
-        refreshBearerToken = [p = gcpCredentialProvider,
-                              wft = std::weak_ptr(getFileTransfer().get_ptr())]() -> std::optional<std::string> {
-            if (auto ft = wft.lock())
-                if (auto creds = p->tryRefreshCredentials(*ft))
-                    return creds->accessToken;
-            return std::nullopt;
-        };
     } else
         debug("GCS request without credential provider");
 #else

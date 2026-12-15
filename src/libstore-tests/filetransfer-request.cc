@@ -38,9 +38,11 @@ struct FixedTokenProvider : GcpCredentialProvider
         return result;
     }
 
-    std::optional<GcpCredentials> tryRefreshCredentials(FileTransfer &) noexcept override
+    std::shared_future<std::optional<GcpCredentials>> refreshCredentials(const std::string &) override
     {
-        return result;
+        std::promise<std::optional<GcpCredentials>> p;
+        p.set_value(result);
+        return p.get_future().share();
     }
 };
 } // anonymous namespace
@@ -85,7 +87,7 @@ TEST_F(FileTransferRequestGCS, preResolvedTokenWins)
     req.setupForGCS();
 
     EXPECT_EQ(req.bearerToken, std::optional<std::string>{"forwarded-token"});
-    EXPECT_FALSE(req.refreshBearerToken);
+    EXPECT_FALSE(req.gcpCredentialProvider);
 }
 
 #if NIX_WITH_GCS_AUTH
@@ -99,10 +101,8 @@ TEST_F(FileTransferRequestGCS, usesProviderToken)
     req.setupForGCS();
 
     EXPECT_EQ(req.bearerToken, std::optional<std::string>{"provider-token"});
-    ASSERT_TRUE(req.refreshBearerToken);
-
-    stub->result = GcpCredentials{.accessToken = "refreshed-token", .expiresAt = {}};
-    EXPECT_EQ(req.refreshBearerToken(), std::optional<std::string>{"refreshed-token"});
+    /* Kept so that FileTransfer can refresh the token after a 401. */
+    EXPECT_EQ(req.gcpCredentialProvider, stub.get_ptr());
 }
 
 TEST_F(FileTransferRequestGCS, anonymousWhenNoCredentials)

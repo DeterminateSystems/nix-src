@@ -341,9 +341,12 @@ struct FileTransferRequest
      */
     bool gcpCredentialsPreResolved = false;
 
+    /**
+     * Sent as `Authorization: Bearer`. If the server rejects it with a
+     * 401 and `gcpCredentialProvider` is set, the request is retried
+     * once with a refreshed token.
+     */
     std::optional<std::string> bearerToken;
-
-    std::function<std::optional<std::string>()> refreshBearerToken;
 
     FileTransferRequest(VerbatimURL uri)
         : uri(std::move(uri))

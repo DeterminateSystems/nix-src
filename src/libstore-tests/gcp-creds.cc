@@ -11,6 +11,10 @@
 #  include <openssl/evp.h>
 #  include <openssl/pem.h>
 
+#  include <atomic>
+#  include <future>
+#  include <thread>
+
 namespace nix {
 
 namespace {
@@ -195,6 +199,116 @@ TEST(GcpCreds, findAdcFileNoneAvailable)
     EXPECT_FALSE(gcp_detail::findAdcFile().has_value());
 
     deletePath(tmp);
+}
+
+namespace {
+
+GcpCredentials makeToken(std::string accessToken)
+{
+    return {
+        .accessToken = std::move(accessToken), .expiresAt = std::chrono::steady_clock::now() + std::chrono::hours(1)};
+}
+
+/** A resolver that hands out `t1`, `t2`, ... and counts its calls. */
+struct CountingResolver
+{
+    std::atomic<int> calls = 0;
+
+    /** If set, calls block until it is ready. */
+    std::optional<std::shared_future<void>> gate;
+
+    std::optional<GcpCredentials> operator()()
+    {
+        if (gate)
+            gate->wait();
+        return makeToken("t" + std::to_string(++calls));
+    }
+};
+
+} // anonymous namespace
+
+TEST(GcpCredentialProvider, refreshesAreShared)
+{
+    CountingResolver resolver;
+    std::promise<void> release;
+    resolver.gate = release.get_future().share();
+    auto provider = gcp_detail::makeGcpCredentialsProvider([&] { return resolver(); });
+
+    std::vector<std::shared_future<std::optional<GcpCredentials>>> futures;
+    for (int i = 0; i < 10; ++i)
+        futures.push_back(provider->refreshCredentials("t0"));
+    release.set_value();
+
+    for (auto & f : futures) {
+        auto creds = f.get();
+        ASSERT_TRUE(creds);
+        EXPECT_EQ(creds->accessToken, "t1");
+    }
+    EXPECT_EQ(resolver.calls, 1);
+}
+
+TEST(GcpCredentialProvider, refreshSkippedIfAlreadyRefreshed)
+{
+    CountingResolver resolver;
+    auto provider = gcp_detail::makeGcpCredentialsProvider([&] { return resolver(); });
+
+    EXPECT_EQ(provider->maybeGetCredentials()->accessToken, "t1");
+
+    /* The first request rejected with t1 triggers a refresh... */
+    EXPECT_EQ(provider->refreshCredentials("t1").get()->accessToken, "t2");
+
+    /* ...and later ones get its result without another fetch. */
+    EXPECT_EQ(provider->refreshCredentials("t1").get()->accessToken, "t2");
+    EXPECT_EQ(provider->maybeGetCredentials()->accessToken, "t2");
+    EXPECT_EQ(resolver.calls, 2);
+}
+
+TEST(GcpCredentialProvider, coldStartIsShared)
+{
+    CountingResolver resolver;
+    std::promise<void> release;
+    resolver.gate = release.get_future().share();
+    auto provider = gcp_detail::makeGcpCredentialsProvider([&] { return resolver(); });
+
+    std::vector<std::future<std::optional<GcpCredentials>>> results;
+    for (int i = 0; i < 8; ++i)
+        results.push_back(std::async(std::launch::async, [&] { return provider->maybeGetCredentials(); }));
+    release.set_value();
+
+    for (auto & r : results)
+        EXPECT_EQ(r.get()->accessToken, "t1");
+    EXPECT_EQ(resolver.calls, 1);
+}
+
+TEST(GcpCredentialProvider, failedRefreshYieldsNoCredentials)
+{
+    std::atomic<int> calls = 0;
+    auto provider = gcp_detail::makeGcpCredentialsProvider([&]() -> std::optional<GcpCredentials> {
+        ++calls;
+        throw GcpAuthError("token endpoint said no");
+    });
+
+    EXPECT_FALSE(provider->refreshCredentials("t0").get());
+
+    /* The failure is cached like "no credentials". */
+    EXPECT_FALSE(provider->maybeGetCredentials());
+    EXPECT_EQ(calls, 1);
+}
+
+TEST(GcpCredentialProvider, unexpectedErrorsPropagate)
+{
+    std::atomic<int> calls = 0;
+    auto provider = gcp_detail::makeGcpCredentialsProvider([&]() -> std::optional<GcpCredentials> {
+        if (++calls == 1)
+            throw std::runtime_error("unexpected");
+        return makeToken("t2");
+    });
+
+    EXPECT_THROW(provider->maybeGetCredentials(), std::runtime_error);
+
+    /* Not cached, so the next call tries again. */
+    EXPECT_EQ(provider->maybeGetCredentials()->accessToken, "t2");
+    EXPECT_EQ(calls, 2);
 }
 
 } // namespace nix

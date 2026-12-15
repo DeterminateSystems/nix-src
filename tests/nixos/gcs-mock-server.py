@@ -17,6 +17,12 @@ OBJECTS: dict[str, dict[str, bytes]] = {}
 UPLOADS: dict[str, dict] = {}
 LOCK = threading.Lock()
 
+# The access token currently accepted and handed out. `POST /_rotate` arms
+# a rotation, which happens on the next NAR request, so that all
+# requests still using the old token get 401 (as if it had expired).
+TOKEN = {"current": "", "generation": 0, "rotate_armed": False}
+STATS = {"token_requests": 0}
+
 
 def make_handler(args):
     class Handler(BaseHTTPRequestHandler):
@@ -35,7 +41,16 @@ def make_handler(args):
             got = self.headers.get("Authorization", "")
             # The federated token is accepted directly (WIF without impersonation).
             # The SA token is yielded by impersonation.
-            return got in (f"Bearer {args.token}", f"Bearer {args.federated_token}")
+            with LOCK:
+                current = TOKEN["current"]
+            return got in (f"Bearer {current}", f"Bearer {args.federated_token}")
+
+        def _maybe_rotate(self, key: str):
+            with LOCK:
+                if TOKEN["rotate_armed"] and key.startswith("nar/"):
+                    TOKEN["generation"] += 1
+                    TOKEN["current"] = f"{args.token}-{TOKEN['generation']}"
+                    TOKEN["rotate_armed"] = False
 
         def _denied(self, bucket: str, key: str) -> bool:
             """Reject reads like GCS does for a principal without storage.objects.get.
@@ -76,11 +91,14 @@ def make_handler(args):
             if urlsplit(self.path).path != "/token":
                 return False
             self._body()  # drain
+            with LOCK:
+                STATS["token_requests"] += 1
+                current = TOKEN["current"]
             self._send(
                 200,
                 json.dumps(
                     {
-                        "access_token": args.token,
+                        "access_token": current,
                         "expires_in": 3600,
                         "token_type": "Bearer",
                     }
@@ -122,7 +140,7 @@ def make_handler(args):
                 self._send(
                     200,
                     json.dumps(
-                        {"accessToken": args.token, "expireTime": "2099-01-01T00:00:00Z"}
+                        {"accessToken": TOKEN["current"], "expireTime": "2099-01-01T00:00:00Z"}
                     ).encode(),
                     {"Content-Type": "application/json"},
                 )
@@ -130,8 +148,24 @@ def make_handler(args):
             return False
 
         # GCS XML API
+        # Test control endpoints
+        def _maybe_control_endpoint(self) -> bool:
+            path = urlsplit(self.path).path
+            if path == "/_rotate" and self.command == "POST":
+                with LOCK:
+                    TOKEN["rotate_armed"] = True
+                self._send(204)
+                return True
+            if path == "/_stats" and self.command == "GET":
+                with LOCK:
+                    body = json.dumps(STATS).encode()
+                self._send(200, body, {"Content-Type": "application/json"})
+                return True
+            return False
+
         def do_HEAD(self):
             bucket, key, _ = self._parse()
+            self._maybe_rotate(key)
             if not self._authed(bucket):
                 return self._send(401)
             if self._denied(bucket, key):
@@ -141,7 +175,10 @@ def make_handler(args):
             self._send(200 if obj is not None else 404)
 
         def do_GET(self):
+            if self._maybe_control_endpoint():
+                return
             bucket, key, _ = self._parse()
+            self._maybe_rotate(key)
             if not self._authed(bucket):
                 return self._send(401)
             if self._denied(bucket, key):
@@ -168,7 +205,7 @@ def make_handler(args):
             self._send(200)
 
         def do_POST(self):
-            if self._maybe_token_endpoint() or self._maybe_wif_endpoint():
+            if self._maybe_token_endpoint() or self._maybe_wif_endpoint() or self._maybe_control_endpoint():
                 return
             bucket, key, q = self._parse()
             if not self._authed(bucket):
@@ -227,6 +264,7 @@ def main():
         "--denied-bucket", dest="denied_buckets", action="append", default=[]
     )
     args = p.parse_args()
+    TOKEN["current"] = args.token
     for bucket in args.denied_buckets:
         OBJECTS.setdefault(bucket, {})["nix-cache-info"] = b"StoreDir: /nix/store\n"
     ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(args)).serve_forever()

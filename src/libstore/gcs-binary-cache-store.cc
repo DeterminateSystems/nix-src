@@ -41,15 +41,9 @@ protected:
             req.headers.emplace_back("x-goog-user-project", up);
 
 #if NIX_WITH_GCS_AUTH
+        req.gcpCredentialProvider = credentialProvider.get_ptr();
         if (auto creds = credentialProvider->maybeGetCredentials())
             req.bearerToken = creds->accessToken;
-        req.refreshBearerToken = [p = credentialProvider,
-                                  wft = std::weak_ptr(getFileTransfer().get_ptr())]() -> std::optional<std::string> {
-            if (auto ft = wft.lock())
-                if (auto creds = p->tryRefreshCredentials(*ft))
-                    return creds->accessToken;
-            return std::nullopt;
-        };
 #endif
         return req;
     }

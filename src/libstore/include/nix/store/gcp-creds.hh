@@ -9,6 +9,8 @@
 
 #  include <chrono>
 #  include <filesystem>
+#  include <functional>
+#  include <future>
 #  include <optional>
 #  include <span>
 #  include <string>
@@ -46,7 +48,16 @@ public:
      */
     virtual std::optional<GcpCredentials> maybeGetCredentials() = 0;
 
-    virtual std::optional<GcpCredentials> tryRefreshCredentials(FileTransfer & ft) noexcept = 0;
+    /**
+     * Refresh the token after a request was rejected with `staleToken`.
+     * Never blocks: the refresh runs on a thread owned by the provider,
+     * so this is safe to call from the FileTransfer worker thread.
+     * Concurrent callers share one refresh. If the cached token already
+     * differs from `staleToken` (i.e. someone else refreshed it), it is
+     * returned immediately. The future yields `std::nullopt` if no
+     * credentials could be obtained.
+     */
+    virtual std::shared_future<std::optional<GcpCredentials>> refreshCredentials(const std::string & staleToken) = 0;
 
     virtual ~GcpCredentialProvider();
 };
@@ -83,6 +94,13 @@ buildServiceAccountJwtSigningInput(std::string_view clientEmail, std::string_vie
 
 /** Parse `{"access_token":..., "expires_in":...}` from a token endpoint. */
 GcpCredentials parseTokenResponse(const std::string & body);
+
+/**
+ * A provider with the caching and refresh logic of
+ * `makeGcpCredentialsProvider()`, but which obtains tokens by calling
+ * `resolve` instead of the ADC chain.
+ */
+ref<GcpCredentialProvider> makeGcpCredentialsProvider(std::function<std::optional<GcpCredentials>()> resolve);
 
 /** Locate the ADC JSON file from env vars / well-known path. */
 std::optional<std::filesystem::path> findAdcFile();
