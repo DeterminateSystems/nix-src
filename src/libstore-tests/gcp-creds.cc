@@ -128,7 +128,11 @@ TEST(GcpCreds, parseTokenResponseRejectsBadJson)
 TEST(GcpCreds, buildServiceAccountJwtSigningInput)
 {
     auto input = gcp_detail::buildServiceAccountJwtSigningInput(
-        "sa@project.iam.gserviceaccount.com", "https://oauth2.googleapis.com/token", 1000, 4600);
+        "sa@project.iam.gserviceaccount.com",
+        "https://oauth2.googleapis.com/token",
+        1000,
+        4600,
+        "https://www.googleapis.com/auth/devstorage.read_write");
 
     auto dot = input.find('.');
     ASSERT_NE(dot, std::string::npos);
@@ -142,6 +146,20 @@ TEST(GcpCreds, buildServiceAccountJwtSigningInput)
     EXPECT_EQ(claims["scope"], "https://www.googleapis.com/auth/devstorage.read_write");
     EXPECT_EQ(claims["iat"], 1000);
     EXPECT_EQ(claims["exp"], 4600);
+}
+
+TEST(GcpCreds, buildServiceAccountJwtSigningInputUsesScope)
+{
+    /* Impersonation sources need cloud-platform to call the IAM credentials API. */
+    auto input = gcp_detail::buildServiceAccountJwtSigningInput(
+        "src@project.iam.gserviceaccount.com",
+        "https://oauth2.googleapis.com/token",
+        1000,
+        4600,
+        "https://www.googleapis.com/auth/cloud-platform");
+
+    auto claims = nlohmann::json::parse(base64urlDecode(input.substr(input.find('.') + 1)));
+    EXPECT_EQ(claims["scope"], "https://www.googleapis.com/auth/cloud-platform");
 }
 
 TEST(GcpCreds, signRS256RoundTrip)

@@ -65,8 +65,9 @@ public:
 /**
  * Build the default Application Default Credentials chain:
  *
- *  1. `$GOOGLE_APPLICATION_CREDENTIALS` → service-account, authorized-user, or
- *     external-account (workload identity federation) JSON
+ *  1. `$GOOGLE_APPLICATION_CREDENTIALS` → service-account, authorized-user,
+ *     external-account (workload identity federation), or
+ *     impersonated-service-account JSON
  *  2. `$CLOUDSDK_CONFIG/application_default_credentials.json`, else
  * `~/.config/gcloud/application_default_credentials.json`
  *  3. GCE/GKE metadata server (`metadata.google.internal` or `$GCE_METADATA_HOST`)
@@ -88,9 +89,9 @@ std::string base64url(std::string_view s);
 /** RSASSA-PKCS1-v1_5-SHA256 signature over `payload`. Throws GcpAuthError on bad keys. */
 std::string signRS256(const std::string & privateKeyPem, std::string_view payload);
 
-/** Build the unsigned JWT (`header.claims`, both base64url) for a service-account assertion. */
-std::string
-buildServiceAccountJwtSigningInput(std::string_view clientEmail, std::string_view tokenUri, long iat, long exp);
+/** Build the unsigned JWT (`header.claims`, both base64url) for a service-account assertion requesting `scope`. */
+std::string buildServiceAccountJwtSigningInput(
+    std::string_view clientEmail, std::string_view tokenUri, long iat, long exp, std::string_view scope);
 
 /** Parse `{"access_token":..., "expires_in":...}` from a token endpoint. */
 GcpCredentials parseTokenResponse(const std::string & body);

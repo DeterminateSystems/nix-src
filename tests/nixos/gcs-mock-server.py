@@ -6,6 +6,7 @@ authorized_user ADC flow can be tested end-to-end without faking signatures.
 """
 
 import argparse
+import base64
 import json
 import sys
 import threading
@@ -86,14 +87,24 @@ def make_handler(args):
             up = self.headers.get("x-goog-user-project", "-")
             print(f"[gcs-mock] {fmt % a} user-project={up}", file=sys.stderr, flush=True)
 
-        # OAuth2 token endpoint (authorized_user refresh flow)
+        # OAuth2 token endpoint (authorized_user refresh and service_account JWT flows).
+        # The "impersonation-source" principal gets a token that can only be used
+        # for impersonation, not for bucket access.
         def _maybe_token_endpoint(self) -> bool:
             if urlsplit(self.path).path != "/token":
                 return False
-            self._body()  # drain
+            form = parse_qs(self._body().decode())
+            principal = form.get("client_id", [""])[0]
+            if "jwt-bearer" in form.get("grant_type", [""])[0]:
+                # Decode the assertion's claims; the signature is not checked.
+                claims_b64 = form["assertion"][0].split(".")[1]
+                claims = json.loads(base64.urlsafe_b64decode(claims_b64 + "=" * (-len(claims_b64) % 4)))
+                principal = claims["iss"].split("@")[0]
+                with LOCK:
+                    STATS["last_jwt"] = {"iss": claims["iss"], "scope": claims["scope"]}
             with LOCK:
                 STATS["token_requests"] += 1
-                current = TOKEN["current"]
+                current = args.source_token if principal == "impersonation-source" else TOKEN["current"]
             self._send(
                 200,
                 json.dumps(
@@ -132,9 +143,14 @@ def make_handler(args):
                 )
                 return True
             if path.endswith(":generateAccessToken"):
-                # Impersonation: the federated token returns a service-account token.
-                authed = self.headers.get("Authorization") == f"Bearer {args.federated_token}"
-                self._body()  # drain
+                # Impersonation: a federated or source token returns a service-account token.
+                authed = self.headers.get("Authorization") in (
+                    f"Bearer {args.federated_token}",
+                    f"Bearer {args.source_token}",
+                )
+                body = self._body()
+                with LOCK:
+                    STATS["last_impersonation"] = json.loads(body or b"{}")
                 if not authed:
                     return self._send(401) or True
                 self._send(
@@ -257,6 +273,7 @@ def main():
     p.add_argument("--port", type=int, default=4443)
     p.add_argument("--token", default="test-access-token")
     p.add_argument("--federated-token", default="federated-access-token")
+    p.add_argument("--source-token", default="source-access-token")
     p.add_argument(
         "--public-bucket", dest="public_buckets", action="append", default=[]
     )

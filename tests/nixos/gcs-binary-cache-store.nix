@@ -45,6 +45,51 @@ let
       }
     )
   );
+
+  # The mock gives the "impersonation-source" principal a token that is only
+  # good for impersonation, not for bucket access.
+  impersonationUrl = "http://localhost:${toString port}/v1/projects/-/serviceAccounts/sa@example.iam.gserviceaccount.com:generateAccessToken";
+  impSourceUser = {
+    type = "authorized_user";
+    client_id = "impersonation-source";
+    client_secret = "dummy";
+    refresh_token = "dummy";
+    token_uri = "http://localhost:${toString port}/token";
+  };
+  impSourceUserAdc = pkgs.writeText "imp-source-user-adc.json" (builtins.toJSON impSourceUser);
+  impUserAdc = pkgs.writeText "imp-user-adc.json" (
+    builtins.toJSON {
+      type = "impersonated_service_account";
+      service_account_impersonation_url = impersonationUrl;
+      delegates = [ "projects/-/serviceAccounts/delegate@example.iam.gserviceaccount.com" ];
+      source_credentials = impSourceUser;
+    }
+  );
+
+  # service_account keys, plain and as an impersonation source. Built with jq
+  # so the generated key doesn't require import-from-derivation.
+  saCreds =
+    pkgs.runCommand "gcs-test-sa-creds"
+      {
+        nativeBuildInputs = [
+          pkgs.openssl
+          pkgs.jq
+        ];
+      }
+      ''
+        mkdir $out
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out key.pem
+        sa() {
+          jq -n --arg email "$1" --rawfile key key.pem \
+            '{type: "service_account", client_email: $email, private_key: $key,
+              token_uri: "http://localhost:${toString port}/token"}'
+        }
+        sa sa@example.iam.gserviceaccount.com > $out/sa.json
+        sa impersonation-source@example.iam.gserviceaccount.com \
+          | jq '{type: "impersonated_service_account",
+                 service_account_impersonation_url: "${impersonationUrl}",
+                 source_credentials: .}' > $out/imp-sa.json
+      '';
 in
 {
   name = "gcs-binary-cache-store";
@@ -115,6 +160,38 @@ in
       machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
       machine.succeed(f"{WIF_IMP} nix copy --no-check-sigs --from '{url}' {PKG_A}")
       machine.succeed(f"nix path-info {PKG_A}")
+
+      # === service accounts and impersonation ===
+      def stats():
+          return json.loads(machine.succeed("curl -sf http://localhost:${toString port}/_stats"))
+
+      # A service-account key (self-signed JWT).
+      SA = "GOOGLE_APPLICATION_CREDENTIALS=${saCreds}/sa.json"
+      machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
+      machine.succeed(f"{SA} nix copy --no-check-sigs --from '{url}' {PKG_A}")
+      assert stats()["last_jwt"]["scope"].endswith("/devstorage.read_write"), stats()
+
+      # The impersonation source on its own can't read the bucket (with a fresh
+      # cache, since nix-cache-info is cached from earlier)...
+      out = machine.fail(f"GOOGLE_APPLICATION_CREDENTIALS=${impSourceUserAdc} XDG_CACHE_HOME=$(mktemp -d) nix store info --store '{url}' 2>&1")
+      assert "401" in out, out
+
+      # ...but the service account it impersonates can, from user credentials...
+      IMP_USER = "GOOGLE_APPLICATION_CREDENTIALS=${impUserAdc}"
+      machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
+      machine.succeed(f"{IMP_USER} nix copy --no-check-sigs --from '{url}' {PKG_A}")
+      imp = stats()["last_impersonation"]
+      assert imp["delegates"] == ["projects/-/serviceAccounts/delegate@example.iam.gserviceaccount.com"], imp
+      assert imp["scope"] == ["https://www.googleapis.com/auth/devstorage.read_write"], imp
+
+      # ...and from a service-account key, which then needs the cloud-platform scope.
+      IMP_SA = "GOOGLE_APPLICATION_CREDENTIALS=${saCreds}/imp-sa.json"
+      machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
+      machine.succeed(f"{IMP_SA} nix copy --no-check-sigs --from '{url}' {PKG_A}")
+      jwt = stats()["last_jwt"]
+      assert jwt["iss"] == "impersonation-source@example.iam.gserviceaccount.com", jwt
+      assert jwt["scope"] == "https://www.googleapis.com/auth/cloud-platform", jwt
+      assert "delegates" not in stats()["last_impersonation"], stats()
 
       # === direct gs:// downloads use ADC too ===
       info_url = "gs://private-cache/nix-cache-info"

@@ -103,13 +103,13 @@ std::string signRS256(const std::string & privateKeyPem, std::string_view payloa
     return sig;
 }
 
-std::string
-buildServiceAccountJwtSigningInput(std::string_view clientEmail, std::string_view tokenUri, long iat, long exp)
+std::string buildServiceAccountJwtSigningInput(
+    std::string_view clientEmail, std::string_view tokenUri, long iat, long exp, std::string_view scope)
 {
     nlohmann::json header = {{"alg", "RS256"}, {"typ", "JWT"}};
     nlohmann::json claims = {
         {"iss", clientEmail},
-        {"scope", std::string{kOauthScope}},
+        {"scope", std::string{scope}},
         {"aud", tokenUri},
         {"iat", iat},
         {"exp", exp},
@@ -256,7 +256,8 @@ GcpCredentials authorizedUserCredentials(FileTransfer & ft, const nlohmann::json
 }
 
 /** `"type":"service_account"` is a self-signed JWT exchanged for an access token. */
-GcpCredentials serviceAccountCredentials(FileTransfer & ft, const nlohmann::json & j)
+GcpCredentials
+serviceAccountCredentials(FileTransfer & ft, const nlohmann::json & j, std::string_view scope = kOauthScope)
 {
     auto require = [&](const char * k) { return requireField(j, "service_account", k); };
     auto clientEmail = require("client_email");
@@ -266,7 +267,7 @@ GcpCredentials serviceAccountCredentials(FileTransfer & ft, const nlohmann::json
     auto now = std::chrono::system_clock::now();
     auto iat = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
 
-    auto signingInput = gcp_detail::buildServiceAccountJwtSigningInput(clientEmail, tokenUri, iat, iat + 3600);
+    auto signingInput = gcp_detail::buildServiceAccountJwtSigningInput(clientEmail, tokenUri, iat, iat + 3600, scope);
     auto sig = gcp_detail::signRS256(privateKey, signingInput);
     auto assertion = signingInput + "."
                      + gcp_detail::base64url(std::span{reinterpret_cast<const std::byte *>(sig.data()), sig.size()});
@@ -323,16 +324,27 @@ GcpCredentials stsExchange(
     return gcp_detail::parseTokenResponse(httpPostForm(ft, tokenUrl, std::move(body)).data);
 }
 
-/** Exchange a federated token for a service-account token via `generateAccessToken`. */
-GcpCredentials impersonate(FileTransfer & ft, const std::string & url, const std::string & federatedToken)
+/**
+ * Exchange a source token (federated, or of another principal) for a
+ * service-account token via `generateAccessToken`. `delegates` is the
+ * optional chain of service accounts to impersonate along the way.
+ */
+GcpCredentials impersonate(
+    FileTransfer & ft,
+    const std::string & url,
+    const std::string & sourceToken,
+    const nlohmann::json & delegates = nlohmann::json::array())
 {
-    auto payload = nlohmann::json{{"scope", nlohmann::json::array({std::string{kOauthScope}})}}.dump();
+    auto body = nlohmann::json{{"scope", nlohmann::json::array({std::string{kOauthScope}})}};
+    if (!delegates.empty())
+        body["delegates"] = delegates;
+    auto payload = body.dump();
     FileTransferRequest req{VerbatimURL{url}};
     req.method = HttpMethod::Post;
     StringSource src{payload};
     req.data = {src};
     req.mimeType = "application/json";
-    req.headers = {{"Authorization", "Bearer " + federatedToken}};
+    req.headers = {{"Authorization", "Bearer " + sourceToken}};
     auto res = ft.upload(req);
 
     nlohmann::json j;
@@ -399,6 +411,39 @@ GcpCredentials externalAccountCredentials(FileTransfer & ft, const nlohmann::jso
     return impersonationUrl.empty() ? sts : impersonate(ft, impersonationUrl, sts.accessToken);
 }
 
+/**
+ * `"type":"impersonated_service_account"` is written by `gcloud auth
+ * application-default login --impersonate-service-account`: credentials
+ * of one principal used to obtain a token for a service account.
+ */
+GcpCredentials impersonatedServiceAccountCredentials(FileTransfer & ft, const nlohmann::json & j)
+{
+    auto url = requireField(j, "impersonated_service_account", "service_account_impersonation_url");
+    auto source = j.find("source_credentials");
+    if (source == j.end() || !source->is_object())
+        throw GcpAuthError("impersonated_service_account credentials missing 'source_credentials'");
+
+    /* The source token is only used to call the IAM credentials API,
+       which needs the cloud-platform scope. */
+    auto sourceType = source->value("type", std::string{});
+    GcpCredentials sourceCreds;
+    if (sourceType == "authorized_user")
+        sourceCreds = authorizedUserCredentials(ft, *source);
+    else if (sourceType == "service_account")
+        sourceCreds = serviceAccountCredentials(ft, *source, kCloudPlatformScope);
+    else
+        throw GcpAuthError(
+            "impersonated_service_account source credentials have unsupported type '%s' "
+            "(only 'authorized_user' and 'service_account' are supported)",
+            sourceType);
+
+    auto delegates = j.value("delegates", nlohmann::json::array());
+    if (!delegates.is_array())
+        throw GcpAuthError("impersonated_service_account 'delegates' must be an array");
+
+    return impersonate(ft, url, sourceCreds.accessToken, delegates);
+}
+
 std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::filesystem::path & path)
 {
     std::string content;
@@ -424,6 +469,8 @@ std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::file
         return authorizedUserCredentials(ft, j);
     if (type == "external_account")
         return externalAccountCredentials(ft, j);
+    if (type == "impersonated_service_account")
+        return impersonatedServiceAccountCredentials(ft, j);
     throw GcpAuthError("GCP credentials '%s' have unsupported type '%s'", path.string(), type);
 }
 
