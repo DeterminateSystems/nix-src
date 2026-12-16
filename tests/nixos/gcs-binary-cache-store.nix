@@ -193,6 +193,23 @@ in
       assert jwt["scope"] == "https://www.googleapis.com/auth/cloud-platform", jwt
       assert "delegates" not in stats()["last_impersonation"], stats()
 
+      # === GCE metadata server ===
+      # Without a credentials file, the token comes from the metadata server,
+      # here the mock. (Without these variables, the first test above
+      # shows that an unresolvable metadata.google.internal means no credentials.)
+      def from_metadata_server(env):
+          before = stats()["metadata_requests"]
+          machine.succeed(f"nix store delete --ignore-liveness {PKG_A}")
+          machine.succeed(f"{env} nix copy --no-check-sigs --from '{url}' {PKG_A}")
+          assert stats()["metadata_requests"] == before + 1, stats()
+
+      from_metadata_server("GCE_METADATA_HOST=localhost:${toString port}")
+      # google-cloud-cpp's name for it, as a fallback. Empty variables count as
+      # unset, so the empty GOOGLE_APPLICATION_CREDENTIALS falls through to here.
+      from_metadata_server(
+          "GOOGLE_APPLICATION_CREDENTIALS= GCE_METADATA_HOST= GCE_METADATA_ROOT=localhost:${toString port}"
+      )
+
       # === direct gs:// downloads use ADC too ===
       info_url = "gs://private-cache/nix-cache-info"
       out = machine.fail(f"nix store prefetch-file {info_url} 2>&1")

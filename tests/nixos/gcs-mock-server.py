@@ -22,7 +22,7 @@ LOCK = threading.Lock()
 # a rotation, which happens on the next NAR request, so that all
 # requests still using the old token get 401 (as if it had expired).
 TOKEN = {"current": "", "generation": 0, "rotate_armed": False}
-STATS = {"token_requests": 0}
+STATS = {"token_requests": 0, "metadata_requests": 0}
 
 
 def make_handler(args):
@@ -118,6 +118,29 @@ def make_handler(args):
             )
             return True
 
+        # GCE metadata server: the default service account's token. Like the
+        # real one, it refuses requests without `Metadata-Flavor: Google`.
+        def _maybe_metadata_endpoint(self) -> bool:
+            if urlsplit(self.path).path != "/computeMetadata/v1/instance/service-accounts/default/token":
+                return False
+            if self.headers.get("Metadata-Flavor") != "Google":
+                return self._send(403) or True
+            with LOCK:
+                STATS["metadata_requests"] += 1
+                current = TOKEN["current"]
+            self._send(
+                200,
+                json.dumps(
+                    {
+                        "access_token": current,
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                    }
+                ).encode(),
+                {"Content-Type": "application/json", "Metadata-Flavor": "Google"},
+            )
+            return True
+
         # Workload identity federation (external_account)
         def _maybe_wif_endpoint(self) -> bool:
             path = urlsplit(self.path).path
@@ -191,7 +214,7 @@ def make_handler(args):
             self._send(200 if obj is not None else 404)
 
         def do_GET(self):
-            if self._maybe_control_endpoint():
+            if self._maybe_control_endpoint() or self._maybe_metadata_endpoint():
                 return
             bucket, key, _ = self._parse()
             self._maybe_rotate(key)
