@@ -135,6 +135,30 @@ TEST(GcpCreds, parseTokenResponseRejectsWrongTypes)
     EXPECT_THROW(gcp_detail::parseTokenResponse(R"(["access_token"])"), GcpAuthError);
 }
 
+TEST(GcpCreds, parseExpireTime)
+{
+    /* Not `long`, which is 32 bits on Windows. */
+    auto epoch = [](const std::string & s) -> std::optional<int64_t> {
+        auto t = gcp_detail::parseExpireTime(s);
+        if (!t)
+            return std::nullopt;
+        return std::chrono::duration_cast<std::chrono::seconds>(t->time_since_epoch()).count();
+    };
+
+    /* Expected values from `date -u -d <time> +%s`. */
+    EXPECT_EQ(epoch("2014-10-02T15:01:23Z"), 1412262083);
+    EXPECT_EQ(epoch("2024-02-29T23:59:59Z"), 1709251199);
+    EXPECT_EQ(epoch("2099-01-01T00:00:00Z"), 4070908800);
+    /* Fractional seconds are ignored. */
+    EXPECT_EQ(epoch("2014-10-02T15:01:23.045123456Z"), 1412262083);
+
+    EXPECT_EQ(epoch(""), std::nullopt);
+    EXPECT_EQ(epoch("tomorrow"), std::nullopt);
+    EXPECT_EQ(epoch("2023-02-29T00:00:00Z"), std::nullopt);
+    EXPECT_EQ(epoch("2024-13-01T00:00:00Z"), std::nullopt);
+    EXPECT_EQ(epoch("2024-01-01T24:00:00Z"), std::nullopt);
+}
+
 TEST(GcpCreds, extractSubjectTokenJson)
 {
     auto format = nlohmann::json{{"type", "json"}, {"subject_token_field_name", "id_token"}};

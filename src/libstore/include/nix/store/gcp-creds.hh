@@ -76,6 +76,12 @@ std::string buildServiceAccountJwtSigningInput(
 GcpCredentials parseTokenResponse(const std::string & body);
 
 /**
+ * Parse the RFC 3339 UTC `expireTime` of an impersonation response
+ * (e.g. `2014-10-02T15:01:23Z`), or return `std::nullopt` if it's malformed.
+ */
+std::optional<std::chrono::system_clock::time_point> parseExpireTime(const std::string & s);
+
+/**
  * A provider with the caching and refresh logic of
  * `makeGcpCredentialsProvider()`, but which obtains tokens by calling
  * `resolve` instead of the ADC chain.

@@ -23,7 +23,6 @@
 #  include <algorithm>
 #  include <chrono>
 #  include <cstdio>
-#  include <ctime>
 #  include <thread>
 
 namespace nix {
@@ -181,6 +180,21 @@ GcpCredentials parseTokenResponse(const std::string & body)
         .accessToken = std::move(*token),
         .expiresAt = std::max(now + expiresIn - kExpirySlack, now + kMinCacheLifetime),
     };
+}
+
+std::optional<std::chrono::system_clock::time_point> parseExpireTime(const std::string & s)
+{
+    /* std::chrono::parse is not yet in Apple libc++, so parse by hand.
+       Fractional seconds are ignored. The calendar types do the
+       conversion portably (unlike timegm(), which MinGW lacks). */
+    int y, mo, d, h, mi, sec;
+    if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec) != 6)
+        return std::nullopt;
+    using namespace std::chrono;
+    year_month_day date{year{y}, month{static_cast<unsigned>(mo)}, day{static_cast<unsigned>(d)}};
+    if (!date.ok() || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 60)
+        return std::nullopt;
+    return sys_days{date} + hours{h} + minutes{mi} + seconds{sec};
 }
 
 std::optional<std::filesystem::path> findAdcFile()
@@ -421,25 +435,10 @@ GcpCredentials impersonate(
         throw GcpAuthError("%s missing 'accessToken'", what);
     }
 
-    /* `expireTime` is an RFC3339 UTC timestamp; the documented default is 1h.
-     * std::chrono::parse is not yet in Apple libc++, so parse by hand. */
+    /* The documented default lifetime is 1h. */
     std::chrono::seconds lifetime = std::chrono::hours{1};
-    struct tm tm{};
-    if (std::sscanf(
-            optionalString(j, what, "expireTime").value_or("").c_str(),
-            "%d-%d-%dT%d:%d:%d",
-            &tm.tm_year,
-            &tm.tm_mon,
-            &tm.tm_mday,
-            &tm.tm_hour,
-            &tm.tm_min,
-            &tm.tm_sec)
-        == 6) {
-        tm.tm_year -= 1900;
-        tm.tm_mon -= 1;
-        lifetime = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::from_time_t(timegm(&tm)) - std::chrono::system_clock::now());
-    }
+    if (auto expiry = gcp_detail::parseExpireTime(optionalString(j, what, "expireTime").value_or("")))
+        lifetime = std::chrono::duration_cast<std::chrono::seconds>(*expiry - std::chrono::system_clock::now());
 
     auto now = std::chrono::steady_clock::now();
     return GcpCredentials{
