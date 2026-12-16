@@ -82,12 +82,21 @@ struct S3CompatBinaryCacheStore::MultipartSink : Sink
     std::vector<std::string> partEtags;
     std::string buffer;
 
+    /**
+     * Whether the upload was completed. If not, the destructor aborts
+     * it, whatever the failure was (e.g. a failed part upload, an
+     * error reading the source, or an interrupt).
+     */
+    bool completed = false;
+
     MultipartSink(
         S3CompatBinaryCacheStore & store,
         std::string_view path,
         uint64_t sizeHint,
         std::string_view mimeType,
         std::optional<Headers> headers);
+
+    ~MultipartSink();
 
     void operator()(std::string_view data) override;
     void finish();
@@ -243,11 +252,17 @@ void S3CompatBinaryCacheStore::MultipartSink::finish()
             throw Error("no data read from stream");
         }
         store.completeMultipartUpload(path, uploadId, partEtags);
+        completed = true;
     } catch (Error & e) {
-        store.abortMultipartUpload(path, uploadId);
         e.addTrace({}, "while finishing %s multipart upload", store.backendName());
         throw;
     }
+}
+
+S3CompatBinaryCacheStore::MultipartSink::~MultipartSink()
+{
+    if (!completed)
+        store.abortMultipartUpload(path, uploadId);
 }
 
 void S3CompatBinaryCacheStore::MultipartSink::uploadChunk(std::string chunk)
@@ -257,7 +272,6 @@ void S3CompatBinaryCacheStore::MultipartSink::uploadChunk(std::string chunk)
         std::string etag = store.uploadPart(path, uploadId, partNumber, std::move(chunk));
         partEtags.push_back(std::move(etag));
     } catch (Error & e) {
-        store.abortMultipartUpload(path, uploadId);
         e.addTrace({}, "while uploading part %d of %s multipart upload", partNumber, store.backendName());
         throw;
     }

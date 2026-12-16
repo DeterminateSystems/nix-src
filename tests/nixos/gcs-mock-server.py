@@ -22,7 +22,7 @@ LOCK = threading.Lock()
 # a rotation, which happens on the next NAR request, so that all
 # requests still using the old token get 401 (as if it had expired).
 TOKEN = {"current": "", "generation": 0, "rotate_armed": False}
-STATS = {"token_requests": 0, "metadata_requests": 0}
+STATS = {"token_requests": 0, "metadata_requests": 0, "multipart_aborts": 0}
 
 
 def make_handler(args):
@@ -237,6 +237,9 @@ def make_handler(args):
                 return self._send(401)
             body = self._body()
             if "partNumber" in q and "uploadId" in q:
+                if bucket == "broken-parts":
+                    # A non-transient failure, so that the upload is aborted right away.
+                    return self._send(400)
                 uid = q["uploadId"][0]
                 part_number = int(q["partNumber"][0])
                 with LOCK:
@@ -286,6 +289,7 @@ def make_handler(args):
             if "uploadId" in q:
                 with LOCK:
                     UPLOADS.pop(q["uploadId"][0], None)
+                    STATS["multipart_aborts"] += 1
                 return self._send(204)
             with LOCK:
                 OBJECTS.get(bucket, {}).pop(key, None)

@@ -267,6 +267,16 @@ in
       machine.succeed(f"{ENV} nix copy --no-check-sigs --from '{mp_url}' {large}")
       machine.succeed(f"nix path-info {large}")
 
+      # A failed multipart upload is aborted, once.
+      broken_url = store_url(
+          "broken-parts",
+          **{"multipart-upload": "true", "multipart-threshold": str(5 * 1024 * 1024)}
+      )
+      aborts = stats()["multipart_aborts"]
+      out = machine.fail(f"{ENV} nix copy --to '{broken_url}' {large} 2>&1")
+      assert "partNumber=1" in out and "HTTP error 400" in out, out
+      assert stats()["multipart_aborts"] == aborts + 1, stats()
+
       # === builtin:fetchurl gs:// with a URL-supplied endpoint ===
       # A gs:// URL cannot carry an endpoint. Bearer tokens are host-independent
       # and a URL-supplied one would let a derivation exfiltrate the daemon's token.
