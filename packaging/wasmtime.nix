@@ -6,6 +6,8 @@
   rust,
   fetchFromGitHub,
   cmake,
+  pkg-config,
+  zstd,
   enableShared ? !stdenv.hostPlatform.isStatic,
   enableStatic ? stdenv.hostPlatform.isStatic,
 }:
@@ -44,6 +46,11 @@ rust.packages.stable.rustPlatform.buildRustPackage (finalAttrs: {
 
   nativeBuildInputs = [
     cmake
+    pkg-config
+  ];
+
+  buildInputs = [
+    zstd
   ];
 
   doCheck = false;
