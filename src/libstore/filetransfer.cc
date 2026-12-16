@@ -1626,8 +1626,9 @@ struct curlFileTransfer : public FileTransfer
     {
         /* Handle s3:// and gs:// URIs by converting to HTTPS and
            optionally adding auth. This throws if the URI is invalid
-           (e.g. has no scheme), so report that via the callback,
-           since we're noexcept. */
+           (e.g. has no scheme), and getting a token can throw
+           anything, so report exceptions via the callback, since
+           we're noexcept. */
         std::optional<FileTransferRequest> modifiedRequest;
         std::optional<std::string> bearerToken;
         try {
@@ -1652,7 +1653,7 @@ struct curlFileTransfer : public FileTransfer
                since it may block. */
             if (auto & provider = (modifiedRequest ? *modifiedRequest : request).bearerTokenProvider)
                 bearerToken = provider->getToken();
-        } catch (const nix::BaseError &) {
+        } catch (...) {
             callback.rethrow();
             return ItemHandle(std::weak_ptr<Item>());
         }
