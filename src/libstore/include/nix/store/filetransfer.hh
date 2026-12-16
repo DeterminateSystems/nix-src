@@ -21,8 +21,6 @@
 
 namespace nix {
 
-class GcpCredentialProvider;
-
 const std::filesystem::path & nixConfDir();
 
 class FileTransferSettings : public Config
@@ -250,6 +248,44 @@ enum class PauseTransfer : bool {
     Yes = true,
 };
 
+/**
+ * Supplies OAuth2 bearer tokens, sent as `Authorization: Bearer <token>`.
+ */
+struct BearerTokenProvider
+{
+    virtual ~BearerTokenProvider();
+
+    /**
+     * The current token, or `std::nullopt` to send the request
+     * unauthenticated. May block; FileTransfer calls it on the thread
+     * that enqueues the request.
+     */
+    virtual std::optional<std::string> getToken() = 0;
+
+    /**
+     * Whether a request rejected with a 401 should be retried with a
+     * token from `refreshToken()`.
+     */
+    virtual bool canRefresh() const
+    {
+        return true;
+    }
+
+    /**
+     * A fresh token after a request was rejected with `staleToken`.
+     * Must not block, since FileTransfer calls it on its worker
+     * thread. The future yields `std::nullopt` if no token could be
+     * obtained.
+     */
+    virtual std::shared_future<std::optional<std::string>> refreshToken(const std::string & staleToken) = 0;
+};
+
+/**
+ * A provider that always returns `token` and can't refresh it, e.g. for
+ * a token obtained by another process.
+ */
+ref<BearerTokenProvider> makeFixedBearerTokenProvider(std::optional<std::string> token);
+
 struct FileTransferRequest
 {
     VerbatimURL uri;
@@ -321,32 +357,12 @@ struct FileTransferRequest
 #endif
 
     /**
-     * Credential provider for `gs://` requests. If unset, the
-     * FileTransfer's own Application Default Credentials provider is
-     * used, unless the credentials were pre-resolved (see below).
+     * Supplies the `Authorization: Bearer` token. If the server
+     * rejects it with a 401, the request is retried once with a
+     * refreshed token. For `gs://` requests, defaults to the
+     * FileTransfer's Application Default Credentials.
      */
-    std::shared_ptr<GcpCredentialProvider> gcpCredentialProvider;
-
-    /**
-     * Pre-resolved GCP OAuth2 bearer token for `gs://` requests.
-     * When set, `setupForGCS()` uses it verbatim instead of consulting the credential provider.
-     * Used to forward credentials into the sandboxed `builtin:fetchurl` child.
-     */
-    std::optional<std::string> preResolvedGcpAccessToken;
-
-    /**
-     * The parent already resolved GCP credentials (possibly to "none").
-     * When set, `setupForGCS()` skips the provider and goes anonymous if there is
-     * no `preResolvedGcpAccessToken`.
-     */
-    bool gcpCredentialsPreResolved = false;
-
-    /**
-     * Sent as `Authorization: Bearer`. If the server rejects it with a
-     * 401 and `gcpCredentialProvider` is set, the request is retried
-     * once with a refreshed token.
-     */
-    std::optional<std::string> bearerToken;
+    std::shared_ptr<BearerTokenProvider> bearerTokenProvider;
 
     FileTransferRequest(VerbatimURL uri)
         : uri(std::move(uri))

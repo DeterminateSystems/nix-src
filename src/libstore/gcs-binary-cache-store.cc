@@ -29,7 +29,7 @@ protected:
 
     /**
      * Produce an `https://storage.googleapis.com/<bucket>/<path>`
-     * request with the bearer token attached. There is deliberately
+     * request with the store's token provider attached. There is deliberately
      * no way to configure another endpoint (see `ParsedGCSURL`).
      */
     FileTransferRequest makeRequest(std::string_view path) override
@@ -41,16 +41,15 @@ protected:
             req.headers.emplace_back("x-goog-user-project", up);
 
 #if NIX_WITH_GCS_AUTH
-        req.gcpCredentialProvider = credentialProvider.get_ptr();
-        if (auto creds = credentialProvider->maybeGetCredentials())
-            req.bearerToken = creds->accessToken;
+        /* FileTransfer gets the token from it, and refreshes it after a 401. */
+        req.bearerTokenProvider = credentialProvider.get_ptr();
 #endif
         return req;
     }
 
     void prepareRequest(FileTransferRequest &) const override
     {
-        /* makeRequest() already rewrote the URL and attached credentials;
+        /* makeRequest() already rewrote the URL and attached the token provider;
            nothing left for the multipart path to do. */
     }
 
@@ -77,7 +76,7 @@ private:
 
 #if NIX_WITH_GCS_AUTH
     /** Caches tokens for the store's lifetime. */
-    ref<GcpCredentialProvider> credentialProvider = makeGcpCredentialsProvider();
+    ref<BearerTokenProvider> credentialProvider = makeGcpCredentialsProvider();
 #endif
 };
 

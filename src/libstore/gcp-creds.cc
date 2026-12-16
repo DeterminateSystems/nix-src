@@ -30,8 +30,6 @@ namespace nix {
 
 void GcpAuthError::anchor() {}
 
-GcpCredentialProvider::~GcpCredentialProvider() {}
-
 /* Refresh tokens this long before their nominal expiry.
  * A request started just before expiry doesn't race with revocation on the server side.
  */
@@ -573,15 +571,15 @@ std::optional<GcpCredentials> resolveAdc()
  * cold start, an expired token or a burst of 401s would make every
  * in-flight request fetch its own token.
  */
-class GcpCredentialProviderImpl final : public GcpCredentialProvider,
+class GcpCredentialProviderImpl final : public BearerTokenProvider,
                                         public std::enable_shared_from_this<GcpCredentialProviderImpl>
 {
-    using Result = std::optional<GcpCredentials>;
+    using Result = std::optional<std::string>;
     using Promise = std::shared_ptr<std::promise<Result>>;
 
     struct CacheEntry
     {
-        Result creds; // nullopt = no credentials available
+        Result token; // nullopt = no credentials available
         std::chrono::steady_clock::time_point validUntil;
     };
 
@@ -596,14 +594,14 @@ class GcpCredentialProviderImpl final : public GcpCredentialProvider,
         std::optional<std::shared_future<Result>> inFlight;
 
         /**
-         * The thread of the last fetch started by `refreshCredentials()`.
+         * The thread of the last fetch started by `refreshToken()`.
          */
         std::thread thread;
     };
 
     Sync<State> state_;
 
-    std::function<Result()> resolve;
+    std::function<std::optional<GcpCredentials>()> resolve;
 
     bool isValid(const State & state, std::chrono::steady_clock::time_point now)
     {
@@ -628,10 +626,10 @@ class GcpCredentialProviderImpl final : public GcpCredentialProvider,
      */
     void fetch(Promise promise) noexcept
     {
-        Result result;
+        std::optional<GcpCredentials> creds;
         std::exception_ptr ex;
         try {
-            result = resolve();
+            creds = resolve();
         } catch (GcpAuthError & e) {
             /* A broken/unsupported ADC file should surface to the user (so they don't just see a bare 401/403),
              * but not once per request. Instead treat it as a negative result so it is cached like "no credentials".
@@ -641,11 +639,15 @@ class GcpCredentialProviderImpl final : public GcpCredentialProvider,
             ex = std::current_exception();
         }
 
+        Result result;
+        if (creds)
+            result = creds->accessToken;
+
         {
             auto state(state_.lock());
             if (!ex) {
                 auto now = std::chrono::steady_clock::now();
-                state->cached = CacheEntry{result, result ? result->expiresAt : now + negativeCacheTtl};
+                state->cached = CacheEntry{result, creds ? creds->expiresAt : now + negativeCacheTtl};
             }
             state->inFlight.reset();
         }
@@ -657,7 +659,7 @@ class GcpCredentialProviderImpl final : public GcpCredentialProvider,
     }
 
 public:
-    GcpCredentialProviderImpl(std::function<Result()> resolve)
+    GcpCredentialProviderImpl(std::function<std::optional<GcpCredentials>()> resolve)
         : resolve(std::move(resolve))
     {
     }
@@ -677,7 +679,7 @@ public:
         }
     }
 
-    Result maybeGetCredentials() override
+    Result getToken() override
     {
         std::shared_future<Result> future;
         Promise promise;
@@ -685,7 +687,7 @@ public:
         {
             auto state(state_.lock());
             if (isValid(*state, std::chrono::steady_clock::now()))
-                return state->cached->creds;
+                return state->cached->token;
             if (!state->inFlight)
                 promise = startFetch(*state);
             future = *state->inFlight;
@@ -698,17 +700,17 @@ public:
         return future.get();
     }
 
-    std::shared_future<Result> refreshCredentials(const std::string & staleToken) override
+    std::shared_future<Result> refreshToken(const std::string & staleToken) override
     {
         auto state(state_.lock());
 
         if (state->inFlight)
             return *state->inFlight;
 
-        if (isValid(*state, std::chrono::steady_clock::now()) && state->cached->creds
-            && state->cached->creds->accessToken != staleToken) {
+        if (isValid(*state, std::chrono::steady_clock::now()) && state->cached->token
+            && *state->cached->token != staleToken) {
             std::promise<Result> ready;
-            ready.set_value(state->cached->creds);
+            ready.set_value(state->cached->token);
             return ready.get_future().share();
         }
 
@@ -737,13 +739,12 @@ public:
 
 } // anonymous namespace
 
-ref<GcpCredentialProvider>
-gcp_detail::makeGcpCredentialsProvider(std::function<std::optional<GcpCredentials>()> resolve)
+ref<BearerTokenProvider> gcp_detail::makeGcpCredentialsProvider(std::function<std::optional<GcpCredentials>()> resolve)
 {
     return make_ref<GcpCredentialProviderImpl>(std::move(resolve));
 }
 
-ref<GcpCredentialProvider> makeGcpCredentialsProvider()
+ref<BearerTokenProvider> makeGcpCredentialsProvider()
 {
     return gcp_detail::makeGcpCredentialsProvider(resolveAdc);
 }

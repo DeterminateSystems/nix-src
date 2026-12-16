@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include "nix/store/filetransfer.hh"
-#include "nix/store/gcp-creds.hh"
 
 namespace nix {
 
@@ -27,45 +26,7 @@ TEST(FileTransferRequest, displayUriStripsUserinfo)
     EXPECT_EQ(plain.displayUri(), "https://example.org/file");
 }
 
-#if NIX_WITH_GCS_AUTH
-namespace {
-struct FixedTokenProvider : GcpCredentialProvider
-{
-    std::optional<GcpCredentials> result;
-
-    std::optional<GcpCredentials> maybeGetCredentials() override
-    {
-        return result;
-    }
-
-    std::shared_future<std::optional<GcpCredentials>> refreshCredentials(const std::string &) override
-    {
-        std::promise<std::optional<GcpCredentials>> p;
-        p.set_value(result);
-        return p.get_future().share();
-    }
-};
-} // anonymous namespace
-#endif
-
-/**
- * Requests only authenticate through an attached provider.
- * These tests never touch the network or host ADC files.
- */
-class FileTransferRequestGCS : public ::testing::Test
-{
-protected:
-#if NIX_WITH_GCS_AUTH
-    ref<FixedTokenProvider> stub = make_ref<FixedTokenProvider>();
-
-    void attach(FileTransferRequest & req)
-    {
-        req.gcpCredentialProvider = stub.get_ptr();
-    }
-#endif
-};
-
-TEST_F(FileTransferRequestGCS, rewritesUrlAndUserProject)
+TEST(FileTransferRequestGCS, rewritesUrlAndUserProject)
 {
     FileTransferRequest req(VerbatimURL{std::string{"gs://my-bucket/nar/abc.nar.xz?user-project=billing"}});
     req.setupForGCS();
@@ -74,48 +35,19 @@ TEST_F(FileTransferRequestGCS, rewritesUrlAndUserProject)
     EXPECT_EQ(findHeader(req.headers, "x-goog-user-project"), std::optional<std::string>{"billing"});
 }
 
-TEST_F(FileTransferRequestGCS, preResolvedTokenWins)
+TEST(FixedBearerTokenProvider, returnsTokenAndDoesNotRefresh)
 {
-#if NIX_WITH_GCS_AUTH
-    /* Ensure the provider would have supplied something.
-     * We we know the pre-resolved token actually short-circuits it.
-     */
-    stub->result = GcpCredentials{.accessToken = "provider-token", .expiresAt = {}};
-#endif
-    FileTransferRequest req(VerbatimURL{std::string{"gs://b/k"}});
-    req.preResolvedGcpAccessToken = "forwarded-token";
-    req.setupForGCS();
-
-    EXPECT_EQ(req.bearerToken, std::optional<std::string>{"forwarded-token"});
-    EXPECT_FALSE(req.gcpCredentialProvider);
+    auto provider = makeFixedBearerTokenProvider("forwarded-token");
+    EXPECT_EQ(provider->getToken(), std::optional<std::string>{"forwarded-token"});
+    /* A 401 isn't retried: another process obtained the token, so we can't get a new one. */
+    EXPECT_FALSE(provider->canRefresh());
+    EXPECT_EQ(provider->refreshToken("forwarded-token").get(), std::nullopt);
 }
 
-#if NIX_WITH_GCS_AUTH
-
-TEST_F(FileTransferRequestGCS, usesProviderToken)
+TEST(FixedBearerTokenProvider, noTokenMeansAnonymous)
 {
-    stub->result = GcpCredentials{.accessToken = "provider-token", .expiresAt = {}};
-
-    FileTransferRequest req(VerbatimURL{std::string{"gs://b/k"}});
-    attach(req);
-    req.setupForGCS();
-
-    EXPECT_EQ(req.bearerToken, std::optional<std::string>{"provider-token"});
-    /* Kept so that FileTransfer can refresh the token after a 401. */
-    EXPECT_EQ(req.gcpCredentialProvider, stub.get_ptr());
+    auto provider = makeFixedBearerTokenProvider(std::nullopt);
+    EXPECT_EQ(provider->getToken(), std::nullopt);
 }
-
-TEST_F(FileTransferRequestGCS, anonymousWhenNoCredentials)
-{
-    stub->result = std::nullopt;
-
-    FileTransferRequest req(VerbatimURL{std::string{"gs://b/k"}});
-    attach(req);
-    req.setupForGCS();
-
-    EXPECT_FALSE(req.bearerToken.has_value());
-}
-
-#endif
 
 } // namespace nix

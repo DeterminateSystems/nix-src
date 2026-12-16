@@ -300,16 +300,17 @@ struct curlFileTransfer : public FileTransfer
          */
         bool canRefreshBearerToken() const
         {
-#if NIX_WITH_GCS_AUTH
-            return request.bearerToken && request.gcpCredentialProvider && !bearerRefreshed;
-#else
-            return false;
-#endif
+            return bearerToken && request.bearerTokenProvider && request.bearerTokenProvider->canRefresh()
+                   && !bearerRefreshed;
         }
 
-#if NIX_WITH_GCS_AUTH
-        std::optional<std::shared_future<std::optional<GcpCredentials>>> pendingBearerRefresh;
-#endif
+        /**
+         * The token from `request.bearerTokenProvider`, sent as
+         * `Authorization: Bearer`.
+         */
+        std::optional<std::string> bearerToken;
+
+        std::optional<std::shared_future<std::optional<std::string>>> pendingBearerRefresh;
 
         /**
          * Whether progress callback has been invoked and the progress needs to
@@ -769,21 +770,19 @@ struct curlFileTransfer : public FileTransfer
                 "",
                 act().id);
 
-#if NIX_WITH_GCS_AUTH
             /* If the refresh hasn't finished yet, this attempt uses the
                old token, and will be retried after another 401. */
             if (pendingBearerRefresh
                 && pendingBearerRefresh->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 try {
-                    if (auto creds = pendingBearerRefresh->get())
-                        request.bearerToken = creds->accessToken;
+                    if (auto token = pendingBearerRefresh->get())
+                        bearerToken = std::move(*token);
                 } catch (...) {
                     /* Keep the old token; the request will fail with a 401. */
                 }
                 pendingBearerRefresh.reset();
                 bearerRefreshed = true;
             }
-#endif
 
             /* (Re)build the request headers, since the traceparent
                header differs per attempt, and the bearer token may
@@ -796,8 +795,8 @@ struct curlFileTransfer : public FileTransfer
             for (auto it = request.headers.begin(); it != request.headers.end(); ++it) {
                 appendHeaders(fmt("%s: %s", it->first, it->second));
             }
-            if (request.bearerToken)
-                appendHeaders("Authorization: Bearer " + *request.bearerToken);
+            if (bearerToken)
+                appendHeaders("Authorization: Bearer " + *bearerToken);
             for (auto & [name, value] : logger->getTraceContext(attemptAct->id))
                 appendHeaders(fmt("%s: %s", name, value));
 
@@ -1298,10 +1297,8 @@ struct curlFileTransfer : public FileTransfer
 
             if (httpStatus != HttpStatus::Unauthorized)
                 bearerRefreshed = false;
-#if NIX_WITH_GCS_AUTH
             else if (refreshingToken && !pendingBearerRefresh)
-                pendingBearerRefresh = request.gcpCredentialProvider->refreshCredentials(*request.bearerToken);
-#endif
+                pendingBearerRefresh = request.bearerTokenProvider->refreshToken(*bearerToken);
 
             auto delay = computeRetryDelayMs(
                 {
@@ -1400,7 +1397,7 @@ struct curlFileTransfer : public FileTransfer
      * this FileTransfer rather than a global so that its lifetime is
      * bounded by the FileTransfer that its token refreshes go through.
      */
-    ref<GcpCredentialProvider> gcpCredentialProvider = makeGcpCredentialsProvider();
+    ref<BearerTokenProvider> gcpCredentialProvider = makeGcpCredentialsProvider();
 #endif
 
     curlFileTransfer(const FileTransferSettings & settings)
@@ -1632,6 +1629,7 @@ struct curlFileTransfer : public FileTransfer
            (e.g. has no scheme), so report that via the callback,
            since we're noexcept. */
         std::optional<FileTransferRequest> modifiedRequest;
+        std::optional<std::string> bearerToken;
         try {
             if (request.uri.scheme() == "s3") {
                 modifiedRequest = request;
@@ -1640,14 +1638,20 @@ struct curlFileTransfer : public FileTransfer
                 modifiedRequest = request;
 #if NIX_WITH_GCS_AUTH
                 /* Use the ambient credentials, unless the caller
-                   resolved them already (as builtin:fetchurl does,
-                   since it can't reach them from the sandbox). */
-                if (!request.gcpCredentialProvider && !request.gcpCredentialsPreResolved
-                    && !request.preResolvedGcpAccessToken)
-                    modifiedRequest->gcpCredentialProvider = gcpCredentialProvider.get_ptr();
+                   brings its own (e.g. builtin:fetchurl, which can't
+                   reach them from the sandbox). */
+                if (!request.bearerTokenProvider)
+                    modifiedRequest->bearerTokenProvider = gcpCredentialProvider.get_ptr();
+#else
+                debug("GCS request without authentication (built without GCS auth support)");
 #endif
                 modifiedRequest->setupForGCS();
             }
+
+            /* Get the token here rather than on the worker thread,
+               since it may block. */
+            if (auto & provider = (modifiedRequest ? *modifiedRequest : request).bearerTokenProvider)
+                bearerToken = provider->getToken();
         } catch (const nix::BaseError &) {
             callback.rethrow();
             return ItemHandle(std::weak_ptr<Item>());
@@ -1655,6 +1659,7 @@ struct curlFileTransfer : public FileTransfer
 
         const auto item =
             make_ref<TransferItem>(*this, modifiedRequest ? *modifiedRequest : request, std::move(callback));
+        item->bearerToken = std::move(bearerToken);
 
         try {
             return enqueueItem(item);
@@ -1777,25 +1782,40 @@ void FileTransferRequest::setupForGCS()
     /* Requester-pays buckets reject requests without a billing project. */
     if (parsed.userProject)
         headers.emplace_back("x-goog-user-project", *parsed.userProject);
+}
 
-    if (preResolvedGcpAccessToken) {
-        bearerToken = *preResolvedGcpAccessToken;
-        return;
-    }
+BearerTokenProvider::~BearerTokenProvider() {}
 
-    /* Parent already resolved (to nothing). Don't consult the provider. */
-    if (gcpCredentialsPreResolved)
-        return;
+ref<BearerTokenProvider> makeFixedBearerTokenProvider(std::optional<std::string> token)
+{
+    struct FixedBearerTokenProvider : BearerTokenProvider
+    {
+        std::optional<std::string> token;
 
-#if NIX_WITH_GCS_AUTH
-    if (gcpCredentialProvider) {
-        if (auto creds = gcpCredentialProvider->maybeGetCredentials())
-            bearerToken = creds->accessToken;
-    } else
-        debug("GCS request without credential provider");
-#else
-    debug("GCS request without authentication (built without GCS auth support)");
-#endif
+        FixedBearerTokenProvider(std::optional<std::string> token)
+            : token(std::move(token))
+        {
+        }
+
+        std::optional<std::string> getToken() override
+        {
+            return token;
+        }
+
+        bool canRefresh() const override
+        {
+            return false;
+        }
+
+        std::shared_future<std::optional<std::string>> refreshToken(const std::string &) override
+        {
+            std::promise<std::optional<std::string>> promise;
+            promise.set_value(std::nullopt);
+            return promise.get_future().share();
+        }
+    };
+
+    return make_ref<FixedBearerTokenProvider>(std::move(token));
 }
 
 std::future<FileTransferResult> FileTransfer::enqueueFileTransfer(const FileTransferRequest & request) noexcept

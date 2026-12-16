@@ -56,12 +56,11 @@ static void builtinFetchurl(const BuiltinBuilderContext & ctx)
 
 #if NIX_WITH_GCS_AUTH
             if (request.uri.scheme() == "gs") {
-                /* Trust the parent's resolution.
-                 * never run the ADC chain in the forked child.
-                 * Empty token => anonymous (public bucket).
+                /* Use the token resolved by the parent; the ADC chain
+                 * can't work in the sandbox. No token means anonymous
+                 * access (e.g. a public bucket).
                  */
-                request.gcpCredentialsPreResolved = true;
-                request.preResolvedGcpAccessToken = ctx.gcpAccessToken;
+                request.bearerTokenProvider = makeFixedBearerTokenProvider(ctx.gcpAccessToken);
                 if (ctx.gcpAccessToken)
                     debug("[pid=%d] Using pre-resolved GCP access token from parent process", getpid());
             }

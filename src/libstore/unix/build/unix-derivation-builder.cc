@@ -608,9 +608,9 @@ std::optional<std::string> UnixDerivationBuilderImpl::preResolveGcpAccessToken()
             try {
                 if (parseURL(url->second).scheme == "gs") {
                     debug("Pre-resolving GCP access token for gs:// URL in builtin:fetchurl");
-                    if (auto creds = makeGcpCredentialsProvider()->maybeGetCredentials()) {
+                    if (auto token = makeGcpCredentialsProvider()->getToken()) {
                         debug("Successfully pre-resolved GCP access token in parent process");
-                        return creds->accessToken;
+                        return token;
                     }
                 }
             } catch (const std::exception & e) {

@@ -358,15 +358,15 @@ TEST(GcpCredentialProvider, refreshesAreShared)
     resolver.gate = release.get_future().share();
     auto provider = gcp_detail::makeGcpCredentialsProvider([&] { return resolver(); });
 
-    std::vector<std::shared_future<std::optional<GcpCredentials>>> futures;
+    std::vector<std::shared_future<std::optional<std::string>>> futures;
     for (int i = 0; i < 10; ++i)
-        futures.push_back(provider->refreshCredentials("t0"));
+        futures.push_back(provider->refreshToken("t0"));
     release.set_value();
 
     for (auto & f : futures) {
         auto creds = f.get();
         ASSERT_TRUE(creds);
-        EXPECT_EQ(creds->accessToken, "t1");
+        EXPECT_EQ(*creds, "t1");
     }
     EXPECT_EQ(resolver.calls, 1);
 }
@@ -376,14 +376,14 @@ TEST(GcpCredentialProvider, refreshSkippedIfAlreadyRefreshed)
     CountingResolver resolver;
     auto provider = gcp_detail::makeGcpCredentialsProvider([&] { return resolver(); });
 
-    EXPECT_EQ(provider->maybeGetCredentials()->accessToken, "t1");
+    EXPECT_EQ(*provider->getToken(), "t1");
 
     /* The first request rejected with t1 triggers a refresh... */
-    EXPECT_EQ(provider->refreshCredentials("t1").get()->accessToken, "t2");
+    EXPECT_EQ(*provider->refreshToken("t1").get(), "t2");
 
     /* ...and later ones get its result without another fetch. */
-    EXPECT_EQ(provider->refreshCredentials("t1").get()->accessToken, "t2");
-    EXPECT_EQ(provider->maybeGetCredentials()->accessToken, "t2");
+    EXPECT_EQ(*provider->refreshToken("t1").get(), "t2");
+    EXPECT_EQ(*provider->getToken(), "t2");
     EXPECT_EQ(resolver.calls, 2);
 }
 
@@ -394,13 +394,13 @@ TEST(GcpCredentialProvider, coldStartIsShared)
     resolver.gate = release.get_future().share();
     auto provider = gcp_detail::makeGcpCredentialsProvider([&] { return resolver(); });
 
-    std::vector<std::future<std::optional<GcpCredentials>>> results;
+    std::vector<std::future<std::optional<std::string>>> results;
     for (int i = 0; i < 8; ++i)
-        results.push_back(std::async(std::launch::async, [&] { return provider->maybeGetCredentials(); }));
+        results.push_back(std::async(std::launch::async, [&] { return provider->getToken(); }));
     release.set_value();
 
     for (auto & r : results)
-        EXPECT_EQ(r.get()->accessToken, "t1");
+        EXPECT_EQ(*r.get(), "t1");
     EXPECT_EQ(resolver.calls, 1);
 }
 
@@ -412,10 +412,10 @@ TEST(GcpCredentialProvider, failedRefreshYieldsNoCredentials)
         throw GcpAuthError("token endpoint said no");
     });
 
-    EXPECT_FALSE(provider->refreshCredentials("t0").get());
+    EXPECT_FALSE(provider->refreshToken("t0").get());
 
     /* The failure is cached like "no credentials". */
-    EXPECT_FALSE(provider->maybeGetCredentials());
+    EXPECT_FALSE(provider->getToken());
     EXPECT_EQ(calls, 1);
 }
 
@@ -428,10 +428,10 @@ TEST(GcpCredentialProvider, unexpectedErrorsPropagate)
         return makeToken("t2");
     });
 
-    EXPECT_THROW(provider->maybeGetCredentials(), std::runtime_error);
+    EXPECT_THROW(provider->getToken(), std::runtime_error);
 
     /* Not cached, so the next call tries again. */
-    EXPECT_EQ(provider->maybeGetCredentials()->accessToken, "t2");
+    EXPECT_EQ(*provider->getToken(), "t2");
     EXPECT_EQ(calls, 2);
 }
 

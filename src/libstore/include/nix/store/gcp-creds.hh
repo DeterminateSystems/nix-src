@@ -4,6 +4,7 @@
 
 #if NIX_WITH_GCS_AUTH
 
+#  include "nix/store/filetransfer.hh"
 #  include "nix/util/error.hh"
 #  include "nix/util/ref.hh"
 
@@ -18,8 +19,6 @@
 #  include <nlohmann/json_fwd.hpp>
 
 namespace nix {
-
-struct FileTransfer;
 
 /**
  * OAuth2 access token for Google Cloud APIs.
@@ -37,31 +36,6 @@ struct GcpCredentials
 
 MakeError(GcpAuthError, Error);
 
-class GcpCredentialProvider
-{
-public:
-    /**
-     * Resolve a fresh-enough access token, or `std::nullopt` if no
-     * credentials are available (e.g. running outside GCP without an ADC
-     * file). Throws `GcpAuthError` only on hard failures (malformed key,
-     * token endpoint rejection).
-     */
-    virtual std::optional<GcpCredentials> maybeGetCredentials() = 0;
-
-    /**
-     * Refresh the token after a request was rejected with `staleToken`.
-     * Never blocks: the refresh runs on a thread owned by the provider,
-     * so this is safe to call from the FileTransfer worker thread.
-     * Concurrent callers share one refresh. If the cached token already
-     * differs from `staleToken` (i.e. someone else refreshed it), it is
-     * returned immediately. The future yields `std::nullopt` if no
-     * credentials could be obtained.
-     */
-    virtual std::shared_future<std::optional<GcpCredentials>> refreshCredentials(const std::string & staleToken) = 0;
-
-    virtual ~GcpCredentialProvider();
-};
-
 /**
  * Build the default Application Default Credentials chain:
  *
@@ -72,9 +46,14 @@ public:
  * `~/.config/gcloud/application_default_credentials.json`
  *  3. GCE/GKE metadata server (`metadata.google.internal`, or `$GCE_METADATA_HOST` / `$GCE_METADATA_ROOT`)
  *
- * Tokens are cached and refreshed when close to expiry.
+ * Tokens are cached and refreshed when close to expiry. At most one
+ * attempt to obtain a token is in flight at any time, shared by all
+ * callers. `refreshToken()` runs it on a thread owned by the provider.
+ * If no credentials can be obtained (e.g. outside GCP without an ADC
+ * file, or because of a broken ADC file, which is reported as a
+ * warning), the provider yields no token, and caches that for a while.
  */
-ref<GcpCredentialProvider> makeGcpCredentialsProvider();
+ref<BearerTokenProvider> makeGcpCredentialsProvider();
 
 /**
  * Implementation details exposed for unit testing only.
@@ -101,7 +80,7 @@ GcpCredentials parseTokenResponse(const std::string & body);
  * `makeGcpCredentialsProvider()`, but which obtains tokens by calling
  * `resolve` instead of the ADC chain.
  */
-ref<GcpCredentialProvider> makeGcpCredentialsProvider(std::function<std::optional<GcpCredentials>()> resolve);
+ref<BearerTokenProvider> makeGcpCredentialsProvider(std::function<std::optional<GcpCredentials>()> resolve);
 
 /** Locate the ADC JSON file from env vars / well-known path. */
 std::optional<std::filesystem::path> findAdcFile();
