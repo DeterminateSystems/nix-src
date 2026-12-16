@@ -215,7 +215,25 @@ scope: {
   # API uses `std::string_view`, `std::shared_ptr` etc. instead of its
   # own `nostd::` back-ports. This is an ABI switch, so it has to be
   # done when building the library, not just on our side.
-  opentelemetry-cpp = pkgs.opentelemetry-cpp.override { cxxStandard = "20"; };
+  opentelemetry-cpp =
+    (pkgs.opentelemetry-cpp.override { cxxStandard = "20"; }).overrideAttrs
+      (attrs: {
+        # Nix only uses the tracing SDK, but all of opentelemetry-cpp's
+        # libraries (metrics, logs, configuration, exporters) are in the
+        # same output and would end up in our closure. They are more
+        # than twice as big as what we need, and can't be disabled at
+        # build time, so remove them. If a future version makes one of
+        # the libraries we keep depend on a new one, linking Nix fails
+        # and it needs to be added here.
+        postInstall = (attrs.postInstall or "") + ''
+          for lib in "$out"/lib/libopentelemetry_*; do
+            case "$(basename "$lib")" in
+              libopentelemetry_common.* | libopentelemetry_instrumentation_scope.* | libopentelemetry_resources.* | libopentelemetry_trace.*) ;;
+              *) rm "$lib" ;;
+            esac
+          done
+        '';
+      });
 
   wasmtime = pkgs.callPackage ./wasmtime.nix { };
 
