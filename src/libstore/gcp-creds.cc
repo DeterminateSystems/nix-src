@@ -286,6 +286,23 @@ FileTransferResult httpPostForm(FileTransfer & ft, std::string_view url, std::st
  * We therefore don't add an extra resolvability probe.
  * Users can also point at a local stub via `$GCE_METADATA_HOST` or `$GCE_METADATA_ROOT`.
  */
+/**
+ * Report a failed request for a token. A transient failure (e.g. a 503
+ * or a dropped connection, after the usual retries) is rethrown as is,
+ * so that the provider doesn't cache it as "no credentials": the
+ * request fails with the real cause, and the next one tries again.
+ * Anything else means the credentials are unusable, so it becomes a
+ * `GcpAuthError`, which is cached.
+ */
+[[noreturn]] void rethrowTokenTransferError(FileTransferError & e, std::string_view what)
+{
+    if (e.error == FileTransfer::Transient) {
+        e.addTrace({}, "while obtaining a GCP access token");
+        throw;
+    }
+    throw GcpAuthError("%s: %s", what, e.message());
+}
+
 std::optional<GcpCredentials> metadataServerCredentials(FileTransfer & ft)
 {
     auto url = "http://" + gcp_detail::metadataHost() + std::string{kMetadataTokenPath};
@@ -301,7 +318,7 @@ std::optional<GcpCredentials> metadataServerCredentials(FileTransfer & ft)
     try {
         return gcp_detail::parseTokenResponse(httpGet(ft, url, hdrs, /*attempts=*/std::nullopt).data);
     } catch (FileTransferError & e) {
-        throw GcpAuthError("GCP metadata server error: %s", e.message());
+        rethrowTokenTransferError(e, "GCP metadata server error");
     }
 }
 
@@ -558,7 +575,7 @@ std::optional<GcpCredentials> resolveAdc()
         try {
             return gcp_detail::fileCredentials(*ft, *path);
         } catch (FileTransferError & e) {
-            throw GcpAuthError("failed to obtain GCP access token: %s", e.message());
+            rethrowTokenTransferError(e, "failed to obtain GCP access token");
         }
     }
     return metadataServerCredentials(*ft);

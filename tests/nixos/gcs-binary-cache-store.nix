@@ -57,6 +57,11 @@ let
     token_uri = "http://localhost:${toString port}/token";
   };
   impSourceUserAdc = pkgs.writeText "imp-source-user-adc.json" (builtins.toJSON impSourceUser);
+
+  # The mock's token endpoint returns 503 for this one.
+  unavailableAdc = pkgs.writeText "unavailable-adc.json" (
+    builtins.toJSON (impSourceUser // { client_id = "unavailable"; })
+  );
   impUserAdc = pkgs.writeText "imp-user-adc.json" (
     builtins.toJSON {
       type = "impersonated_service_account";
@@ -209,6 +214,17 @@ in
       from_metadata_server(
           "GOOGLE_APPLICATION_CREDENTIALS= GCE_METADATA_HOST= GCE_METADATA_ROOT=localhost:${toString port}"
       )
+
+      # === a token endpoint outage is an error, not anonymous access ===
+      # Treating it as "no credentials" would send the request without a
+      # token, and report a misleading 401.
+      out = machine.fail(
+          f"GOOGLE_APPLICATION_CREDENTIALS=${unavailableAdc} XDG_CACHE_HOME=$(mktemp -d) "
+          f"nix store info --download-attempts 1 --store '{url}' 2>&1"
+      )
+      assert "503" in out, out
+      assert "while obtaining a GCP access token" in out, out
+      assert "401" not in out, out
 
       # === direct gs:// downloads use ADC too ===
       info_url = "gs://private-cache/nix-cache-info"

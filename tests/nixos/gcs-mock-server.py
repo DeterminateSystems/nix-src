@@ -102,6 +102,9 @@ def make_handler(args):
                 principal = claims["iss"].split("@")[0]
                 with LOCK:
                     STATS["last_jwt"] = {"iss": claims["iss"], "scope": claims["scope"]}
+            if principal == "unavailable":
+                # Simulates an outage of the token endpoint.
+                return self._send(503) or True
             with LOCK:
                 STATS["token_requests"] += 1
                 current = args.source_token if principal == "impersonation-source" else TOKEN["current"]
