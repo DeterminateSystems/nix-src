@@ -33,7 +33,11 @@ For `builtin:fetchurl` derivations (`<nix/fetchurl.nix>`), the credentials are t
 
 For reading, the principal needs the `storage.objects.get` permission on the bucket (e.g. the `roles/storage.objectViewer` role).
 
-For writing, the principal additionally needs `storage.objects.create` and `storage.objects.delete` (e.g. the `roles/storage.objectAdmin` role); the latter is required so multipart uploads can be aborted on failure.
+For writing, the principal additionally needs `storage.objects.create`, and `storage.objects.delete` to overwrite existing objects.
+With `multipart-upload`, it also needs `storage.multipartUploads.create`, and `storage.multipartUploads.abort` so that failed uploads can be cleaned up.
+The `roles/storage.objectAdmin` role has all of these.
+
+With `user-project`, the principal also needs `serviceusage.services.use` on that project.
 
 Unlike the S3 store, a `403 Forbidden` response is reported as an error rather than treated as a missing file, so missing permissions show up as errors instead of cache misses.
 
