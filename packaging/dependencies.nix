@@ -16,40 +16,25 @@ in
 scope: {
   inherit stdenv;
 
-  mimalloc =
-    (
-      if lib.versionAtLeast pkgs.mimalloc.version "3.5.1" then
-        pkgs.mimalloc
-      else
-        pkgs.mimalloc.overrideAttrs rec {
-          version = "3.5.1";
-          src = pkgs.fetchFromGitHub {
-            owner = "microsoft";
-            repo = "mimalloc";
-            tag = "v${version}";
-            hash = "sha256-hljle/jR2hNvy2ikdOna9QZiyqzAuMjNUfC7vxl7g7k=";
-          };
-        }
-    ).overrideAttrs
-      (attrs: {
-        cmakeFlags = (attrs.cmakeFlags or [ ]) ++ [
-          # Don't `madvise(MADV_HUGEPAGE)` the 1 GiB arenas that
-          # mimalloc reserves. With the common kernel setting
-          # `transparent_hugepage/defrag=madvise`, that hint makes
-          # every first touch of a 2 MiB region in the arena attempt
-          # a huge page allocation with synchronous direct compaction.
-          # On a machine with fragmented physical memory this fails
-          # almost every time and costs several milliseconds per
-          # fault, which more than doubled the CPU time of evaluating
-          # large flakes. Defining this preprocessor macro only skips
-          # the `madvise()` call. (The cmake option `MI_NO_THP` and
-          # the runtime option `MIMALLOC_ALLOW_THP=0` are not
-          # equivalent: they also call `prctl(PR_SET_THP_DISABLE)`,
-          # which disables huge pages for the entire process and is
-          # inherited by the programs that `nix run` etc. execute.)
-          "-DMI_EXTRA_CPPDEFS=MI_NO_THP"
-        ];
-      });
+  mimalloc = pkgs.mimalloc.overrideAttrs (attrs: {
+    cmakeFlags = (attrs.cmakeFlags or [ ]) ++ [
+      # Don't `madvise(MADV_HUGEPAGE)` the 1 GiB arenas that
+      # mimalloc reserves. With the common kernel setting
+      # `transparent_hugepage/defrag=madvise`, that hint makes
+      # every first touch of a 2 MiB region in the arena attempt
+      # a huge page allocation with synchronous direct compaction.
+      # On a machine with fragmented physical memory this fails
+      # almost every time and costs several milliseconds per
+      # fault, which more than doubled the CPU time of evaluating
+      # large flakes. Defining this preprocessor macro only skips
+      # the `madvise()` call. (The cmake option `MI_NO_THP` and
+      # the runtime option `MIMALLOC_ALLOW_THP=0` are not
+      # equivalent: they also call `prctl(PR_SET_THP_DISABLE)`,
+      # which disables huge pages for the entire process and is
+      # inherited by the programs that `nix run` etc. execute.)
+      "-DMI_EXTRA_CPPDEFS=MI_NO_THP"
+    ];
+  });
 
   boehmgc =
     (pkgs.boehmgc.override {
@@ -127,22 +112,6 @@ scope: {
           ) pkgs.llvmPackages.libunwind;
       });
 
-  lowdown =
-    if lib.versionAtLeast pkgs.lowdown.version "2.0.2" then
-      pkgs.lowdown
-    else
-      pkgs.lowdown.overrideAttrs (prevAttrs: rec {
-        version = "2.0.2";
-        src = pkgs.fetchurl {
-          url = "https://kristaps.bsd.lv/lowdown/snapshots/lowdown-${version}.tar.gz";
-          hash = "sha512-cfzhuF4EnGmLJf5EGSIbWqJItY3npbRSALm+GarZ7SMU7Hr1xw0gtBFMpOdi5PBar4TgtvbnG4oRPh+COINGlA==";
-        };
-        nativeBuildInputs = prevAttrs.nativeBuildInputs ++ [ pkgs.buildPackages.bmake ];
-        postInstall =
-          lib.replaceStrings [ "lowdown.so.1" "lowdown.1.dylib" ] [ "lowdown.so.2" "lowdown.2.dylib" ]
-            (prevAttrs.postInstall or "");
-      });
-
   curl = pkgs.curl.override {
     http3Support = !pkgs.stdenv.hostPlatform.isWindows;
     # Make sure we enable all the dependencies for Content-Encoding/Transfer-Encoding decompression.
@@ -190,17 +159,6 @@ scope: {
             ];
           }
       );
-
-  sqlite =
-    if !stdenv.hostPlatform.isWindows then
-      pkgs.sqlite
-    else
-      pkgs.sqlite.overrideAttrs (prevAttrs: {
-        nativeBuildInputs = lib.filter (x: !(x.pname == "tcl")) prevAttrs.nativeBuildInputs or [ ];
-        configureFlags = (lib.filter (x: !(lib.hasPrefix "--with-tcl" x)) prevAttrs.configureFlags) ++ [
-          "--disable-tcl"
-        ];
-      });
 
   libgit2 = pkgs.libgit2.overrideAttrs (
     finalAttrs: prevAttrs: {

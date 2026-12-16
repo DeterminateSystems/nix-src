@@ -95,16 +95,16 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796863845,
-        "narHash": "sha256-oGDDeIzGIydK70hkFidxHXWHQSvtpGKkG+m5MdhzGA8=",
-        "rev": "6027121677b76153e80058b716603df3934f9f02",
-        "revCount": 1023311,
+        "lastModified": 1797358211,
+        "narHash": "sha256-vPYTTDh+Mw83GNvDDZcvZfrC7xcc0qjRg3gVLyATvY0=",
+        "rev": "896bcc2e6ec5327178bffaca867c9445639d6024",
+        "revCount": 1133708,
         "type": "tarball",
-        "url": "https://api.flakehub.com/f/pinned/DeterminateSystems/secure-packages-26.05/0.1.1023311%2Brev-6027121677b76153e80058b716603df3934f9f02/01a25d8b-ebdc-7432-81d9-59601b9776cb/source.tar.gz"
+        "url": "https://api.flakehub.com/f/pinned/DeterminateSystems/secure-packages-26.11/0.1.1133708%2Brev-896bcc2e6ec5327178bffaca867c9445639d6024/01a27af0-18d4-79a2-9b4d-f48419c1fe3d/source.tar.gz"
       },
       "original": {
         "type": "tarball",
-        "url": "https://flakehub.com/f/DeterminateSystems/secure-packages-26.05/0"
+        "url": "https://flakehub.com/f/DeterminateSystems/secure-packages-26.11/0"
       }
     },
     "nixpkgs-23-11": {
