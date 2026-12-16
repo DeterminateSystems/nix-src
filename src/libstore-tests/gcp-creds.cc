@@ -2,7 +2,9 @@
 
 #if NIX_WITH_GCS_AUTH
 
+#  include "nix/store/filetransfer.hh"
 #  include "nix/util/base-n.hh"
+#  include "nix/util/deleter.hh"
 #  include "nix/util/environment-variables.hh"
 #  include "nix/util/file-system.hh"
 
@@ -59,13 +61,13 @@ struct ScopedEnv
 };
 
 /** Generate a throwaway RSA keypair and return (private PEM, EVP_PKEY*). */
-std::pair<std::string, std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>> generateRsaKey()
+std::pair<std::string, std::unique_ptr<EVP_PKEY, Deleter<EVP_PKEY_free>>> generateRsaKey()
 {
-    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(EVP_RSA_gen(2048), EVP_PKEY_free); // OpenSSL 3 helper
+    std::unique_ptr<EVP_PKEY, Deleter<EVP_PKEY_free>> pkey(EVP_RSA_gen(2048)); // OpenSSL 3 helper
     if (!pkey)
         throw std::runtime_error("EVP_RSA_gen failed");
 
-    std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), BIO_free);
+    std::unique_ptr<BIO, Deleter<BIO_free>> bio(BIO_new(BIO_s_mem()));
     PEM_write_bio_PrivateKey(bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr);
     char * data = nullptr;
     long len = BIO_get_mem_data(bio.get(), &data);
@@ -74,7 +76,7 @@ std::pair<std::string, std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>> gene
 
 bool verifyRS256(EVP_PKEY * pkey, std::string_view payload, std::string_view sig)
 {
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    std::unique_ptr<EVP_MD_CTX, Deleter<EVP_MD_CTX_free>> ctx(EVP_MD_CTX_new());
     EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha256(), nullptr, pkey);
     EVP_DigestVerifyUpdate(ctx.get(), payload.data(), payload.size());
     return EVP_DigestVerifyFinal(ctx.get(), reinterpret_cast<const unsigned char *>(sig.data()), sig.size()) == 1;
@@ -123,6 +125,30 @@ TEST(GcpCreds, parseTokenResponseRejectsMissingToken)
 TEST(GcpCreds, parseTokenResponseRejectsBadJson)
 {
     EXPECT_THROW(gcp_detail::parseTokenResponse("not json"), GcpAuthError);
+}
+
+TEST(GcpCreds, parseTokenResponseRejectsWrongTypes)
+{
+    /* These used to escape as nlohmann::json exceptions. */
+    EXPECT_THROW(gcp_detail::parseTokenResponse(R"({"access_token":"t","expires_in":"3600"})"), GcpAuthError);
+    EXPECT_THROW(gcp_detail::parseTokenResponse(R"({"access_token":123})"), GcpAuthError);
+    EXPECT_THROW(gcp_detail::parseTokenResponse(R"(["access_token"])"), GcpAuthError);
+}
+
+TEST(GcpCreds, extractSubjectTokenJson)
+{
+    auto format = nlohmann::json{{"type", "json"}, {"subject_token_field_name", "id_token"}};
+    EXPECT_EQ(gcp_detail::extractSubjectToken(R"({"id_token":"abc"})", format), "abc");
+    EXPECT_THROW(gcp_detail::extractSubjectToken(R"({"id_token":1})", format), GcpAuthError);
+    EXPECT_THROW(gcp_detail::extractSubjectToken(R"({"other":"abc"})", format), GcpAuthError);
+
+    /* The error for an unparsable payload must not quote the token. */
+    try {
+        gcp_detail::extractSubjectToken("secret-token-material", format);
+        FAIL() << "expected GcpAuthError";
+    } catch (GcpAuthError & e) {
+        EXPECT_EQ(std::string(e.what()).find("secret-token-material"), std::string::npos);
+    }
 }
 
 TEST(GcpCreds, buildServiceAccountJwtSigningInput)
@@ -215,6 +241,86 @@ TEST(GcpCreds, findAdcFileNoneAvailable)
     ScopedEnv cdk("CLOUDSDK_CONFIG", tmp.string());
 
     EXPECT_FALSE(gcp_detail::findAdcFile().has_value());
+
+    deletePath(tmp);
+}
+
+TEST(GcpCreds, findAdcFileIgnoresEmptyEnv)
+{
+    auto tmp = createTempDir();
+    auto adc = tmp / "application_default_credentials.json";
+    writeFile(adc, "{}");
+
+    /* An empty GOOGLE_APPLICATION_CREDENTIALS counts as unset, as in the Google SDKs. */
+    ScopedEnv gac("GOOGLE_APPLICATION_CREDENTIALS", "");
+    ScopedEnv cdk("CLOUDSDK_CONFIG", tmp.string());
+
+    auto found = gcp_detail::findAdcFile();
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(*found, adc);
+
+    deletePath(tmp);
+}
+
+TEST(GcpCreds, findAdcFileIgnoresDanglingSymlink)
+{
+    auto tmp = createTempDir();
+    createSymlink(tmp / "missing.json", tmp / "application_default_credentials.json");
+
+    ScopedEnv gac("GOOGLE_APPLICATION_CREDENTIALS", std::nullopt);
+    ScopedEnv cdk("CLOUDSDK_CONFIG", tmp.string());
+
+    EXPECT_FALSE(gcp_detail::findAdcFile().has_value());
+
+    deletePath(tmp);
+}
+
+TEST(GcpCreds, metadataHost)
+{
+    {
+        ScopedEnv host("GCE_METADATA_HOST", std::nullopt);
+        ScopedEnv root("GCE_METADATA_ROOT", std::nullopt);
+        EXPECT_EQ(gcp_detail::metadataHost(), "metadata.google.internal");
+    }
+    {
+        ScopedEnv host("GCE_METADATA_HOST", "");
+        ScopedEnv root("GCE_METADATA_ROOT", "root:8080");
+        EXPECT_EQ(gcp_detail::metadataHost(), "root:8080");
+    }
+    {
+        ScopedEnv host("GCE_METADATA_HOST", "host:8080");
+        ScopedEnv root("GCE_METADATA_ROOT", "root:8080");
+        EXPECT_EQ(gcp_detail::metadataHost(), "host:8080");
+    }
+}
+
+/* Malformed credential files are reported as GcpAuthError (and thus cached
+   as "no credentials") rather than escaping as JSON exceptions. All of these
+   fail before any request is made. */
+TEST(GcpCreds, fileCredentialsRejectsWrongTypes)
+{
+    auto tmp = createTempDir();
+    auto ft = getFileTransfer();
+
+    auto check = [&](const char * json) {
+        auto path = tmp / "creds.json";
+        writeFile(path, json);
+        EXPECT_THROW(gcp_detail::fileCredentials(*ft, path), GcpAuthError) << json;
+    };
+
+    check(R"([])");
+    check(R"({"type":5})");
+    check(R"({"type":"authorized_user","client_id":123,"client_secret":"s","refresh_token":"r"})");
+    check(R"({"type":"authorized_user","client_id":"c","client_secret":"","refresh_token":"r"})");
+    check(R"({"type":"service_account","client_email":"e","private_key":"k","token_uri":false})");
+    check(R"({"type":"external_account","audience":"a","subject_token_type":"t","token_url":"u",
+              "credential_source":{"url":"http://localhost:1/token","headers":{"X":1}}})");
+    check(R"({"type":"external_account","audience":"a","subject_token_type":"t","token_url":"u",
+              "credential_source":"file"})");
+    check(R"({"type":"impersonated_service_account","service_account_impersonation_url":"u",
+              "source_credentials":{"type":["authorized_user"]}})");
+    check(R"({"type":"impersonated_service_account","service_account_impersonation_url":"u",
+              "delegates":"d","source_credentials":{"type":"authorized_user"}})");
 
     deletePath(tmp);
 }

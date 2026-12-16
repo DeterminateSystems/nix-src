@@ -4,6 +4,7 @@
 
 #  include "nix/store/filetransfer.hh"
 #  include "nix/util/base-n.hh"
+#  include "nix/util/deleter.hh"
 #  include "nix/util/environment-variables.hh"
 #  include "nix/util/file-system.hh"
 #  include "nix/util/logging.hh"
@@ -45,6 +46,51 @@ static constexpr std::string_view kMetadataTokenPath = "/computeMetadata/v1/inst
 
 namespace gcp_detail {
 
+/* Accessors for the JSON in credential files and token responses.
+ * Unlike `nlohmann::json::value()`, a value of the wrong type is a
+ * `GcpAuthError` naming the field rather than a JSON library exception.
+ * Values are never included in the message, since they may be secrets.
+ * `what` describes the object, e.g. "authorized_user credentials".
+ */
+
+static const nlohmann::json * optionalField(const nlohmann::json & j, std::string_view what, const char * key)
+{
+    if (!j.is_object())
+        throw GcpAuthError("%s is not a JSON object", what);
+    auto i = j.find(key);
+    return i == j.end() || i->is_null() ? nullptr : &*i;
+}
+
+static std::optional<std::string> optionalString(const nlohmann::json & j, std::string_view what, const char * key)
+{
+    auto v = optionalField(j, what, key);
+    if (!v)
+        return std::nullopt;
+    if (!v->is_string())
+        throw GcpAuthError("%s field '%s' is not a string", what, key);
+    return v->get<std::string>();
+}
+
+static std::string requireString(const nlohmann::json & j, std::string_view what, const char * key)
+{
+    auto v = optionalString(j, what, key);
+    if (!v)
+        throw GcpAuthError("%s missing '%s'", what, key);
+    if (v->empty())
+        throw GcpAuthError("%s field '%s' is empty", what, key);
+    return *v;
+}
+
+static std::optional<int64_t> optionalInteger(const nlohmann::json & j, std::string_view what, const char * key)
+{
+    auto v = optionalField(j, what, key);
+    if (!v)
+        return std::nullopt;
+    if (!v->is_number_integer())
+        throw GcpAuthError("%s field '%s' is not an integer", what, key);
+    return v->get<int64_t>();
+}
+
 std::string base64url(std::span<const std::byte> bytes)
 {
     auto s = base64::encode(bytes);
@@ -74,17 +120,17 @@ std::string base64url(std::string_view s)
 
 std::string signRS256(const std::string & privateKeyPem, std::string_view payload)
 {
-    auto * bio = BIO_new_mem_buf(privateKeyPem.data(), static_cast<int>(privateKeyPem.size()));
+    std::unique_ptr<BIO, Deleter<BIO_free>> bio(
+        BIO_new_mem_buf(privateKeyPem.data(), static_cast<int>(privateKeyPem.size())));
     if (!bio)
         throwOpenSSLError("allocating BIO for private key");
-    std::unique_ptr<BIO, decltype(&BIO_free)> bioGuard(bio, BIO_free);
 
-    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(
-        PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr), EVP_PKEY_free);
+    std::unique_ptr<EVP_PKEY, Deleter<EVP_PKEY_free>> pkey(
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
     if (!pkey)
         throwOpenSSLError("parsing PEM private key");
 
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    std::unique_ptr<EVP_MD_CTX, Deleter<EVP_MD_CTX_free>> ctx(EVP_MD_CTX_new());
     if (!ctx)
         throwOpenSSLError("allocating EVP_MD_CTX");
 
@@ -125,22 +171,24 @@ GcpCredentials parseTokenResponse(const std::string & body)
     } catch (nlohmann::json::exception & e) {
         throw GcpAuthError("GCP token endpoint returned invalid JSON: %s", e.what());
     }
-    auto token = j.value("access_token", std::string{});
-    if (token.empty()) {
+    constexpr std::string_view what = "GCP token endpoint response";
+    auto token = optionalString(j, what, "access_token");
+    if (!token || token->empty()) {
         debug("GCP token endpoint response: %s", body);
-        throw GcpAuthError("GCP token endpoint response missing 'access_token'");
+        throw GcpAuthError("%s missing 'access_token'", what);
     }
-    auto expiresIn = std::chrono::seconds(j.value("expires_in", 3600));
+    auto expiresIn = std::chrono::seconds(optionalInteger(j, what, "expires_in").value_or(3600));
     auto now = std::chrono::steady_clock::now();
     return GcpCredentials{
-        .accessToken = std::move(token),
+        .accessToken = std::move(*token),
         .expiresAt = std::max(now + expiresIn - kExpirySlack, now + kMinCacheLifetime),
     };
 }
 
 std::optional<std::filesystem::path> findAdcFile()
 {
-    if (auto p = getEnv("GOOGLE_APPLICATION_CREDENTIALS"))
+    /* Like the Google SDKs, treat empty variables as unset. */
+    if (auto p = getEnvNonEmpty("GOOGLE_APPLICATION_CREDENTIALS"))
         return std::filesystem::path{*p};
 
     /* gcloud's well-known location.
@@ -149,7 +197,7 @@ std::optional<std::filesystem::path> findAdcFile()
      * (gcloud is not XDG-aware).
      */
     auto gcloudDir = [&]() -> std::filesystem::path {
-        if (auto d = getEnv("CLOUDSDK_CONFIG"))
+        if (auto d = getEnvNonEmpty("CLOUDSDK_CONFIG"))
             return *d;
 #  ifndef _WIN32
         return getHome() / ".config" / "gcloud";
@@ -158,27 +206,40 @@ std::optional<std::filesystem::path> findAdcFile()
 #  endif
     }();
     auto wellKnown = gcloudDir / "application_default_credentials.json";
-    if (pathExists(wellKnown))
+    /* Follow symlinks, so that a dangling one counts as absent and we
+       move on to the metadata server. */
+    std::error_code ec;
+    if (std::filesystem::exists(wellKnown, ec))
         return wellKnown;
 
     return std::nullopt;
 }
 
+std::string metadataHost()
+{
+    /* `GCE_METADATA_HOST` is what the Go and Python libraries use;
+       google-cloud-cpp uses `GCE_METADATA_ROOT`. */
+    if (auto host = getEnvNonEmpty("GCE_METADATA_HOST"))
+        return *host;
+    return getEnvNonEmpty("GCE_METADATA_ROOT").value_or(std::string{kMetadataHost});
+}
+
 std::string extractSubjectToken(const std::string & raw, const nlohmann::json & format)
 {
-    auto type = format.is_null() ? std::string{"text"} : format.value("type", std::string{"text"});
+    constexpr std::string_view what = "external_account credential_source format";
+    auto type = format.is_null() ? std::string{"text"} : optionalString(format, what, "type").value_or("text");
     if (type == "text")
         return raw;
     if (type == "json") {
-        auto field = format.value("subject_token_field_name", std::string{});
-        if (field.empty())
-            throw GcpAuthError("external_account json credential_source missing 'subject_token_field_name'");
+        auto field = requireString(format, what, "subject_token_field_name");
+        nlohmann::json j;
         try {
-            return nlohmann::json::parse(raw).at(field).get<std::string>();
-        } catch (nlohmann::json::exception & e) {
-            throw GcpAuthError(
-                "external_account subject token JSON invalid or missing field '%s': %s", field, e.what());
+            j = nlohmann::json::parse(raw);
+        } catch (nlohmann::json::exception &) {
+            /* The parse error would quote part of the token. */
+            throw GcpAuthError("external_account subject token is not valid JSON");
         }
+        return requireString(j, "external_account subject token", field.c_str());
     }
     throw GcpAuthError("external_account credential_source has unsupported format type '%s'", type);
 }
@@ -211,12 +272,11 @@ FileTransferResult httpPostForm(FileTransfer & ft, std::string_view url, std::st
  * Outside of GCP `metadata.google.internal` does not
  * resolve and the request fails fast at DNS level.
  * We therefore don't add an extra resolvability probe.
- * Users can also point at a local stub via `$GCE_METADATA_HOST` (honoured by all Google SDKs).
+ * Users can also point at a local stub via `$GCE_METADATA_HOST` or `$GCE_METADATA_ROOT`.
  */
 std::optional<GcpCredentials> metadataServerCredentials(FileTransfer & ft)
 {
-    auto host = getEnv("GCE_METADATA_HOST").value_or(std::string{kMetadataHost});
-    auto url = "http://" + host + std::string{kMetadataTokenPath};
+    auto url = "http://" + gcp_detail::metadataHost() + std::string{kMetadataTokenPath};
     Headers hdrs{{"Metadata-Flavor", "Google"}};
     try {
         return gcp_detail::parseTokenResponse(httpGet(ft, url, hdrs, /*attempts=*/1).data);
@@ -233,25 +293,20 @@ std::optional<GcpCredentials> metadataServerCredentials(FileTransfer & ft)
     }
 }
 
-std::string requireField(const nlohmann::json & j, std::string_view credType, const char * key)
-{
-    auto v = j.value(key, std::string{});
-    if (v.empty())
-        throw GcpAuthError("%s credentials missing '%s'", credType, key);
-    return v;
-}
+using gcp_detail::optionalString;
+using gcp_detail::requireString;
 
 /** `"type":"authorized_user"` is a refresh-token flow used by `gcloud auth application-default login`. */
 GcpCredentials authorizedUserCredentials(FileTransfer & ft, const nlohmann::json & j)
 {
-    auto require = [&](const char * k) { return requireField(j, "authorized_user", k); };
+    constexpr std::string_view what = "authorized_user credentials";
     auto body = encodeQuery({
         {"grant_type", "refresh_token"},
-        {"client_id", require("client_id")},
-        {"client_secret", require("client_secret")},
-        {"refresh_token", require("refresh_token")},
+        {"client_id", requireString(j, what, "client_id")},
+        {"client_secret", requireString(j, what, "client_secret")},
+        {"refresh_token", requireString(j, what, "refresh_token")},
     });
-    auto tokenUri = j.value("token_uri", std::string{kDefaultTokenUri});
+    auto tokenUri = optionalString(j, what, "token_uri").value_or(std::string{kDefaultTokenUri});
     return gcp_detail::parseTokenResponse(httpPostForm(ft, tokenUri, std::move(body)).data);
 }
 
@@ -259,10 +314,10 @@ GcpCredentials authorizedUserCredentials(FileTransfer & ft, const nlohmann::json
 GcpCredentials
 serviceAccountCredentials(FileTransfer & ft, const nlohmann::json & j, std::string_view scope = kOauthScope)
 {
-    auto require = [&](const char * k) { return requireField(j, "service_account", k); };
-    auto clientEmail = require("client_email");
-    auto privateKey = require("private_key");
-    auto tokenUri = j.value("token_uri", std::string{kDefaultTokenUri});
+    constexpr std::string_view what = "service_account credentials";
+    auto clientEmail = requireString(j, what, "client_email");
+    auto privateKey = requireString(j, what, "private_key");
+    auto tokenUri = optionalString(j, what, "token_uri").value_or(std::string{kDefaultTokenUri});
 
     auto now = std::chrono::system_clock::now();
     auto iat = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
@@ -282,21 +337,29 @@ serviceAccountCredentials(FileTransfer & ft, const nlohmann::json & j, std::stri
 /** Retrieve the subject token named by an `external_account` `credential_source`. */
 std::string retrieveSubjectToken(FileTransfer & ft, const nlohmann::json & source)
 {
-    auto format = source.value("format", nlohmann::json{});
-    if (auto file = source.value("file", std::string{}); !file.empty()) {
+    constexpr std::string_view what = "external_account credential_source";
+    auto format = gcp_detail::optionalField(source, what, "format");
+    auto noFormat = nlohmann::json{};
+    if (auto file = optionalString(source, what, "file"); file && !file->empty()) {
         try {
-            return gcp_detail::extractSubjectToken(readFile(file), format);
+            return gcp_detail::extractSubjectToken(readFile(*file), format ? *format : noFormat);
         } catch (SysError & e) {
-            throw GcpAuthError("failed to read external_account subject token '%s': %s", file, e.what());
+            throw GcpAuthError("failed to read external_account subject token '%s': %s", *file, e.what());
         }
     }
-    if (auto url = source.value("url", std::string{}); !url.empty()) {
+    if (auto url = optionalString(source, what, "url"); url && !url->empty()) {
         Headers headers;
-        auto hdrs = source.value("headers", nlohmann::json::object());
-        for (auto & [k, v] : hdrs.items())
-            headers.emplace_back(k, v.get<std::string>());
+        if (auto hdrs = gcp_detail::optionalField(source, what, "headers")) {
+            if (!hdrs->is_object())
+                throw GcpAuthError("%s field 'headers' is not an object", what);
+            for (auto & [k, v] : hdrs->items()) {
+                if (!v.is_string())
+                    throw GcpAuthError("%s header '%s' is not a string", what, k);
+                headers.emplace_back(k, v.get<std::string>());
+            }
+        }
         return gcp_detail::extractSubjectToken(
-            httpGet(ft, url, std::move(headers), /*attempts=*/std::nullopt).data, format);
+            httpGet(ft, *url, std::move(headers), /*attempts=*/std::nullopt).data, format ? *format : noFormat);
     }
     /* `aws` and `executable` sources are not implemented here.
      * The `aws` source needs SigV4 request signing and lives behind NIX_WITH_AWS_AUTH.
@@ -353,10 +416,11 @@ GcpCredentials impersonate(
     } catch (nlohmann::json::exception & e) {
         throw GcpAuthError("impersonation endpoint returned invalid JSON: %s", e.what());
     }
-    auto token = j.value("accessToken", std::string{});
-    if (token.empty()) {
+    constexpr std::string_view what = "impersonation response";
+    auto token = optionalString(j, what, "accessToken");
+    if (!token || token->empty()) {
         debug("GCP impersonation response: %s", res.data);
-        throw GcpAuthError("impersonation response missing 'accessToken'");
+        throw GcpAuthError("%s missing 'accessToken'", what);
     }
 
     /* `expireTime` is an RFC3339 UTC timestamp; the documented default is 1h.
@@ -364,7 +428,7 @@ GcpCredentials impersonate(
     std::chrono::seconds lifetime = std::chrono::hours{1};
     struct tm tm{};
     if (std::sscanf(
-            j.value("expireTime", std::string{}).c_str(),
+            optionalString(j, what, "expireTime").value_or("").c_str(),
             "%d-%d-%dT%d:%d:%d",
             &tm.tm_year,
             &tm.tm_mon,
@@ -381,7 +445,7 @@ GcpCredentials impersonate(
 
     auto now = std::chrono::steady_clock::now();
     return GcpCredentials{
-        .accessToken = std::move(token),
+        .accessToken = std::move(*token),
         .expiresAt = std::max(now + lifetime - kExpirySlack, now + kMinCacheLifetime),
     };
 }
@@ -389,18 +453,19 @@ GcpCredentials impersonate(
 /** `"type":"external_account"` is a workload identity federation (RFC 8693). */
 GcpCredentials externalAccountCredentials(FileTransfer & ft, const nlohmann::json & j)
 {
-    auto require = [&](const char * k) { return requireField(j, "external_account", k); };
-    auto audience = require("audience");
-    auto subjectTokenType = require("subject_token_type");
-    auto tokenUrl = require("token_url");
-    if (!j.contains("credential_source"))
-        throw GcpAuthError("external_account credentials missing 'credential_source'");
+    constexpr std::string_view what = "external_account credentials";
+    auto audience = requireString(j, what, "audience");
+    auto subjectTokenType = requireString(j, what, "subject_token_type");
+    auto tokenUrl = requireString(j, what, "token_url");
+    auto source = gcp_detail::optionalField(j, what, "credential_source");
+    if (!source)
+        throw GcpAuthError("%s missing 'credential_source'", what);
 
-    auto subjectToken = retrieveSubjectToken(ft, j.at("credential_source"));
+    auto subjectToken = retrieveSubjectToken(ft, *source);
 
     /* With impersonation the federated token only needs cloud-platform; the
        desired storage scope is applied at the impersonation step. */
-    auto impersonationUrl = j.value("service_account_impersonation_url", std::string{});
+    auto impersonationUrl = optionalString(j, what, "service_account_impersonation_url").value_or("");
     auto sts = stsExchange(
         ft,
         tokenUrl,
@@ -418,14 +483,22 @@ GcpCredentials externalAccountCredentials(FileTransfer & ft, const nlohmann::jso
  */
 GcpCredentials impersonatedServiceAccountCredentials(FileTransfer & ft, const nlohmann::json & j)
 {
-    auto url = requireField(j, "impersonated_service_account", "service_account_impersonation_url");
-    auto source = j.find("source_credentials");
-    if (source == j.end() || !source->is_object())
-        throw GcpAuthError("impersonated_service_account credentials missing 'source_credentials'");
+    constexpr std::string_view what = "impersonated_service_account credentials";
+    auto url = requireString(j, what, "service_account_impersonation_url");
+    auto source = gcp_detail::optionalField(j, what, "source_credentials");
+    if (!source)
+        throw GcpAuthError("%s missing 'source_credentials'", what);
+
+    auto delegates = nlohmann::json::array();
+    if (auto d = gcp_detail::optionalField(j, what, "delegates")) {
+        if (!d->is_array())
+            throw GcpAuthError("%s field 'delegates' is not an array", what);
+        delegates = *d;
+    }
 
     /* The source token is only used to call the IAM credentials API,
        which needs the cloud-platform scope. */
-    auto sourceType = source->value("type", std::string{});
+    auto sourceType = optionalString(*source, "impersonated_service_account source credentials", "type").value_or("");
     GcpCredentials sourceCreds;
     if (sourceType == "authorized_user")
         sourceCreds = authorizedUserCredentials(ft, *source);
@@ -437,14 +510,12 @@ GcpCredentials impersonatedServiceAccountCredentials(FileTransfer & ft, const nl
             "(only 'authorized_user' and 'service_account' are supported)",
             sourceType);
 
-    auto delegates = j.value("delegates", nlohmann::json::array());
-    if (!delegates.is_array())
-        throw GcpAuthError("impersonated_service_account 'delegates' must be an array");
-
     return impersonate(ft, url, sourceCreds.accessToken, delegates);
 }
 
-std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::filesystem::path & path)
+} // anonymous namespace
+
+std::optional<GcpCredentials> gcp_detail::fileCredentials(FileTransfer & ft, const std::filesystem::path & path)
 {
     std::string content;
     try {
@@ -462,7 +533,7 @@ std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::file
         /* nlohmann's e.what() quotes an excerpt of the input, so we don't log it to avoid leaking credentials. */
         throw GcpAuthError("GCP credentials '%s' are not valid JSON", path.string());
     }
-    auto type = j.value("type", std::string{});
+    auto type = optionalString(j, fmt("GCP credentials '%s'", path.string()), "type").value_or("");
     if (type == "service_account")
         return serviceAccountCredentials(ft, j);
     if (type == "authorized_user")
@@ -473,6 +544,8 @@ std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::file
         return impersonatedServiceAccountCredentials(ft, j);
     throw GcpAuthError("GCP credentials '%s' have unsupported type '%s'", path.string(), type);
 }
+
+namespace {
 
 /* How long a negative result (no credentials available) is cached
  * before the ADC chain (including the metadata-server probe) is retried.
@@ -486,7 +559,7 @@ std::optional<GcpCredentials> resolveAdc()
     if (auto path = gcp_detail::findAdcFile()) {
         debug("using GCP credentials from '%s'", path->string());
         try {
-            return fileCredentials(*ft, *path);
+            return gcp_detail::fileCredentials(*ft, *path);
         } catch (FileTransferError & e) {
             throw GcpAuthError("failed to obtain GCP access token: %s", e.message());
         }
@@ -564,8 +637,6 @@ class GcpCredentialProviderImpl final : public GcpCredentialProvider,
              * but not once per request. Instead treat it as a negative result so it is cached like "no credentials".
              */
             warn("GCP authentication failed, proceeding without credentials: %s", e.message());
-        } catch (nlohmann::json::exception & e) {
-            warn("GCP authentication failed (malformed JSON field): %s", e.what());
         } catch (...) {
             ex = std::current_exception();
         }

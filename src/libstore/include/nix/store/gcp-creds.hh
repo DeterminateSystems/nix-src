@@ -70,7 +70,7 @@ public:
  *     impersonated-service-account JSON
  *  2. `$CLOUDSDK_CONFIG/application_default_credentials.json`, else
  * `~/.config/gcloud/application_default_credentials.json`
- *  3. GCE/GKE metadata server (`metadata.google.internal` or `$GCE_METADATA_HOST`)
+ *  3. GCE/GKE metadata server (`metadata.google.internal`, or `$GCE_METADATA_HOST` / `$GCE_METADATA_ROOT`)
  *
  * Tokens are cached and refreshed when close to expiry.
  */
@@ -105,6 +105,15 @@ ref<GcpCredentialProvider> makeGcpCredentialsProvider(std::function<std::optiona
 
 /** Locate the ADC JSON file from env vars / well-known path. */
 std::optional<std::filesystem::path> findAdcFile();
+
+/** The metadata server's host: `$GCE_METADATA_HOST`, `$GCE_METADATA_ROOT` or `metadata.google.internal`. */
+std::string metadataHost();
+
+/**
+ * Obtain a token using the ADC file at `path`. Throws GcpAuthError if
+ * the file is unreadable or malformed, or the token exchange fails.
+ */
+std::optional<GcpCredentials> fileCredentials(FileTransfer & ft, const std::filesystem::path & path);
 
 /**
  * Extract a workload-identity subject token from a `credential_source` payload
