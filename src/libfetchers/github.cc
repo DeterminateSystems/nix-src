@@ -313,7 +313,8 @@ struct GitArchiveInputScheme : InputScheme
 
         TarArchive archive{*source};
         auto tarballCache = settings.getTarballCache();
-        auto parseSink = tarballCache->getFileSystemObjectSink();
+        auto writerPool = tarballCache->getFileSinkBuilder();
+        auto parseSink = merkle::makeTarSink(*writerPool);
         auto lastModified = unpackTarfileToSink(archive, *parseSink);
         auto tree = parseSink->flush();
 

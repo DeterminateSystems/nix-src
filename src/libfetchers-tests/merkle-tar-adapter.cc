@@ -10,6 +10,10 @@
 #include <gtest/gtest.h>
 #include <rapidcheck/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 namespace nix {
 
 class MerkleTarAdapterTest : public ::testing::Test
@@ -848,6 +852,134 @@ RC_GTEST_FIXTURE_PROP(MerkleTarAdapterTest, last_wins_property, ())
     for (auto & [path, content] : expected) {
         RC_ASSERT(accessor->readFile(CanonPath(path)) == content);
     }
+}
+
+namespace {
+
+/**
+ * A store that writes nothing, to see how `merkle::makeTarSink()` uses the store it is given.
+ */
+struct MockFileSinkBuilder : merkle::FileSinkBuilder
+{
+    /**
+     * The number of regular file sinks that have been handed out and are not finalized yet.
+     */
+    std::atomic<size_t> unfinalized{0};
+
+    /**
+     * The largest value that `unfinalized` has had.
+     */
+    std::atomic<size_t> maxUnfinalized{0};
+
+    /**
+     * How long writing a file takes.
+     */
+    std::chrono::milliseconds delay{0};
+
+    struct RegularFileSink : merkle::RegularFileSinkWithFinalize
+    {
+        MockFileSinkBuilder & builder;
+        std::string contents;
+
+        RegularFileSink(MockFileSinkBuilder & builder)
+            : builder(builder)
+        {
+            auto n = ++builder.unfinalized;
+            auto max = builder.maxUnfinalized.load();
+            while (n > max && !builder.maxUnfinalized.compare_exchange_weak(max, n))
+                ;
+        }
+
+        void operator()(std::string_view data) override
+        {
+            contents += data;
+        }
+
+        Hash finalize() && override
+        {
+            std::this_thread::sleep_for(builder.delay);
+            builder.unfinalized--;
+            if (contents == "fail")
+                throw Error("the mock store failed to write a file");
+            return hashString(HashAlgorithm::SHA1, contents);
+        }
+    };
+
+    struct DirectorySink : merkle::DirectorySinkWithFinalize
+    {
+        std::string names;
+
+        void insertChild(std::string_view name, merkle::TreeEntry entry) override
+        {
+            names += name;
+            names += '\0';
+        }
+
+        Hash finalize() && override
+        {
+            return hashString(HashAlgorithm::SHA1, names);
+        }
+    };
+
+    std::unique_ptr<merkle::RegularFileSinkWithFinalize> makeRegularFileSink() override
+    {
+        return std::make_unique<RegularFileSink>(*this);
+    }
+
+    std::unique_ptr<merkle::DirectorySinkWithFinalize> makeDirectorySink() override
+    {
+        return std::make_unique<DirectorySink>();
+    }
+
+    merkle::TreeEntry makeSymlink(const std::string & target) override
+    {
+        return {.mode = merkle::Mode::Symlink, .hash = hashString(HashAlgorithm::SHA1, target)};
+    }
+
+    void flush() override {}
+};
+
+} // namespace
+
+/**
+ * A file that has been parsed but not written holds resources in the store (its contents, or an open temporary
+ * file), so `merkle::makeTarSink()` must not let an unbounded number of them wait for its worker threads.
+ */
+TEST(MerkleTarAdapterBackPressure, bounds_unfinalized_files)
+{
+    MockFileSinkBuilder builder;
+    builder.delay = std::chrono::milliseconds(1);
+
+    auto tarSink = merkle::makeTarSink(builder);
+
+    for (size_t n = 0; n < 1000; n++)
+        tarSink->createRegularFile(CanonPath(fmt("file-%d", n)), false, [&](Sink & sink) { sink("contents"); });
+
+    tarSink->flush();
+
+    ASSERT_EQ(builder.unfinalized, 0u);
+    /* 64 files waiting for a worker thread, plus the one being parsed. */
+    ASSERT_LE(builder.maxUnfinalized, 65u);
+}
+
+/**
+ * When the store fails to write a file in a worker thread, that error is reported, rather than the fact that the
+ * thread pool doesn't accept any more work.
+ */
+TEST(MerkleTarAdapterBackPressure, reports_the_error_of_a_worker)
+{
+    MockFileSinkBuilder builder;
+
+    auto tarSink = merkle::makeTarSink(builder);
+
+    EXPECT_THAT(
+        [&]() {
+            for (size_t n = 0; n < 10000; n++)
+                tarSink->createRegularFile(
+                    CanonPath(fmt("file-%d", n)), false, [&](Sink & sink) { sink(n == 10 ? "fail" : "contents"); });
+            tarSink->flush();
+        },
+        ::testing::ThrowsMessage<Error>(testing::HasSubstrIgnoreANSIMatcher("the mock store failed to write a file")));
 }
 
 } // namespace nix
