@@ -67,7 +67,7 @@ struct CmdConfigShow : Command, MixJSON
             // FIXME: use appropriate JSON types (bool, ints, etc).
             printJSON(globalConfig.toJSON());
         } else {
-            logger->cout("%s", globalConfig.toKeyValue());
+            logger->cout(trim(globalConfig.toKeyValue(), "\n"));
         }
     }
 };
