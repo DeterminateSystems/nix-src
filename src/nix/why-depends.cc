@@ -286,7 +286,7 @@ struct CmdWhyDepends : SourceExprCommand, MixOperateOnOptions
         RunPager pager;
         try {
             if (!precise) {
-                logger->cout("%s", store->printStorePath(graph.at(packagePath).path));
+                logger->cout(store->printStorePath(graph.at(packagePath).path));
             }
             printNode(graph.at(packagePath), "", "");
         } catch (BailOut &) {

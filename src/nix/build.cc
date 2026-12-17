@@ -152,7 +152,7 @@ struct CmdBuild : InstallablesCommand, MixOutLinkByDefault, MixDryRun, MixJSON, 
             Installable::build(getEvalStore(), store, Realise::Outputs, installables, repair ? bmRepair : buildMode);
 
         if (json)
-            logger->cout("%s", builtPathsWithResultToJSON(buildables, *store).dump());
+            logger->cout(builtPathsWithResultToJSON(buildables, *store).dump());
 
         auto builtPaths = toBuiltPaths(buildables);
 

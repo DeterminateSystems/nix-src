@@ -159,7 +159,7 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
         else if (json) {
             // FIXME: use printJSON
             auto j = printValueAsJSON(*state, true, *v, pos, context, false);
-            logger->cout("%s", state->devirtualize(outputPretty ? j.dump(2) : j.dump(), context));
+            logger->cout(state->devirtualize(outputPretty ? j.dump(2) : j.dump(), context));
         }
 
         else {

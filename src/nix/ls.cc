@@ -85,7 +85,7 @@ struct MixLs : virtual Args, MixJSON, MixLongListing
                 j = listNarDeep(*accessor, path);
             else
                 j = listNarShallow(*accessor, path);
-            logger->cout("%s", j.dump());
+            logger->cout(j.dump());
         } else
             listText(accessor, std::move(path));
     }

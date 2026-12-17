@@ -34,7 +34,7 @@ struct CmdAddDerivation : MixDryRun, StoreCommand
         auto drvPath =
             (dryRun || settings.readOnlyMode) ? computeStorePath(*store, drv) : store->writeDerivation(drv, NoRepair);
 
-        logger->cout("%s", store->printStorePath(drvPath));
+        logger->cout(store->printStorePath(drvPath));
     }
 };
 

@@ -720,7 +720,7 @@ void mainWrapped(int argc, char ** argv)
                 b["experimental-feature"] = info.experimentalFeature;
             builtinsJson[name] = std::move(b);
         }
-        logger->cout("%s", builtinsJson);
+        logger->cout(builtinsJson.dump());
         return;
     }
 
