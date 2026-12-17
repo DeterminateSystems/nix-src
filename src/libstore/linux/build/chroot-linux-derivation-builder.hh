@@ -44,6 +44,13 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
 
     gid_t sandboxGid() override;
 
+    /**
+     * The GID of the build users group inside the sandbox, if the
+     * builder is a supplementary member of it (see
+     * `UserLock::getBuildUsersGID()`).
+     */
+    std::optional<gid_t> sandboxBuildUsersGid();
+
     std::unique_ptr<UserLock> getBuildUser() override;
 
     void prepareUser() override;

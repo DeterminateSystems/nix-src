@@ -460,6 +460,16 @@ gid_t ChrootLinuxDerivationBuilder::sandboxGid()
                               : ChrootDerivationBuilder::sandboxGid();
 }
 
+std::optional<gid_t> ChrootLinuxDerivationBuilder::sandboxBuildUsersGid()
+{
+    auto hostGid = buildUser ? buildUser->getBuildUsersGID() : std::nullopt;
+    if (!hostGid)
+        return std::nullopt;
+    /* Use a GID outside of the range used by `uid-range` builds
+       (0-65535). */
+    return usingUserNamespace ? 65536 : *hostGid;
+}
+
 std::unique_ptr<UserLock> ChrootLinuxDerivationBuilder::getBuildUser()
 {
     return acquireUserLock(
@@ -584,6 +594,14 @@ void ChrootLinuxDerivationBuilder::startChild()
             throw SysError("opening cgroup %s", PathFmt(*cgroup));
     }
 
+    /* If the build has a private GID, make it a member of the build
+       users group, so that it can access files owned by that group
+       (e.g. in `extra-sandbox-paths`). */
+    std::vector<gid_t> supplementaryGids;
+    if (buildUser)
+        if (auto gid = buildUser->getBuildUsersGID())
+            supplementaryGids.push_back(*gid);
+
     Pid helper = startProcess([&]() {
         sendPid.readSide.close();
 
@@ -593,10 +611,12 @@ void ChrootLinuxDerivationBuilder::startChild()
         openSlave();
 
         try {
-            /* Drop additional groups here because we can't do it
-               after we've created the new user namespace. */
-            if (setgroups(0, 0) == -1) {
-                if (errno != EPERM)
+            /* Set the supplementary groups (i.e. drop all groups
+               other than the build users group) here because we
+               can't do it after we've created the new user
+               namespace. */
+            if (setgroups(supplementaryGids.size(), supplementaryGids.data()) == -1) {
+                if (errno != EPERM || !supplementaryGids.empty())
                     throw SysError("setgroups failed");
                 if (store->getLocalSettings().requireDropSupplementaryGroups)
                     throw Error(
@@ -672,7 +692,11 @@ void ChrootLinuxDerivationBuilder::startChild()
         if (!buildUser || buildUser->getUIDCount() == 1)
             writeFile(thisProcPath / "setgroups", "deny");
 
-        writeFile(thisProcPath / "gid_map", fmt("%d %d %d", sandboxGid(), hostGid, nrIds));
+        auto gidMap = fmt("%d %d %d\n", sandboxGid(), hostGid, nrIds);
+        if (auto gid = sandboxBuildUsersGid())
+            gidMap += fmt("%d %d 1\n", *gid, *buildUser->getBuildUsersGID());
+
+        writeFile(thisProcPath / "gid_map", gidMap);
     } else {
         debug("note: not using a user namespace");
         if (!buildUser)
@@ -691,12 +715,15 @@ void ChrootLinuxDerivationBuilder::startChild()
             sandboxGid(),
             store->getLocalSettings().sandboxBuildDir.get().native()));
 
-    writeFile(
-        chrootRootDir / "etc" / "group",
+    auto groups =
         fmt("root:x:0:\n"
-            "nixbld:!:%1%:\n"
+            "nixbld:!:%s:\n"
             "nogroup:x:65534:\n",
-            sandboxGid()));
+            sandboxGid());
+    if (auto gid = sandboxBuildUsersGid())
+        groups += fmt("build-users:!:%s:\n", *gid);
+
+    writeFile(chrootRootDir / "etc" / "group", groups);
 
     /* Save the mount- and user namespace of the child. We have to do this
      * *before* the child does a chroot. */
