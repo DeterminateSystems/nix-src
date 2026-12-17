@@ -126,8 +126,12 @@ struct TarAdapterImpl : merkle::TarAdapter
      *
      * Chunked so that the pointers we hand out stay put as more files
      * are added.
+     *
+     * The chunks are large because `ChunkedVector` allocates and zeroes
+     * its table of chunk pointers up front: with chunks of 1024 entries,
+     * that table took 32 MiB for every archive.
      */
-    static constexpr size_t chunkSize = 1024;
+    static constexpr size_t chunkSize = 64 * 1024;
     ChunkedVector<std::optional<Hash>, chunkSize, std::numeric_limits<uint32_t>::max() / chunkSize> results;
 
     /**
