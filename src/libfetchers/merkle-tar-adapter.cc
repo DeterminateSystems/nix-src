@@ -1,11 +1,13 @@
 #include "nix/fetchers/merkle-tar-adapter.hh"
 #include "nix/util/chunked-vector.hh"
+#include "nix/util/finally.hh"
 #include "nix/util/thread-pool.hh"
 #include "nix/util/strings.hh"
 #include "nix/util/canon-path.hh"
 #include "nix/util/util.hh"
 #include "nix/util/logging.hh"
 
+#include <atomic>
 #include <cassert>
 #include <map>
 #include <optional>
@@ -135,6 +137,24 @@ struct TarAdapterImpl : merkle::TarAdapter
     ChunkedVector<std::optional<Hash>, chunkSize, std::numeric_limits<uint32_t>::max() / chunkSize> results;
 
     /**
+     * The number of files that have been handed to `workers` and are
+     * not written yet.
+     */
+    std::atomic<size_t> inFlight{0};
+
+    /**
+     * How many files may wait for `workers` at the same time. Each one
+     * holds on to whatever the store keeps for an unfinished file, such
+     * as its contents in memory or an open temporary file, so this
+     * bounds those.
+     *
+     * A file's sink is only destroyed once its worker lets go of the
+     * work item, just after the file stops counting, so there can be
+     * one more of them per worker.
+     */
+    static constexpr size_t maxInFlight = 64;
+
+    /**
      * Writes the files as they are parsed, so that hashing them overlaps
      * with parsing the rest of the archive.
      *
@@ -251,7 +271,27 @@ struct TarAdapterImpl : merkle::TarAdapter
            and it lets go of whatever resources it holds for this file as
            soon as it is done. */
         auto & hash = results.add().first;
-        workers.enqueue([sink = std::move(sink), &hash]() { hash = std::move(*sink).finalize(); });
+
+        if (inFlight >= maxInFlight) {
+            /* The workers are not keeping up --- there may not even be
+               any, since a pool of one thread only does its work in
+               `process()`. Write the file ourselves rather than letting
+               unfinished files pile up. */
+            hash = std::move(*sink).finalize();
+        } else {
+            inFlight++;
+            try {
+                workers.enqueue([this, sink = std::move(sink), &hash]() {
+                    Finally done([&]() { inFlight--; });
+                    hash = std::move(*sink).finalize();
+                });
+            } catch (ThreadPoolShutDown &) {
+                /* A worker has failed, so the pool takes no more work.
+                   Report what went wrong there, rather than that. */
+                workers.process();
+                throw;
+            }
+        }
 
         addNode(path, File{.hash = &hash, .executable = isExecutable});
     }
