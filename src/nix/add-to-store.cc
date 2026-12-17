@@ -76,7 +76,7 @@ struct CmdAddToStore : MixDryRun, StoreCommand
                 return store->addToStoreSlow(*namePart, sourcePath, caMethod, hashAlgo, {}).path;
             }
         })();
-        logger->cout("%s", store->printStorePath(storePath));
+        logger->cout(store->printStorePath(storePath));
     }
 };
 

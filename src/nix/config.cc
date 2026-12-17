@@ -57,7 +57,7 @@ struct CmdConfigShow : Command, MixJSON
                 throw Error("could not find setting '%1%'", *name);
             } else {
                 const auto & value = setting->second.value;
-                logger->cout("%s", value);
+                logger->cout(value);
             }
 
             return;

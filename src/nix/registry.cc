@@ -228,7 +228,7 @@ struct CmdRegistryResolve : StoreCommand
         for (auto & url : urls) {
             auto ref = parseFlakeRef(url);
             auto resolved = ref.resolve(fetchSettings, *store);
-            logger->cout("%s", resolved.to_string());
+            logger->cout(resolved.to_string());
         }
     }
 };
