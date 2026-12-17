@@ -37,15 +37,16 @@ struct TarballCache
     virtual ref<SourceAccessor> getAccessor(const Hash & treeHash, std::string displayPrefix) = 0;
 
     /**
-     * Return a sink that imports a tarball into the cache. Calling
-     * `flush()` on the sink returns the root tree.
+     * Return a builder that writes files and directories into the
+     * cache. To import a tarball, use `merkle::makeTarSink()` on top
+     * of it.
      *
-     * Note that this implements the path-based `TarSink` interface
-     * directly, rather than going through `merkle::makeTarSink()` on
-     * top of a `merkle::FileSinkBuilder`. In particular, hard links
-     * are resolved at the end rather than as they are encountered.
+     * Every call returns a new builder, which is meant for a single
+     * import: it must outlive the sinks it hands out, and nothing
+     * written through it is guaranteed to be in the cache until its
+     * `flush()` has returned.
      */
-    virtual ref<merkle::TarAdapter> getFileSystemObjectSink() = 0;
+    virtual ref<merkle::FileSinkBuilder> getFileSinkBuilder() = 0;
 
     /**
      * Given a Git tree hash, compute the hash of its NAR

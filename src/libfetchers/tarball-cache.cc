@@ -5,13 +5,11 @@
 #include "nix/store/sqlite.hh"
 #include "nix/util/file-descriptor.hh"
 #include "nix/util/file-system.hh"
-#include "nix/util/finally.hh"
 #include "nix/util/git.hh"
 #include "nix/util/pool.hh"
 #include "nix/util/serialise.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/sync.hh"
-#include "nix/util/thread-pool.hh"
 #include "nix/util/users.hh"
 #include "nix/util/util.hh"
 
@@ -20,10 +18,10 @@
 
 #include <zstd.h>
 
-#include <atomic>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <mutex>
-#include <thread>
 
 #include <unistd.h>
 
@@ -265,6 +263,17 @@ struct Pending
 };
 
 /**
+ * A tree that is ready to be written to the database.
+ */
+struct PendingTree
+{
+    Hash oid;
+
+    /** The value of the `Trees.entries` column. */
+    std::string entries;
+};
+
+/**
  * Compress `contents` into a chunk of a blob.
  */
 PendingChunk makeChunk(const Hash & oid, uint64_t seq, std::string_view contents)
@@ -413,7 +422,7 @@ struct TarballCacheImpl : TarballCache, std::enable_shared_from_this<TarballCach
 
     ref<SourceAccessor> getAccessor(const Hash & treeHash, std::string displayPrefix) override;
 
-    ref<merkle::TarAdapter> getFileSystemObjectSink() override;
+    ref<merkle::FileSinkBuilder> getFileSinkBuilder() override;
 
     Hash treeHashToNarHash(const Settings & settings, const Hash & treeHash) override
     {
@@ -575,113 +584,44 @@ ref<SourceAccessor> TarballCacheImpl::getAccessor(const Hash & treeHash, std::st
     return accessor;
 }
 
-struct TarballCacheSink : merkle::TarAdapter
+/**
+ * Writes blobs and trees into the tarball cache. This only stores objects: building a tree from the entries of an
+ * archive is done by `merkle::makeTarSink()` on top of this.
+ */
+struct TarballCacheWriter : merkle::FileSinkBuilder
 {
     ref<TarballCacheImpl> cache;
-
-    unsigned int concurrency = std::min(std::thread::hardware_concurrency(), 10U);
-
-    ThreadPool workers{concurrency};
-
-    /**
-     * Enqueue a work item. If a worker has thrown an exception, the thread pool refuses new items; in that case,
-     * rethrow the worker's exception rather than the thread pool's.
-     */
-    void enqueue(ThreadPool::work_t work)
-    {
-        try {
-            workers.enqueue(std::move(work));
-        } catch (ThreadPoolShutDown &) {
-            workers.process();
-            throw;
-        }
-    }
-
-    /** Total file contents in flight. */
-    std::atomic<size_t> totalBufSize{0};
-
-    /** If the file contents in flight exceed this threshold, files are processed synchronously. */
-    static constexpr size_t maxBufSize = 64 * 1024 * 1024;
-
-    /** Number of files spilled to a temporary file that are waiting to be processed. */
-    std::atomic<size_t> spilledInFlight{0};
-
-    /**
-     * If more than this number of spilled files are in flight, files are processed synchronously. Each one holds
-     * an open file descriptor and space in the temporary directory until it's processed.
-     */
-    static constexpr size_t maxSpilledInFlight = 64;
 
     /** The amount of (compressed) blob data to write to the database in a single transaction. */
     static constexpr size_t maxBatchSize = 16 * 1024 * 1024;
 
-    struct Child;
-
-    /// A directory to be written as a tree.
-    struct Directory
-    {
-        std::map<std::string, Child> children;
-        std::optional<Hash> oid;
-
-        Child & lookup(const CanonPath & path)
-        {
-            assert(!path.isRoot());
-            auto parent = path.parent();
-            auto cur = this;
-            for (auto & name : *parent) {
-                auto i = cur->children.find(std::string(name));
-                if (i == cur->children.end())
-                    throw Error("path '%s' does not exist", path);
-                auto dir = std::get_if<Directory>(&i->second.file);
-                if (!dir)
-                    throw Error("path '%s' has a non-directory parent", path);
-                cur = dir;
-            }
-
-            auto i = cur->children.find(std::string(*path.baseName()));
-            if (i == cur->children.end())
-                throw Error("path '%s' does not exist", path);
-            return i->second;
-        }
-    };
-
-    size_t nextId = 0; // for Child.id
-
-    struct Child
-    {
-        git::Mode mode;
-        std::variant<Directory, Hash> file;
-
-        /// Sequential numbering of the file in the tarball. This is
-        /// used to make sure we only import the latest version of a
-        /// path.
-        size_t id{0};
-    };
-
-    struct State
-    {
-        Directory root;
-    };
-
-    Sync<State> _state;
-
-    /** Rows waiting to be written to the database. */
+    /** Chunks and blobs waiting to be written to the database. */
     Sync<Pending> _pending;
 
+    /**
+     * Trees waiting to be written to the database. They are written by `flush()`, after all the blobs, since the
+     * existence of a tree implies that all its children exist.
+     */
+    Sync<std::vector<PendingTree>> _pendingTrees;
+
     /** The blobs that have already been seen during this import. */
-    Sync<boost::unordered_flat_set<Hash>> _seen;
+    Sync<boost::unordered_flat_set<Hash>> _seenBlobs;
+
+    /** The trees that have already been seen during this import. */
+    Sync<boost::unordered_flat_set<Hash>> _seenTrees;
 
     /**
      * Connections used to check whether objects already exist. Each keeps a read transaction open for the duration
      * of the import, so that the per-object queries don't each have to start a transaction (which involves locking).
      * The transaction's snapshot doesn't include the objects written during this import, but those are tracked by
-     * `_seen`. Objects written by other processes in the meantime are simply written again (`insert or ignore`).
+     * `_seenBlobs` and `_seenTrees`. Objects written by other processes in the meantime are simply written again
+     * (`insert or ignore`).
      *
      * Note: an open read transaction keeps the WAL from being reset, so it grows for the duration of the import.
      */
     Pool<Connection> readPool;
 
-    TarballCacheSink(ref<TarballCacheImpl> cache)
+    TarballCacheWriter(ref<TarballCacheImpl> cache)
         : cache(cache)
         , readPool(std::numeric_limits<size_t>::max(), [cache]() {
             auto conn = make_ref<Connection>(cache->dbPath);
@@ -691,51 +631,29 @@ struct TarballCacheSink : merkle::TarAdapter
     {
     }
 
-    ~TarballCacheSink()
-    {
-        // Make sure the worker threads are destroyed before any state
-        // they're referring to.
-        workers.shutdown();
-    }
-
-    void addNode(State & state, const CanonPath & path, Child && child)
-    {
-        assert(!path.isRoot());
-        auto parent = path.parent();
-
-        /* The tree encoding stores name lengths in 16 bits. This also covers the parent directories created
-           implicitly below. */
-        for (auto & name : path)
-            if (name.size() > std::numeric_limits<uint16_t>::max())
-                throw Error("file name '%s' is too long for the tarball cache", path);
-
-        Directory * cur = &state.root;
-
-        for (auto & i : *parent) {
-            auto child = std::get_if<Directory>(
-                &cur->children.emplace(std::string(i), Child{git::Mode::Directory, {Directory()}}).first->second.file);
-            if (!child)
-                throw Error("path '%s' has a non-directory parent", path);
-            cur = child;
-        }
-
-        std::string name(*path.baseName());
-
-        if (auto prev = cur->children.find(name); prev == cur->children.end() || prev->second.id < child.id)
-            cur->children.insert_or_assign(name, std::move(child));
-    }
-
     /**
      * Return whether the blob `oid` still needs to be written, i.e. it's not in the cache and hasn't been queued
      * during this import.
      */
     bool needBlob(const Hash & oid)
     {
-        if (!_seen.lock()->insert(oid).second)
+        if (!_seenBlobs.lock()->insert(oid).second)
             return false;
 
         auto conn(readPool.get());
         return !conn->hasBlob.use().apply(oid.hash, oid.hashSize).next();
+    }
+
+    /**
+     * Like `needBlob()`, but for a tree.
+     */
+    bool needTree(const Hash & oid)
+    {
+        if (!_seenTrees.lock()->insert(oid).second)
+            return false;
+
+        auto conn(readPool.get());
+        return !conn->hasTree.use().apply(oid.hash, oid.hashSize).next();
     }
 
     /**
@@ -819,134 +737,125 @@ struct TarballCacheSink : merkle::TarAdapter
     }
 
     /**
-     * Asynchronously add a blob to the cache and register it as `path` in the tree.
+     * A regular file. The contents are buffered in memory up to `chunkSize` bytes. Beyond that, they're spilled to
+     * a temporary file. Either way, they're only processed by `finalize()`, since the Git hash of a blob starts with
+     * its size.
      */
-    void addBlobNode(const CanonPath & path, git::Mode mode, std::string contents_, size_t id)
+    struct RegularFileSink : merkle::RegularFileSinkWithFinalize
     {
-        auto contents = std::make_shared<std::string>(std::move(contents_));
+        TarballCacheWriter & writer;
 
-        totalBufSize += contents->size();
+        std::string contents;
 
-        auto work = [this, path, mode, contents, id]() {
-            Finally releaseBuf([&]() { totalBufSize -= contents->size(); });
-            auto oid = addBlob(*contents);
-            addNode(*_state.lock(), path, Child{mode, oid, id});
-        };
+        AutoCloseFD tempFd;
+        uint64_t size = 0;
 
-        /* To avoid unbounded memory usage, process the file synchronously if there is too much data in flight. */
-        if (totalBufSize > maxBufSize)
-            work();
-        else
-            enqueue(std::move(work));
-    }
-
-    void createRegularFile(const CanonPath & path, bool isExecutable, fun<void(Sink &)> func) override
-    {
-        checkInterrupt();
-
-        /* The contents are buffered in memory up to `chunkSize` bytes. Beyond that, they're spilled to a temporary
-           file, which is processed after the whole file has been received. */
-        struct CRF : Sink
+        RegularFileSink(TarballCacheWriter & writer)
+            : writer(writer)
         {
-            std::string contents;
-
-            AutoCloseFD tempFd;
-            uint64_t size = 0;
-
-            void operator()(std::string_view data) override
-            {
-                size += data.size();
-
-                if (!tempFd) {
-                    if (contents.size() + data.size() <= chunkSize) {
-                        contents.append(data);
-                        return;
-                    }
-
-                    /* An anonymous file is deleted automatically, even if the process is killed. */
-                    tempFd = createAnonymousTempFile();
-                    writeFull(tempFd.get(), contents);
-                    contents.clear();
-                    contents.shrink_to_fit();
-                }
-
-                writeFull(tempFd.get(), data);
-            }
-        };
-
-        auto crf = std::make_shared<CRF>();
-
-        func(*crf);
-
-        auto mode = isExecutable ? git::Mode::Executable : git::Mode::Regular;
-        auto id = nextId++;
-
-        if (!crf->tempFd) {
-            addBlobNode(path, mode, std::move(crf->contents), id);
-            return;
         }
 
-        auto work = [this, path, mode, crf, id]() {
-            Finally release([&]() { spilledInFlight--; });
-            auto oid = addBlobFromFile(crf->tempFd.get(), crf->size);
-            addNode(*_state.lock(), path, Child{mode, oid, id});
-        };
+        void operator()(std::string_view data) override
+        {
+            size += data.size();
 
-        /* Bound the number of open temporary files (see `maxSpilledInFlight`). */
-        if (++spilledInFlight > maxSpilledInFlight)
-            work();
-        else
-            enqueue(std::move(work));
-    }
+            if (!tempFd) {
+                if (contents.size() + data.size() <= chunkSize) {
+                    contents.append(data);
+                    return;
+                }
 
-    void createDirectory(const CanonPath & path) override
+                /* An anonymous file is deleted automatically, even if the process is killed. */
+                tempFd = createAnonymousTempFile();
+                writeFull(tempFd.get(), contents);
+                contents.clear();
+                contents.shrink_to_fit();
+            }
+
+            writeFull(tempFd.get(), data);
+        }
+
+        Hash finalize() && override
+        {
+            return tempFd ? writer.addBlobFromFile(tempFd.get(), size) : writer.addBlob(contents);
+        }
+    };
+
+    struct DirectorySink : merkle::DirectorySinkWithFinalize
     {
-        if (path.isRoot())
-            return;
-        auto state(_state.lock());
-        addNode(*state, path, {git::Mode::Directory, Directory()});
+        TarballCacheWriter & writer;
+
+        std::map<std::string, merkle::TreeEntry> children;
+
+        DirectorySink(TarballCacheWriter & writer)
+            : writer(writer)
+        {
+        }
+
+        void insertChild(std::string_view name, merkle::TreeEntry entry) override
+        {
+            /* The tree encoding stores name lengths in 16 bits. */
+            if (name.size() > std::numeric_limits<uint16_t>::max())
+                throw Error(
+                    "file name starting with '%s' is too long for the tarball cache (%d bytes)",
+                    name.substr(0, 64),
+                    name.size());
+
+            /* The tree encoding stores Git object IDs. */
+            assert(entry.hash.algo == HashAlgorithm::SHA1);
+
+            children.insert_or_assign(std::string(name), std::move(entry));
+        }
+
+        Hash finalize() && override
+        {
+            git::Tree tree;
+            for (auto & [name, entry] : children)
+                // `git::Tree` expects directory names to have a trailing slash.
+                tree.emplace(entry.mode == merkle::Mode::Directory ? name + "/" : name, entry);
+
+            HashSink hashSink(HashAlgorithm::SHA1);
+            git::dumpTree(tree, hashSink);
+            auto oid = hashSink.finish().hash;
+
+            if (!writer.needTree(oid))
+                return oid;
+
+            std::string entries;
+            for (auto & [name, entry] : children) {
+                appendLE<uint32_t>(entries, (uint32_t) entry.mode);
+                appendLE<uint16_t>(entries, (uint16_t) name.size());
+                entries += name;
+                entries.append((const char *) entry.hash.hash, entry.hash.hashSize);
+            }
+
+            writer._pendingTrees.lock()->push_back({.oid = oid, .entries = std::move(entries)});
+
+            return oid;
+        }
+    };
+
+    std::unique_ptr<merkle::RegularFileSinkWithFinalize> makeRegularFileSink() override
+    {
+        checkInterrupt();
+        return std::make_unique<RegularFileSink>(*this);
     }
 
-    void createSymlink(const CanonPath & path, const std::string & target) override
+    std::unique_ptr<merkle::DirectorySinkWithFinalize> makeDirectorySink() override
+    {
+        return std::make_unique<DirectorySink>(*this);
+    }
+
+    merkle::TreeEntry makeSymlink(const std::string & target) override
     {
         /* Symlink targets are not spilled to a temporary file, so they must fit in a single chunk. */
         if (target.size() > chunkSize)
-            throw Error("symlink target of '%s' is too long (%d bytes)", path, target.size());
-        addBlobNode(path, git::Mode::Symlink, target, 0);
+            throw Error("symlink target is too long for the tarball cache (%d bytes)", target.size());
+        return {.mode = merkle::Mode::Symlink, .hash = addBlob(target)};
     }
 
-    std::map<CanonPath, CanonPath> hardLinks;
-
-    void createHardlink(const CanonPath & path, const CanonPath & target) override
+    void flush() override
     {
-        hardLinks.insert_or_assign(path, target);
-    }
-
-    /**
-     * Compute the Git tree hashes of `dir` and its subdirectories.
-     */
-    static Hash hashTree(Directory & dir)
-    {
-        git::Tree tree;
-
-        for (auto & [name, child] : dir.children) {
-            if (auto subdir = std::get_if<Directory>(&child.file))
-                // `git::Tree` expects directory names to have a trailing slash.
-                tree.emplace(name + "/", git::TreeEntry{.mode = git::Mode::Directory, .hash = hashTree(*subdir)});
-            else
-                tree.emplace(name, git::TreeEntry{.mode = child.mode, .hash = std::get<Hash>(child.file)});
-        }
-
-        HashSink sink(HashAlgorithm::SHA1);
-        git::dumpTree(tree, sink);
-        dir.oid = sink.finish().hash;
-        return *dir.oid;
-    }
-
-    merkle::TreeEntry flush() override
-    {
-        workers.process();
-
         // Write the remaining chunks and blobs.
         {
             auto pending(_pending.lock());
@@ -954,87 +863,31 @@ struct TarballCacheSink : merkle::TarAdapter
             pending->clear();
         }
 
-        auto state(_state.lock());
-
-        /* Create hard links. */
-        for (auto & [path, target] : hardLinks) {
-            if (target.isRoot())
-                continue;
-            try {
-                auto child = state->root.lookup(target);
-                auto oid = std::get_if<Hash>(&child.file);
-                if (!oid)
-                    throw Error("cannot create a hard link to a directory");
-                addNode(*state, path, {child.mode, *oid});
-            } catch (Error & e) {
-                e.addTrace(nullptr, "while creating a hard link from '%s' to '%s'", path, target);
-                throw;
-            }
-        }
-
-        auto rootOid = hashTree(state->root);
-
-        /* Figure out which trees are not in the database yet. Note that if a tree is already in the database, then so
-           are all its children. */
-        std::vector<const Directory *> missing;
-        {
-            boost::unordered_flat_set<Hash> visited;
-            auto conn(readPool.get());
-
-            [&](this const auto & visit, const Directory & dir) -> void {
-                checkInterrupt();
-
-                auto & oid = dir.oid.value();
-                if (!visited.insert(oid).second)
-                    return;
-                if (conn->hasTree.use().apply(oid.hash, oid.hashSize).next())
-                    return;
-
-                for (auto & child : dir.children)
-                    if (auto subdir = std::get_if<Directory>(&child.second.file))
-                        visit(*subdir);
-
-                missing.push_back(&dir);
-            }(state->root);
-        }
-
         /* Close the read connections (discarding their transactions), so the WAL can be reset again. */
         readPool.clear();
 
-        /* Write the missing trees. This must be done after writing the blobs, since the existence of a tree implies
-           that all its children exist. */
-        if (!missing.empty()) {
+        /* Write the trees. This must be done after writing the blobs, since the existence of a tree implies that all
+           its children exist. For the same reason, they're written in a single transaction. */
+        auto trees = std::exchange(*_pendingTrees.lock(), {});
+        if (!trees.empty()) {
             std::lock_guard lock(cache->writeMutex);
             auto conn(cache->pool.get());
             retrySQLite<void>([&]() {
                 SQLiteTxn txn(conn->db);
-                for (auto dir : missing) {
-                    auto & oid = dir->oid.value();
-                    std::string entries;
-                    for (auto & [name, child] : dir->children) {
-                        auto subdir = std::get_if<Directory>(&child.file);
-                        auto & childOid = subdir ? subdir->oid.value() : std::get<Hash>(child.file);
-                        appendLE<uint32_t>(entries, (uint32_t) child.mode);
-                        appendLE<uint16_t>(entries, (uint16_t) name.size());
-                        entries += name;
-                        entries.append((const char *) childOid.hash, childOid.hashSize);
-                    }
+                for (auto & tree : trees)
                     conn->insertTree.use()
-                        .apply(oid.hash, oid.hashSize)
-                        .apply((const unsigned char *) entries.data(), entries.size())
+                        .apply(tree.oid.hash, tree.oid.hashSize)
+                        .apply((const unsigned char *) tree.entries.data(), tree.entries.size())
                         .exec();
-                }
                 txn.commit();
             });
         }
-
-        return merkle::TreeEntry{.mode = merkle::Mode::Directory, .hash = rootOid};
     }
 };
 
-ref<merkle::TarAdapter> TarballCacheImpl::getFileSystemObjectSink()
+ref<merkle::FileSinkBuilder> TarballCacheImpl::getFileSinkBuilder()
 {
-    return make_ref<TarballCacheSink>(ref<TarballCacheImpl>(shared_from_this()));
+    return make_ref<TarballCacheWriter>(ref<TarballCacheImpl>(shared_from_this()));
 }
 
 } // namespace
