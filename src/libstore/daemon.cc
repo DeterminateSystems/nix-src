@@ -615,9 +615,22 @@ static void performOp(
             dontCheckSigs = false;
 
         logger->startWork();
+        auto checkSigs = dontCheckSigs ? NoCheckSigs : CheckSigs;
+        Store::PathsSource batch;
         {
             FramedSource source(conn.from);
             auto expected = readNum<uint64_t>(source);
+
+            /* Keep the paths of a small request in memory and add them
+               with one call after the request is read, so that the
+               store can register them in one transaction. The client
+               reads log messages only between frames, so the store must
+               not log while the client sends. Add the paths of a large
+               request one at a time while they are read, to limit
+               memory use. */
+            bool inBatch = expected <= WorkerProto::addMultipleBatchPaths;
+            uint64_t batchBytes = 0;
+
             for (uint64_t i = 0; i < expected; ++i) {
                 auto info = WorkerProto::Serialise<ValidPathInfo>::read(
                     *store,
@@ -628,10 +641,30 @@ static void performOp(
                                        : WorkerProto::Version{.number = {.major = 1, .minor = 16}},
                     });
                 info.ultimate = false;
-                EnsureRead wrapper{source, info.narSize};
-                store->addToStore(info, wrapper, RepairFlag{repair}, dontCheckSigs ? NoCheckSigs : CheckSigs);
-                wrapper.finish();
+
+                if (inBatch && batchBytes + info.narSize > WorkerProto::addMultipleBatchBytes) {
+                    inBatch = false;
+                    for (auto & [batchInfo, batchSource] : batch)
+                        store->addToStore(batchInfo, *batchSource, RepairFlag{repair}, checkSigs);
+                    batch.clear();
+                }
+
+                if (!inBatch) {
+                    EnsureRead wrapper{source, info.narSize};
+                    store->addToStore(info, wrapper, RepairFlag{repair}, checkSigs);
+                    wrapper.finish();
+                    continue;
+                }
+
+                std::string nar(info.narSize, '\0');
+                source(nar.data(), nar.size());
+                batchBytes += nar.size();
+                batch.emplace_back(std::move(info), std::make_unique<StringSource>(std::move(nar)));
             }
+        }
+        if (!batch.empty()) {
+            Activity act(*logger, lvlDebug, actUnknown);
+            store->addMultipleToStore(std::move(batch), act, RepairFlag{repair}, checkSigs);
         }
         logger->stopWork();
         break;
@@ -1294,6 +1327,8 @@ void processConnection(
     } else {
         localVersion = WorkerProto::latest;
     }
+    if (recursive != RecursiveFlag::RecursiveSubmitted && store->acceptsZeroNarHash())
+        localVersion.features.insert(std::string{WorkerProto::featureZeroNarHash});
     if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
         localVersion.features.erase(std::string(WorkerProto::featureProvenance));
 

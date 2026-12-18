@@ -202,8 +202,12 @@ public:
 
     /**
      * Force creation of the .drv file in the Nix store.
+     *
+     * If `wait` is false, the .drv file can still be in the write
+     * queue when this returns. Call `EvalState::waitForAllPaths()`
+     * before something reads it.
      */
-    StorePath forceDerivation();
+    StorePath forceDerivation(bool wait = true);
 };
 
 } // namespace nix::eval_cache

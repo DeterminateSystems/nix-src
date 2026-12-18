@@ -1169,6 +1169,13 @@ bool LocalStore::realisationIsUntrusted(const Realisation & realisation)
     return config->requireSigs && !realisation.checkSignatures(realisation.id, getPublicKeys());
 }
 
+/* Whether the client sent a zero NAR hash for a content-addressed path,
+   see `WorkerProto::featureZeroNarHash`. */
+static bool hasZeroNarHash(const ValidPathInfo & info)
+{
+    return info.ca && info.narHash == Hash(HashAlgorithm::SHA256);
+}
+
 /* Check whether `path` exists and is owned by the current user. This is
    used to decide whether to trust a previously-unpacked store path and
    its `.unpacked` marker. Otherwise, if sandboxing is disabled, a build
@@ -1215,7 +1222,7 @@ static void moveTempPathIntoStore(
     }
 }
 
-void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair)
+void LocalStore::doAddToStore(ValidPathInfo & info, Source & source, RepairFlag repair)
 {
     const LocalSettings & localSettings = config->getLocalSettings();
 
@@ -1251,7 +1258,10 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
             info.narSize,
             hashResult.numBytesDigested);
 
-    if (hashResult.hash != info.narHash)
+    /* The content address check below verifies the contents. */
+    if (hasZeroNarHash(info))
+        info.narHash = hashResult.hash;
+    else if (hashResult.hash != info.narHash)
         throw HashMismatchError(
             "hash mismatch importing path '%s';\n  specified: %s\n  got:       %s",
             printStorePath(info.path),
@@ -1340,9 +1350,10 @@ void LocalStore::addToStore(const ValidPathInfo & info, Source & source, RepairF
             /* The path may have been created by another process in the meantime, so check again. */
             if (repair || !isValidPathUncached(info.path)) {
 
-                doAddToStore(info, source, repair);
+                auto infoWithHash = info;
+                doAddToStore(infoWithHash, source, repair);
 
-                registerValidPath(info);
+                registerValidPath(infoWithHash);
             } else
                 // We may have a negative cache entry for this path, so get rid of it.
                 invalidatePathInfoCacheFor(info.path);
@@ -1471,7 +1482,8 @@ void LocalStore::addMultipleToStore(
             auto realPath = toRealPath(info.path);
             auto unpackedMarker = unpackedMarkerFor(realPath);
 
-            if (!repair && existsAndIsOwnedBySelf(unpackedMarker) && existsAndIsOwnedBySelf(realPath)) {
+            if (!repair && !hasZeroNarHash(info) && existsAndIsOwnedBySelf(unpackedMarker)
+                && existsAndIsOwnedBySelf(realPath)) {
                 notice("reusing previously unpacked path at '%s'", printStorePath(info.path));
                 act.setExpected(actCopyPath, bytesExpected -= info.narSize);
             } else {

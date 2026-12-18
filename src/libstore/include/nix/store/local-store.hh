@@ -304,6 +304,11 @@ public:
     void
     addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
+    bool acceptsZeroNarHash() override
+    {
+        return true;
+    }
+
     StorePath addToStoreFromDump(
         Source & dump,
         std::string_view name,
@@ -336,14 +341,15 @@ private:
      * Restore the contents of `info` from `source` (a NAR) into the
      * store, verifying the NAR hash/size and (if applicable) the
      * content address, then canonicalise, optimise and optionally fsync
-     * the path.
+     * the path. If `info` has a zero NAR hash and a content address, set
+     * the NAR hash of `info` to the hash of the NAR.
      *
      * This does *not* acquire a lock on the path or register it as
      * valid: the caller must already hold the path lock and is
      * responsible for registering the path afterwards. Shared by
      * `addToStore()` and `addMultipleToStore()`.
      */
-    void doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair);
+    void doAddToStore(ValidPathInfo & info, Source & source, RepairFlag repair);
 
     /**
      * The path of the marker file (`<realPath>.unpacked`) used to record
