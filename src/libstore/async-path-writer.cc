@@ -3,6 +3,7 @@
 #include "nix/util/archive.hh"
 #include "nix/util/provenance.hh"
 
+#include <atomic>
 #include <thread>
 #include <future>
 
@@ -38,6 +39,18 @@ struct AsyncPathWriterImpl : AsyncPathWriter
     };
 
     Sync<State> state_;
+
+    /* The number of queued items that are not written yet. The wait
+       functions read it without the mutex, because the C API calls
+       `waitForAllPaths()` on each value force. */
+    std::atomic<uint64_t> pending{0};
+
+    /* True while `state_->error` holds an error. */
+    std::atomic<bool> hasError{false};
+
+    /* True after a write failed one time. It does not reset, because a
+       future for a failed path rethrows its error on each `get()`. */
+    std::atomic<bool> anyFailed{false};
 
     std::thread workerThread;
 
@@ -80,6 +93,13 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                     state->written = batchEnd;
                     if (error && !state->error)
                         state->error = error;
+                    /* Set the error flags first, so that a thread that
+                       sees `pending` at zero also sees them. */
+                    if (error) {
+                        hasError.store(true, std::memory_order_release);
+                        anyFailed.store(true, std::memory_order_release);
+                    }
+                    pending.fetch_sub(items.size(), std::memory_order_release);
                 }
                 writtenCV.notify_all();
             }
@@ -136,6 +156,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 .promise = std::move(promise),
             });
         state->queued++;
+        pending.fetch_add(1, std::memory_order_release);
         wakeupCV.notify_all();
 
         return storePath;
@@ -143,6 +164,9 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
     void waitForPath(const StorePath & path) override
     {
+        if (pending.load(std::memory_order_acquire) == 0 && !anyFailed.load(std::memory_order_acquire))
+            return;
+
         auto future = ({
             auto state = state_.lock();
             auto i = state->futures.find(path);
@@ -155,14 +179,19 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
     void waitForAllPaths() override
     {
+        if (pending.load(std::memory_order_acquire) == 0 && !hasError.load(std::memory_order_acquire))
+            return;
+
         /* Wait for the items queued before this call, but not for
            items queued concurrently by other threads, so that we
            can't be starved. */
         auto state(state_.lock());
         auto target = state->queued;
         state.wait(writtenCV, [&] { return state->written >= target; });
-        if (auto error = std::exchange(state->error, nullptr))
+        if (auto error = std::exchange(state->error, nullptr)) {
+            hasError.store(false, std::memory_order_release);
             std::rethrow_exception(error);
+        }
     }
 
     void writePaths(const std::vector<Item> & items)
