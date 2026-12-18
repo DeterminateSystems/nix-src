@@ -57,6 +57,7 @@ mkMesonExecutable (finalAttrs: {
   ]
   ++ lib.optionals withUnitTests [
     sqlite
+    openssl
     rapidcheck
     gtest
     nix-store-c

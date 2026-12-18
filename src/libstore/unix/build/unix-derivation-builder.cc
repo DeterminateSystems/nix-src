@@ -74,6 +74,11 @@
 #  include "nix/util/url.hh"
 #endif
 
+#if NIX_WITH_GCS_AUTH
+#  include "nix/store/gcp-creds.hh"
+#  include "nix/util/url.hh"
+#endif
+
 namespace nix {
 
 void preserveDeathSignal(fun<void()> setCredentials)
@@ -594,11 +599,37 @@ std::optional<AwsCredentials> UnixDerivationBuilderImpl::preResolveAwsCredential
 }
 #endif
 
+#if NIX_WITH_GCS_AUTH
+std::optional<std::string> UnixDerivationBuilderImpl::preResolveGcpAccessToken()
+{
+    if (drv.isBuiltin() && drv.builder == "builtin:fetchurl") {
+        auto url = drv.env.find("url");
+        if (url != drv.env.end()) {
+            try {
+                if (parseURL(url->second).scheme == "gs") {
+                    debug("Pre-resolving GCP access token for gs:// URL in builtin:fetchurl");
+                    if (auto token = makeGcpCredentialsProvider()->getToken()) {
+                        debug("Successfully pre-resolved GCP access token in parent process");
+                        return token;
+                    }
+                }
+            } catch (const std::exception & e) {
+                debug("Error pre-resolving GCP access token: %s", e.what());
+            }
+        }
+    }
+    return std::nullopt;
+}
+#endif
+
 void UnixDerivationBuilderImpl::startChild()
 {
     RunChildArgs args{
 #if NIX_WITH_AWS_AUTH
         .awsCredentials = preResolveAwsCredentials(),
+#endif
+#if NIX_WITH_GCS_AUTH
+        .gcpAccessToken = preResolveGcpAccessToken(),
 #endif
     };
 
@@ -922,6 +953,9 @@ void UnixDerivationBuilderImpl::runChild(RunChildArgs args)
             .tmpDirInSandbox = tmpDirInSandbox(),
 #if NIX_WITH_AWS_AUTH
             .awsCredentials = args.awsCredentials,
+#endif
+#if NIX_WITH_GCS_AUTH
+            .gcpAccessToken = args.gcpAccessToken,
 #endif
         };
 
