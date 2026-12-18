@@ -232,6 +232,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
            call, see `WorkerProto::addMultipleBatchBytes`. Items are in
            the order they were queued, so references come before the
            paths that use them. */
+        bool zeroNarHash = store->acceptsZeroNarHash();
         Store::PathsSource sources;
         uint64_t sourcesBytes = 0;
         RepairFlag repair = NoRepair;
@@ -260,7 +261,11 @@ struct AsyncPathWriterImpl : AsyncPathWriter
             if (item.repair)
                 repair = item.repair;
 
-            ValidPathInfo info{item.storePath, UnkeyedValidPathInfo(*store, hashString(HashAlgorithm::SHA256, nar.s))};
+            /* With a zero NAR hash, the store computes the NAR hash. */
+            ValidPathInfo info{
+                item.storePath,
+                UnkeyedValidPathInfo(
+                    *store, zeroNarHash ? Hash(HashAlgorithm::SHA256) : hashString(HashAlgorithm::SHA256, nar.s))};
             info.narSize = nar.s.size();
             info.references = item.references;
             info.ca = ContentAddress{

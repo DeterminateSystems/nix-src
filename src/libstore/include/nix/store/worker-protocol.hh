@@ -182,6 +182,14 @@ struct WorkerProto
     static constexpr std::string_view featureStringlyResults = "stringly-results";
 
     /**
+     * Feature for sending a zero NAR hash for a content-addressed path
+     * in `AddToStoreNar` and `AddMultipleToStore`. The daemon then
+     * computes the NAR hash. It sends this feature only if its store
+     * accepts a zero NAR hash, see `Store::acceptsZeroNarHash()`.
+     */
+    static constexpr std::string_view featureZeroNarHash = "zero-nar-hash";
+
+    /**
      * The daemon adds the paths of an `AddMultipleToStore` request with
      * one `Store::addMultipleToStore()` call if the request has at most
      * this many paths and bytes of NAR data. Otherwise it adds the paths

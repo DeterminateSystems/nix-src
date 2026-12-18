@@ -102,6 +102,7 @@ void RemoteStore::initConnection(Connection & conn)
             localVersion.features.insert(std::string{WorkerProto::featureDisableSetOptions});
             localVersion.features.insert(std::string{WorkerProto::featureAddToStoreScanning});
             localVersion.features.insert(std::string{WorkerProto::featureSubmitOutput});
+            localVersion.features.insert(std::string{WorkerProto::featureZeroNarHash});
             if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
                 localVersion.features.erase(std::string(WorkerProto::featureProvenance));
 
@@ -617,6 +618,11 @@ void RemoteStore::addMultipleToStore(
         /* We may have a negative cache entry for this path, so get rid of it. */
         invalidatePathInfoCacheFor(path);
     }
+}
+
+bool RemoteStore::acceptsZeroNarHash()
+{
+    return getConnection()->protoVersion.features.contains(WorkerProto::featureZeroNarHash);
 }
 
 void RemoteStore::registerDrvOutputUnchecked(const Realisation & info)

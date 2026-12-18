@@ -1327,6 +1327,8 @@ void processConnection(
     } else {
         localVersion = WorkerProto::latest;
     }
+    if (recursive != RecursiveFlag::RecursiveSubmitted && store->acceptsZeroNarHash())
+        localVersion.features.insert(std::string{WorkerProto::featureZeroNarHash});
     if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
         localVersion.features.erase(std::string(WorkerProto::featureProvenance));
 

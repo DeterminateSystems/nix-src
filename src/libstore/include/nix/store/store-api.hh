@@ -718,6 +718,16 @@ public:
         PathsSource && pathsToCopy, Activity & act, RepairFlag repair = NoRepair, CheckSigsFlag checkSigs = CheckSigs);
 
     /**
+     * Whether `addToStore()` and `addMultipleToStore()` accept a zero
+     * NAR hash for a content-addressed path. The store then computes
+     * the NAR hash.
+     */
+    virtual bool acceptsZeroNarHash()
+    {
+        return false;
+    }
+
+    /**
      * Copy the contents of a path to the store and register the
      * validity the resulting path.
      *
