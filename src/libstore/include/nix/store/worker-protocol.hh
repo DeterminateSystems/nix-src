@@ -182,6 +182,15 @@ struct WorkerProto
     static constexpr std::string_view featureStringlyResults = "stringly-results";
 
     /**
+     * The daemon adds the paths of an `AddMultipleToStore` request with
+     * one `Store::addMultipleToStore()` call if the request has at most
+     * this many paths and bytes of NAR data. Otherwise it adds the paths
+     * one at a time while it reads them.
+     */
+    static constexpr size_t addMultipleBatchPaths = 4096;
+    static constexpr uint64_t addMultipleBatchBytes = 64 * 1024 * 1024;
+
+    /**
      * A unidirectional read connection, to be used by the read half of the
      * canonical serializers below.
      */
