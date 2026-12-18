@@ -52,7 +52,15 @@ Smaller NARs, unknown sizes and downloads with a configured `download-speed` lim
 This setting applies to binary cache reads, not standalone `gs://` fetches.
 
 Uploads still require `multipart-upload=true` and a file larger than `multipart-threshold`.
-Nix buffers at most one chunk per in-flight part and reduces concurrency to fit 256 MiB of part data per upload, always allowing at least one part.
+Nix computes the MD5 checksum of each part and sends it with that part's PUT request.
+With parallel uploads, Nix can prepare the next part while earlier parts are in flight.
+
+The `multipart-upload-buffer-limit` setting controls how many bytes of part data Nix buffers per upload.
+The default is 256 MiB (268435456 bytes). Nix rounds down to a whole number of parts, always allowing at least one part even if it exceeds the limit.
+For example, with 32 MiB parts the default allows eight requests at once.
+To allow sixteen, set `transfer-concurrency=16` and `multipart-upload-buffer-limit=536870912`.
+Other memory used by Nix and simultaneous uploads is additional.
+
 Each parallel transfer uses separate HTTP/1.1 connections within the existing `http-connections` limit.
 Consider the extra requests and memory use if several store paths transfer at once.
 

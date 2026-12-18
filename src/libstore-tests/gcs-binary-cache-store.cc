@@ -29,6 +29,22 @@ TEST(GCSBinaryCacheStore, transferConcurrency)
     EXPECT_THROW((GCSBinaryCacheStoreConfig{"my-bucket", {{"transfer-concurrency", "17"}}}), UsageError);
 }
 
+TEST(GCSBinaryCacheStore, multipartBufferLimit)
+{
+    constexpr uint64_t MiB = 1024 * 1024;
+    GCSBinaryCacheStoreConfig defaults{"my-bucket", {{"transfer-concurrency", "16"}}};
+    EXPECT_EQ(defaults.multipartConcurrency(32 * MiB), 8u);
+    EXPECT_EQ(defaults.multipartConcurrency(33 * MiB), 7u);
+    EXPECT_EQ(defaults.multipartConcurrency(512 * MiB), 1u);
+
+    GCSBinaryCacheStoreConfig larger{
+        "my-bucket", {{"transfer-concurrency", "16"}, {"multipart-upload-buffer-limit", "536870912"}}};
+    EXPECT_EQ(larger.multipartConcurrency(32 * MiB), 16u);
+    EXPECT_EQ(larger.multipartConcurrency(16 * MiB), 16u);
+    EXPECT_TRUE(larger.cacheUri.query.empty());
+    EXPECT_THROW((GCSBinaryCacheStoreConfig{"my-bucket", {{"multipart-upload-buffer-limit", "0"}}}), UsageError);
+}
+
 TEST(GCSBinaryCacheStore, rejectsTooSmallChunkSize)
 {
     EXPECT_THROW(

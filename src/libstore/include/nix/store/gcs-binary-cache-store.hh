@@ -27,8 +27,20 @@ struct GCSBinaryCacheStoreConfig : S3CompatBinaryCacheStoreConfig
           The default of 1 keeps ordinary streaming downloads and sequential uploads.
           Higher values use separate HTTP/1.1 connections and buffer up to 16 MiB per
           download request or one multipart chunk per upload request. Uploads also
-          require `multipart-upload=true`.
+          require `multipart-upload=true` and respect `multipart-upload-buffer-limit`.
         )"};
+
+    Setting<uint64_t> multipartUploadBufferLimit{
+        this,
+        256 * 1024 * 1024,
+        "multipart-upload-buffer-limit",
+        R"(
+          Maximum bytes of part data buffered for one multipart upload (default 256 MiB).
+          Nix reduces concurrency to fit whole parts, always allowing at least one part.
+          This excludes other process memory and does not affect downloads.
+        )"};
+
+    size_t multipartConcurrency(uint64_t partSize) const override;
 
     Setting<std::string> userProject{
         this,

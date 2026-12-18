@@ -278,6 +278,7 @@ in
           **{
               "compression": "none",
               "transfer-concurrency": "2",
+              "multipart-upload-buffer-limit": str(10 * 1024 * 1024),
               "multipart-upload": "true",
               "multipart-threshold": str(5 * 1024 * 1024),
           }

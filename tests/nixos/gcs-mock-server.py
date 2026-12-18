@@ -7,6 +7,7 @@ authorized_user ADC flow can be tested end-to-end without faking signatures.
 
 import argparse
 import base64
+import hashlib
 import json
 import sys
 import threading
@@ -276,6 +277,9 @@ def make_handler(args):
                 return self._send(401)
             body = self._body()
             if "partNumber" in q and "uploadId" in q:
+                digest = hashlib.md5(body, usedforsecurity=False).digest()
+                if self.headers.get("Content-MD5") != base64.b64encode(digest).decode():
+                    return self._send(400, b"BadDigest")
                 if bucket == "broken-parts":
                     # A non-transient failure, so that the upload is aborted right away.
                     return self._send(400)
@@ -303,6 +307,8 @@ def make_handler(args):
                 return self._send(401)
             body = self._body()
             if "uploads" in q:
+                if "Content-MD5" in self.headers:
+                    return self._send(400, b"Unexpected checksum on multipart initiation")
                 uid = uuid.uuid4().hex
                 with LOCK:
                     UPLOADS[uid] = {"bucket": bucket, "key": key, "parts": {}}

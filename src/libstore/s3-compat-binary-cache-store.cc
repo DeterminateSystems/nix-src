@@ -1,6 +1,7 @@
 #include "nix/store/s3-compat-binary-cache-store.hh"
 #include "nix/util/compression.hh"
 #include "nix/util/serialise.hh"
+#include "nix/util/thread-pool.hh"
 #include "nix/util/util.hh"
 
 #include <algorithm>
@@ -88,11 +89,19 @@ struct S3CompatBinaryCacheStore::MultipartSink : Sink
     struct Part
     {
         StringSource payload;
+        std::future<void> prepared;
         std::future<FileTransferResult> result;
+
+        explicit Part(std::string chunk)
+            : payload(std::move(chunk))
+        {
+        }
     };
 
     std::deque<Part> pending;
     size_t concurrency;
+    uint64_t remaining;
+    std::optional<ThreadPool> checksums;
 
     /**
      * Whether the upload was completed. If not, the destructor aborts
@@ -123,7 +132,10 @@ void S3CompatBinaryCacheStore::upsertFile(
         Headers uploadHeaders = headers.value_or(Headers());
         addUploadHeaders(uploadHeaders);
 
-        {
+        /* GCS checks Content-MD5 on the PUT carrying each part. Its
+           multipart initiation request has an empty body. */
+        bool multipart = s3CompatConfig->multipartUpload && size > s3CompatConfig->multipartThreshold;
+        if (!multipart || !checksumUploadParts()) {
             HashSink hashSink(HashAlgorithm::MD5);
             src.drainInto(hashSink);
             auto [hash, gotLength] = hashSink.finish();
@@ -136,7 +148,7 @@ void S3CompatBinaryCacheStore::upsertFile(
             src.restart(); /* Seek to the beginning. */
         }
 
-        if (s3CompatConfig->multipartUpload && size > s3CompatConfig->multipartThreshold) {
+        if (multipart) {
             uploadMultipart(path, src, size, mimeType, std::move(uploadHeaders));
         } else {
             upload(path, src, size, mimeType, std::move(uploadHeaders));
@@ -199,6 +211,7 @@ S3CompatBinaryCacheStore::MultipartSink::MultipartSink(
     std::optional<Headers> headers)
     : store(store)
     , path(path)
+    , remaining(sizeHint)
 {
     // Calculate chunk size and estimated parts
     chunkSize = store.s3CompatConfig->multipartChunkSize;
@@ -232,15 +245,20 @@ S3CompatBinaryCacheStore::MultipartSink::MultipartSink(
         estimatedParts = S3_MAX_PART_COUNT;
     }
 
-    /* Don't multiply the memory cost of unusually large parts. */
-    constexpr size_t budget = 256 * 1024 * 1024;
-    concurrency = std::clamp<size_t>(budget / chunkSize, 1, store.multipartConcurrency());
+    concurrency = store.s3CompatConfig->multipartConcurrency(chunkSize);
+    /* ThreadPool counts the calling thread. Leave the caller free to
+       read the source and use at most three workers for checksums. */
+    if (concurrency > 1 && store.checksumUploadParts())
+        checksums.emplace(std::min<size_t>(concurrency + 1, 4));
     partEtags.reserve(estimatedParts);
     uploadId = store.createMultipartUpload(path, mimeType, std::move(headers));
 }
 
 void S3CompatBinaryCacheStore::MultipartSink::operator()(std::string_view data)
 {
+    if (data.size() > remaining)
+        throw Error("unexpected size for upload '%s': more data than expected", path);
+    remaining -= data.size();
     while (!data.empty()) {
         if (buffer.empty())
             buffer.reserve(chunkSize);
@@ -254,6 +272,8 @@ void S3CompatBinaryCacheStore::MultipartSink::operator()(std::string_view data)
 
 void S3CompatBinaryCacheStore::MultipartSink::finish()
 {
+    if (remaining)
+        throw Error("unexpected size for upload '%s': missing %d bytes", path, remaining);
     if (!buffer.empty()) {
         uploadChunk(std::move(buffer));
     }
@@ -275,6 +295,10 @@ void S3CompatBinaryCacheStore::MultipartSink::finish()
 S3CompatBinaryCacheStore::MultipartSink::~MultipartSink()
 {
     if (!completed) {
+        /* Stop workers before inspecting their futures. No new PUT may
+           be submitted after we start draining the outstanding ones. */
+        if (checksums)
+            checksums->shutdown();
         for (auto & part : pending)
             if (part.result.valid())
                 part.result.wait();
@@ -297,9 +321,21 @@ void S3CompatBinaryCacheStore::MultipartSink::uploadChunk(std::string chunk)
     req.uri = VerbatimURL(url);
     req.forceHttp11 = concurrency > 1;
     req.mimeType = "application/octet-stream";
-    auto & part = pending.emplace_back(StringSource{std::move(chunk)}, std::future<FileTransferResult>{});
+    auto & part = pending.emplace_back(std::move(chunk));
     req.data = {part.payload};
-    part.result = store.fileTransfer->enqueueFileTransfer(req);
+    auto send = [this, &part, req = std::move(req)]() mutable {
+        if (store.checksumUploadParts()) {
+            auto md5 = hashString(HashAlgorithm::MD5, part.payload.s);
+            req.headers.emplace_back("Content-MD5", md5.to_string(HashFormat::Base64, /*includeAlgo=*/false));
+        }
+        part.result = store.fileTransfer->enqueueFileTransfer(req);
+    };
+    if (checksums) {
+        std::packaged_task<void()> prepare(std::move(send));
+        part.prepared = prepare.get_future();
+        checksums->enqueue(std::move(prepare));
+    } else
+        send();
     if (pending.size() == concurrency)
         finishPart();
 }
@@ -308,6 +344,8 @@ void S3CompatBinaryCacheStore::MultipartSink::finishPart()
 {
     const auto partNumber = partEtags.size() + 1;
     try {
+        if (pending.front().prepared.valid())
+            pending.front().prepared.get();
         auto result = pending.front().result.get();
         pending.pop_front();
         if (result.etag.empty())

@@ -4,6 +4,7 @@
 #include "nix/store/nar-info.hh"
 #include "nix/store/store-registration.hh"
 
+#include <algorithm>
 #include <cassert>
 #include <deque>
 
@@ -61,9 +62,9 @@ protected:
             headers.emplace_back("x-goog-storage-class", *storageClass);
     }
 
-    size_t multipartConcurrency() const override
+    bool checksumUploadParts() const override
     {
-        return gcsConfig->transferConcurrency;
+        return true;
     }
 
     void getNar(const NarInfo & info, Sink & sink) override
@@ -159,6 +160,13 @@ GCSBinaryCacheStoreConfig::GCSBinaryCacheStoreConfig(ParsedURL cacheUri_, const 
     validateMultipartSettings();
     if (transferConcurrency < 1 || transferConcurrency > 16)
         throw UsageError("transfer-concurrency must be between 1 and 16");
+    if (!multipartUploadBufferLimit.get())
+        throw UsageError("multipart-upload-buffer-limit must be positive");
+}
+
+size_t GCSBinaryCacheStoreConfig::multipartConcurrency(uint64_t partSize) const
+{
+    return std::clamp<uint64_t>(multipartUploadBufferLimit.get() / partSize, 1, transferConcurrency.get());
 }
 
 GCSBinaryCacheStoreConfig::GCSBinaryCacheStoreConfig(std::string_view bucketName, const Params & params)

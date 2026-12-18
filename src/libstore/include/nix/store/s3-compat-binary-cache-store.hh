@@ -57,6 +57,12 @@ public:
           Default is 100 MiB. Only takes effect when multipart-upload is enabled.
         )"};
 
+    /** Called after adjusting the part size to satisfy the part count limit. */
+    virtual size_t multipartConcurrency(uint64_t partSize) const
+    {
+        return 1;
+    }
+
 protected:
     /** Validate multipart settings against the protocol limits. */
     void validateMultipartSettings() const;
@@ -110,9 +116,9 @@ protected:
     /** Per-upload extra headers (e.g. `x-amz-storage-class`). */
     virtual void addUploadHeaders(Headers & headers) const {}
 
-    virtual size_t multipartConcurrency() const
+    virtual bool checksumUploadParts() const
     {
-        return 1;
+        return false;
     }
 
 private:
