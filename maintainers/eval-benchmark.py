@@ -89,7 +89,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tags", metavar="TAG", nargs="+", help="Nix release tag or revision of the Nix repo in the current directory")
     parser.add_argument("-o", "--output", type=Path, default=Path("eval-benchmark.csv"), help="CSV file to append to")
-    parser.add_argument("-n", "--runs", type=int, default=5, help="number of runs per test/tag pair")
+    parser.add_argument("-n", "--runs", type=int, default=10, help="number of runs per test/tag pair")
     parser.add_argument("-t", "--test", dest="tests", action="append", choices=TESTS.keys(), help="test to run (default: all)")
     args = parser.parse_args()
 
