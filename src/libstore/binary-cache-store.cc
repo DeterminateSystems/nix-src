@@ -585,6 +585,11 @@ std::optional<StorePath> BinaryCacheStore::queryPathFromHashPart(const std::stri
     }
 }
 
+void BinaryCacheStore::getNar(const NarInfo & info, Sink & sink)
+{
+    getFile(info.url, sink);
+}
+
 void BinaryCacheStore::narFromPath(const StorePath & storePath, Sink & sink)
 {
     auto info = queryPathInfo(storePath).cast<const NarInfo>();
@@ -598,7 +603,7 @@ void BinaryCacheStore::narFromPath(const StorePath & storePath, Sink & sink)
     auto decompressor = makeDecompressionSink(info->compression.value_or(CompressionAlgo::none), sink);
 
     try {
-        getFile(info->url, *decompressor);
+        getNar(*info, *decompressor);
     } catch (NoSuchBinaryCacheFile & e) {
         throw SubstituteGone(std::move(e.info()));
     }

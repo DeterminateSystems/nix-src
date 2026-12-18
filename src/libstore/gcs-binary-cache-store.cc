@@ -1,9 +1,12 @@
 #include "nix/store/gcs-binary-cache-store.hh"
 #include "nix/store/gcp-creds.hh"
 #include "nix/store/gcs-url.hh"
+#include "nix/store/nar-info.hh"
 #include "nix/store/store-registration.hh"
 
+#include <algorithm>
 #include <cassert>
+#include <deque>
 
 namespace nix {
 
@@ -59,6 +62,66 @@ protected:
             headers.emplace_back("x-goog-storage-class", *storageClass);
     }
 
+    bool checksumUploadParts() const override
+    {
+        return true;
+    }
+
+    void getNar(const NarInfo & info, Sink & sink) override
+    {
+        constexpr uint64_t rangeSize = 16 * 1024 * 1024;
+        const auto concurrency = gcsConfig->transferConcurrency.get();
+        if (concurrency == 1 || info.fileSize < 4 * rangeSize || fileTransferSettings.downloadSpeed.get())
+            return BinaryCacheStore::getNar(info, sink);
+
+        checkEnabled();
+        auto request = makeRequest(info.url);
+        request.forceHttp11 = true;
+        auto enqueue = [&](uint64_t offset) {
+            request.byteRange = {offset, std::min(rangeSize, info.fileSize - offset), info.fileSize};
+            return fileTransfer->enqueueFileTransfer(request);
+        };
+
+        try {
+            /* Get a strong validator with the first range. Do not expose
+               any bytes until we know we can pin subsequent requests. */
+            std::string etag;
+            {
+                auto first = enqueue(0).get();
+                if (first.etag.empty() || first.etag.starts_with("W/"))
+                    return BinaryCacheStore::getNar(info, sink);
+                etag = std::move(first.etag);
+                request.headers.emplace_back("If-Match", etag);
+                sink(first.data);
+            }
+
+            /* Queue in byte order. Only the caller feeds the decompressor,
+               even when later ranges arrive first. */
+            std::deque<std::future<FileTransferResult>> pending;
+            auto consume = [&] {
+                auto result = pending.front().get();
+                pending.pop_front();
+                if (result.etag != etag)
+                    throw Error("ETag changed while reading '%s'", request.displayUri());
+                sink(result.data);
+            };
+            for (uint64_t offset = rangeSize; offset < info.fileSize;) {
+                pending.push_back(enqueue(offset));
+                offset += request.byteRange->length;
+                if (pending.size() == concurrency)
+                    consume();
+            }
+            while (!pending.empty())
+                consume();
+        } catch (FileTransferError & e) {
+            if (isMissingFile(e))
+                throw NoSuchBinaryCacheFile(
+                    "file '%s' does not exist in binary cache '%s'", info.url, config->getHumanReadableURI());
+            disable(e);
+            throw;
+        }
+    }
+
     /**
      * Unlike S3, GCS returns 404 for a missing object to a caller that
      * is allowed to read objects, so a 403 is a real permission problem
@@ -95,6 +158,15 @@ GCSBinaryCacheStoreConfig::GCSBinaryCacheStoreConfig(ParsedURL cacheUri_, const 
     assert(cacheUri.scheme == "gs");
 
     validateMultipartSettings();
+    if (transferConcurrency < 1 || transferConcurrency > 16)
+        throw UsageError("transfer-concurrency must be between 1 and 16");
+    if (!multipartUploadBufferLimit.get())
+        throw UsageError("multipart-upload-buffer-limit must be positive");
+}
+
+size_t GCSBinaryCacheStoreConfig::multipartConcurrency(uint64_t partSize) const
+{
+    return std::clamp<uint64_t>(multipartUploadBufferLimit.get() / partSize, 1, transferConcurrency.get());
 }
 
 GCSBinaryCacheStoreConfig::GCSBinaryCacheStoreConfig(std::string_view bucketName, const Params & params)

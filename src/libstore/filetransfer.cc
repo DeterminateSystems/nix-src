@@ -283,6 +283,8 @@ struct curlFileTransfer : public FileTransfer
          */
         bool acceptRanges:1 = false;
 
+        bool rangeMatches:1 = false;
+
         /**
          * When retrying, whether to request a range.
          */
@@ -502,6 +504,15 @@ struct curlFileTransfer : public FileTransfer
             size_t realSize = size * nmemb;
             result.bodySize += realSize;
 
+            /* A server may ignore Range and send the entire object. Bound the
+               buffer even for a chunked response without Content-Length. */
+            if (request.byteRange && successfulStatuses.count(getHTTPStatus())) {
+                if (result.bodySize > request.byteRange->length)
+                    throw FileTransferError(Misc, {}, "oversized range response from '%s'", request.displayUri());
+                if (result.data.empty())
+                    result.data.reserve(request.byteRange->length);
+            }
+
             if (!errorSink && !successfulStatuses.count(getHTTPStatus())) {
                 // In this case we want to construct a TeeSink, to keep
                 // the response around (which we figure won't be big
@@ -554,6 +565,7 @@ struct curlFileTransfer : public FileTransfer
                 result.bodySize = 0;
                 statusMsg = trim(match.str(1));
                 acceptRanges = false;
+                rangeMatches = false;
                 hasContentEncoding = false;
                 retryAfterMs = std::nullopt;
                 bytesReceived = 0;
@@ -566,6 +578,11 @@ struct curlFileTransfer : public FileTransfer
 
                     if (name == "etag") {
                         result.etag = trim(line.substr(i + 1));
+                    }
+
+                    else if (name == "content-range" && request.byteRange) {
+                        rangeMatches = trim(line.substr(i + 1))
+                                       == fmt("bytes %s/%d", request.byteRange->bounds(), request.byteRange->total);
                     }
 
                     else if (name == "content-encoding") {
@@ -811,7 +828,10 @@ struct curlFileTransfer : public FileTransfer
                Skip for uploads (Accept-Encoding is meaningless when sending data)
                and when resuming from an offset (byte ranges don't work with
                compressed content). */
-            if (!requestRange && !request.data)
+            if (request.byteRange) {
+                appendHeaders("Range: bytes=" + request.byteRange->bounds());
+                appendHeaders("Accept-Encoding: identity");
+            } else if (!requestRange && !request.data)
                 /* Empty string means to enable all supported (that libcurl has
                    been linked to support) encodings. */
                 curl_easy_setopt(req, CURLOPT_ACCEPT_ENCODING, "");
@@ -826,9 +846,11 @@ struct curlFileTransfer : public FileTransfer
                  + (fileTransfer.settings.userAgentSuffix != "" ? " " + fileTransfer.settings.userAgentSuffix.get()
                                                                 : ""))
                     .c_str());
-            curl_easy_setopt(req, CURLOPT_PIPEWAIT, 1);
+            curl_easy_setopt(req, CURLOPT_PIPEWAIT, request.forceHttp11 ? 0L : 1L);
             /* Enable HTTP3 only on user config and linked libcurl have support, o.w. fall back. */
-            if (fileTransfer.settings.enableHttp3 && fileTransfer.http3Supported)
+            if (request.forceHttp11)
+                curl_easy_setopt(req, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+            else if (fileTransfer.settings.enableHttp3 && fileTransfer.http3Supported)
                 curl_easy_setopt(req, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
             else if (fileTransfer.settings.enableHttp2)
                 curl_easy_setopt(req, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
@@ -1112,6 +1134,12 @@ struct curlFileTransfer : public FileTransfer
                 failEx(callbackException);
 
             else if (succeeded) {
+                if (request.byteRange
+                    && (httpStatus != HttpStatus::PartialContent || !rangeMatches || hasContentEncoding
+                        || result.data.size() != request.byteRange->length)) {
+                    fail(FileTransferError(Misc, {}, "invalid byte range response from '%s'", request.displayUri()));
+                    return;
+                }
                 result.cached = (httpStatus == HttpStatus::NotModified);
                 curl_off_t dlSize = 0;
                 curl_easy_getinfo(req, CURLINFO_SIZE_DOWNLOAD_T, &dlSize);
