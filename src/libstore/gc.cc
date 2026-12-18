@@ -757,6 +757,13 @@ void LocalStore::collectGarbage(const GCOptions & options, GCResults & results)
         std::queue<StorePath> todo;
 
         auto enqueue = [&](const StorePath & path) {
+            /* Do not visit deleted paths. `referrersCache` can still
+               contain them, and if `topoSortPaths()` below queries a
+               deleted path, a local overlay store registers it again
+               from its lower store. A path that is alive stops the
+               traversal before `topoSortPaths()`, so visit it. */
+            if (dead.contains(path) && !alive.contains(path))
+                return;
             if (visited.insert(path).second)
                 todo.push(path);
         };
