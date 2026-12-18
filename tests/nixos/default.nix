@@ -71,7 +71,7 @@ let
       # pkgs.nix: The new Nix in this repo
       # We disallow it, to make sure we don't accidentally use it.
       system.forbiddenDependenciesRegexes = [
-        (lib.strings.escapeRegex "nix-${pkgs.nix.version}")
+        (lib.strings.escapeRegex "nix-${nixComponents.nix-cli.version}")
       ];
     };
 
@@ -207,21 +207,4 @@ in
   chrootStore = runNixOSTest ./chroot-store.nix;
 
   storeRemount = runNixOSTest ./store-remount.nix;
-
-  upgrade-nix = runNixOSTest {
-    imports = [ ./upgrade-nix.nix ];
-    upgrade-nix.oldNix = nixComponents.nix-cli;
-  };
-
-  upgrade-nix_fromStable = runNixOSTest {
-    imports = [ ./upgrade-nix.nix ];
-    name = lib.mkForce "upgrade-nix-from-stable";
-    upgrade-nix.oldNix = pkgs.nixVersions.stable;
-  };
-
-  upgrade-nix_fromLatest = runNixOSTest {
-    imports = [ ./upgrade-nix.nix ];
-    name = lib.mkForce "upgrade-nix-from-latest";
-    upgrade-nix.oldNix = pkgs.nixVersions.latest;
-  };
 }

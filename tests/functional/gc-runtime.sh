@@ -5,9 +5,15 @@ source common.sh
 case $system in
     *linux*)
         ;;
+    *darwin*)
+        # Older daemons lack libproc scanning, and tests disable their lsof fallback.
+        requireDaemonNewerThan "2.36pre"
+        ;;
     *)
-        skipTest "Not running Linux";
+        skipTest "Not running Linux or Darwin";
 esac
+
+TODO_NixOS
 
 set -m # enable job control, needed for kill
 
@@ -15,12 +21,17 @@ programPath=$(nix-build --no-link ./gc-runtime.nix -A program)
 environPath=$(nix-build --no-link ./gc-runtime.nix -A environ)
 openPath=$(nix-build --no-link ./gc-runtime.nix -A open)
 
+fifo="$TEST_ROOT/fifo"
+mkfifo "$fifo"
+
 echo "backgrounding program..."
-export environPath
-"$programPath"/program "$openPath"/open &
-sleep 2 # hack - wait for the program to get started
+env -i "environPath=$environPath" \
+    "$programPath"/program "$openPath"/open "$fifo" &
 child=$!
 echo PID=$child
+cat "$fifo"
+
+expectStderr 1 nix-store --delete "$openPath" | grepQuiet "Cannot delete path.*because it's referenced by the GC root '\(/proc/\|{libproc/\)"
 
 nix-store --gc
 

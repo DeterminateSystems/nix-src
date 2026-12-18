@@ -9,6 +9,9 @@ release:
 
 * Binary tarballs in https://releases.nixos.org/?prefix=nix/
 
+* Statically linked `nix` binaries for `x86_64-linux` and `aarch64-linux`
+  (`nix-static-<system>`) in https://releases.nixos.org/?prefix=nix/
+
 * Docker images (arm64 and amd64 variants, uploaded to DockerHub and GHCR)
 
 * Closures in https://cache.nixos.org
@@ -80,6 +83,13 @@ release:
   ```console
   $ git push --set-upstream origin $VERSION-maintenance
   ```
+
+* Take a detour to create a minor release branch of `NixOS/nix-installer` as described
+  in [`docs/releasing.md`](https://github.com/NixOS/nix-installer/blob/main/docs/releasing.md).
+  Once you are done, update the installer in `packaging/nix-installer/default.nix`.
+  If updating from a stable nix-installer version, you can use `nix-update` to ease to process.
+
+* Commit the update to `nix-installer` and push to the release branch.
 
 * Create two jobsets for the release branch on Hydra:
 

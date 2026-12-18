@@ -4,10 +4,12 @@ namespace nix {
 
 std::optional<std::string> getEnv(const std::string & key)
 {
-    char * value = getenv(key.c_str());
+    /* Always via `getEnvOs`, which each platform implements against its own
+       primitive. */
+    auto value = getEnvOs(string_to_os_string(key));
     if (!value)
         return {};
-    return std::string(value);
+    return os_string_to_string(*value);
 }
 
 std::optional<std::string> getEnvNonEmpty(const std::string & key)
@@ -24,6 +26,17 @@ std::optional<OsString> getEnvOsNonEmpty(const OsString & key)
     if (value == OS_STR(""))
         return {};
     return value;
+}
+
+std::optional<std::filesystem::path> getEnvOsAbsPath(const OsString & key)
+{
+    auto value = getEnvOs(key);
+    if (!value)
+        return {};
+    std::filesystem::path path(std::move(*value));
+    if (!path.is_absolute())
+        return {};
+    return path;
 }
 
 void clearEnv()

@@ -26,7 +26,6 @@ deps_public_maybe_subproject = [
   dependency('nix-fetchers'),
 ]
 subdir('nix-meson-build-support/subprojects')
-subdir('nix-meson-build-support/big-objs')
 
 # Check for each of these functions, and create a define like `#define HAVE_SYSCONF 1`.
 check_funcs = [
@@ -46,12 +45,15 @@ boost = dependency(
   ],
   include_type : 'system',
 )
-# boost is a public dependency, but not a pkg-config dependency unfortunately, so we
-# put in `deps_other`.
-deps_other += boost
+# boost is a public dependency, but not a pkg-config dependency unfortunately.
+deps_public_no_pkgconfig += boost
 
 nlohmann_json = dependency('nlohmann_json', version : '>= 3.9')
 deps_public += nlohmann_json
+
+# eval-cache uses `INSERT ... RETURNING` which requires >= 3.35
+sqlite = dependency('sqlite3', 'sqlite', version : '>= 3.35')
+deps_private += sqlite
 
 bdw_gc_required = get_option('gc').disable_if(
   'address' in get_option('b_sanitize'),
@@ -62,7 +64,6 @@ bdw_gc = dependency('bdw-gc', required : bdw_gc_required)
 if bdw_gc.found()
   deps_public += bdw_gc
   foreach funcspec : [
-    'pthread_attr_get_np',
     'pthread_getattr_np',
   ]
     define_name = 'HAVE_' + funcspec.underscorify().to_upper()
@@ -77,6 +78,27 @@ endif
 # Used in public header. Affects ABI!
 configdata_pub.set('NIX_USE_BOEHMGC', bdw_gc.found().to_int())
 
+link_args = []
+
+wasmtime_required = get_option('wasm').disable_if(
+  get_option('default_library') == 'static',
+  error_message : 'Building with wasmtime and static linking is not supported',
+)
+
+if wasmtime_required.enabled()
+  link_args += '-lwasmtime'
+  # Added by packaging/wasmtime-tls-swap-activations.patch.
+  if not cxx.has_function(
+    'wasmtime_tls_swap_activations',
+    prefix : '#include <wasmtime.h>',
+    args : '-lwasmtime',
+  )
+    error(
+      'wasmtime lacks wasmtime_tls_swap_activations(); build it with packaging/wasmtime-tls-swap-activations.patch',
+    )
+  endif
+endif
+
 toml11 = dependency(
   'toml11',
   version : '>=3.7.0',
@@ -89,11 +111,7 @@ configdata_priv.set(
   toml11.version().version_compare('>= 4.0.0').to_int(),
 )
 
-deps_other += toml11
-
-cpuid = dependency('libcpuid', 'cpuid', required : false)
-configdata_priv.set('HAVE_LIBCPUID', cpuid.found().to_int())
-deps_private += cpuid
+deps_private_no_pkgconfig += toml11
 
 config_priv_h = configure_file(
   configuration : configdata_priv,
@@ -144,19 +162,10 @@ lexer_tab = custom_target(
   install_dir : get_option('includedir') / 'nix',
 )
 
-subdir('nix-meson-build-support/generate-header')
-
-generated_headers = []
-foreach header : [
-  'imported-drv-to-derivation.nix',
-  'fetchurl.nix',
-]
-  generated_headers += gen_header.process(header)
-endforeach
-
 sources = files(
   'attr-path.cc',
   'attr-set.cc',
+  'counter.cc',
   'diagnose.cc',
   'eval-cache.cc',
   'eval-error.cc',
@@ -169,11 +178,16 @@ sources = files(
   'get-drvs.cc',
   'json-to-value.cc',
   'nixexpr.cc',
+  'parallel-eval.cc',
   'paths.cc',
   'primops.cc',
   'print-ambiguous.cc',
   'print.cc',
+  'provenance.cc',
+  'register-library-versions.cc',
+  'root-value.cc',
   'search-path.cc',
+  'symbol-table.cc',
   'value-to-json.cc',
   'value-to-xml.cc',
   'value.cc',
@@ -219,8 +233,9 @@ parser_library = static_library(
   parser_tab,
   lexer_tab,
   'lexer-helpers.cc',
+  'parser.cc',
   cpp_args : parser_library_cpp_args,
-  dependencies : deps_public + deps_private + deps_other,
+  dependencies : deps_public + deps_private + deps_public_no_pkgconfig + deps_private_no_pkgconfig,
   include_directories : include_dirs,
   # 1. Stdlib and regular assertions regress parser performance significantly, so build without
   # them for this one library when building in a release configuration.
@@ -240,13 +255,11 @@ this_library = library(
   config_priv_h,
   parser_tab[1],
   lexer_tab[1],
-  generated_headers,
-  soversion : nix_soversion,
-  dependencies : deps_public + deps_private + deps_other,
+  dependencies : deps_public + deps_private + deps_public_no_pkgconfig + deps_private_no_pkgconfig,
   include_directories : include_dirs,
-  link_args : linker_export_flags,
+  link_args : linker_export_flags + link_args,
   link_whole : [ parser_library ],
-  prelink : true, # For C++ static initializers
+  prelink : prelink, # For C++ static initializers
   install : true,
   cpp_pch : do_pch ? [ 'pch/precompiled-headers.hh' ] : [],
 )

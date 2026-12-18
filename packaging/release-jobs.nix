@@ -41,16 +41,18 @@ let
       # Only the cross targets that end up in `fallback-paths.nix`.
       inherit (hydraJobs.buildCross.nix-everything)
         riscv64-unknown-linux-gnu
-        x86_64-unknown-freebsd
         ;
     };
+
+    buildStatic.nix-cli = hydraJobs.buildStatic.nix-cli;
 
     inherit (hydraJobs)
       manual
       binaryTarball
       binaryTarballCross
       installerScript
-      installerScriptForGHA
+      nixInstaller
+      nixInstallerScript
       dockerImage
       ;
 

@@ -2,9 +2,13 @@
 #include "nix/main/common-args.hh"
 #include "nix/main/shared.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/local-fs-store.hh"
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-inline.hh"
 #include "nix/expr/value-to-json.hh"
+#include "nix/util/archive.hh"
+#include "nix/util/fs-sink.hh"
+#include "nix/util/system-error.hh"
 
 #include <nlohmann/json.hpp>
 
@@ -15,6 +19,7 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
     bool raw = false;
     std::optional<std::string> apply;
     std::optional<std::filesystem::path> writeTo;
+    std::optional<std::filesystem::path> drvLink;
 
     CmdEval()
         : InstallableValueCommand()
@@ -37,6 +42,15 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
             .description = "Write a string or attrset of strings to *path*.",
             .labels = {"path"},
             .handler = {&writeTo},
+        });
+
+        addFlag({
+            .longName = "drv-link",
+            .description =
+                "Use *path* as prefix for symlinks to derivations produced by the evaluation at top-level. By default, no symlinks are created.",
+            .labels = {"path"},
+            .handler = {&drvLink},
+            .completer = completePath,
         });
     }
 
@@ -62,9 +76,13 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
         if (raw && json)
             throw UsageError("--raw and --json are mutually exclusive");
 
+        if (drvLink && !raw && !json)
+            throw UsageError("--drv-link requires --raw or --json");
+
         auto state = getEvalState();
 
-        auto [v, pos] = installable->toValue(*state);
+        auto [v, pos] = installable->toValue(*state, AutoCall::No);
+        state->forceValue(*v, pos);
         NixStringContext context;
 
         if (apply) {
@@ -76,54 +94,102 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
         }
 
         if (writeTo) {
-            logger->stop();
+            /* `RestoreSink` creates everything relative to descriptors,
+               refusing to overwrite anything or follow symlinks. */
+            RestoreSink restoreSink{/*startFsync=*/false};
+            restoreSink.dstPath = *writeTo;
 
-            if (pathExists(*writeTo))
-                throw Error("path '%s' already exists", writeTo->string());
+            /* As with POSIX, a trailing separator (e.g. `out/`) means
+               the destination must be a directory. `RestoreSink` wants
+               it without one.
 
-            [&](this const auto & recurse, Value & v, const PosIdx pos, const std::filesystem::path & path) -> void {
+               TODO: Handle this in `RestoreSink` instead, which will be
+               easier once it is fully descriptor-based. */
+            if (!writeTo->has_filename() && writeTo->has_relative_path()) {
+                restoreSink.dstPath = writeTo->parent_path();
+                state->forceValue(*v, pos);
+                if (v->type() != nAttrs)
+                    throw SysError(EISDIR, "writing to %s", PathFmt(*writeTo));
+            }
+
+            [&](this const auto & recurse,
+                FileSystemObjectSink & sink,
+                const CanonPath & path,
+                Value & v,
+                const PosIdx pos,
+                size_t depth) -> void {
+                /* Bound the recursion, and only write what could also be
+                   dumped as a NAR. */
+                if (depth >= narMaxDepth)
+                    throw Error("attribute set nesting exceeds maximum depth of %d", narMaxDepth);
                 state->forceValue(v, pos);
                 if (v.type() == nString) {
-                    copyContext(v, context);
-                    writeFile(path, v.string_view());
+                    // FIXME: disallow strings with contexts?
+                    sink.createRegularFile(path, [&](CreateRegularFileSink & crf) { crf(v.string_view()); });
                 } else if (v.type() == nAttrs) {
-                    [[maybe_unused]] bool directoryCreated = std::filesystem::create_directory(path);
-                    // Directory should not already exist
-                    assert(directoryCreated);
-                    for (auto & attr : *v.attrs()) {
-                        std::string_view name = state->symbols[attr.name];
-                        try {
-                            if (name == "." || name == "..")
-                                throw Error("invalid file name '%s'", name);
-                            recurse(*attr.value, attr.pos, path / name);
-                        } catch (Error & e) {
-                            e.addTrace(
-                                state->positions[attr.pos], HintFmt("while evaluating the attribute '%s'", name));
-                            throw;
+                    sink.createDirectory(path, [&](FileSystemObjectSink & dirSink, const CanonPath & dirPath) {
+                        for (auto & attr : *v.attrs()) {
+                            std::string_view name = state->symbols[attr.name];
+                            try {
+                                /* Each name must be a single path component. */
+                                if (name.empty() || name == "." || name == ".." || name.find('/') != name.npos)
+                                    throw Error("invalid file name '%s'", name);
+                                recurse(dirSink, dirPath / name, *attr.value, attr.pos, depth + 1);
+                            } catch (Error & e) {
+                                e.addTrace(
+                                    state->positions[attr.pos], HintFmt("while evaluating the attribute '%s'", name));
+                                throw;
+                            }
                         }
-                    }
+                    });
                 } else
                     state->error<TypeError>("value at '%s' is not a string or an attribute set", state->positions[pos])
                         .debugThrow();
-            }(*v, pos, *writeTo);
+            }(restoreSink, CanonPath::root, *v, pos, 0);
         }
 
         else if (raw) {
             logger->stop();
-            auto string = state->coerceToString(noPos, *v, context, "while generating the eval command output");
-            writeFull(getStandardOutput(), *string);
+            writeFull(
+                getStandardOutput(),
+                state->devirtualize(
+                    *state->coerceToString(noPos, *v, context, "while generating the eval command output"), context));
         }
 
         else if (json) {
-            printJSON(printValueAsJSON(*state, true, *v, pos, context, false));
+            // FIXME: use printJSON
+            auto j = printValueAsJSON(*state, true, *v, pos, context, false);
+            logger->cout(state->devirtualize(outputPretty ? j.dump(2) : j.dump(), context));
         }
 
         else {
-            ValuePrinter printer(*state, *v, PrintOptions{.force = true, .derivationPaths = true}, &context);
-            logger->cout("%s", printer);
+            logger->cout("%s", ValuePrinter(*state, *v, PrintOptions{.force = true, .derivationPaths = true}));
         }
 
-        state->ensureLazyPathsCopied(context);
+        if (drvLink) {
+            // Create out links for the store paths in `context`. Similar to createOutLinks(), except that for
+            // derivations, we create symlinks to the .drv files rather than the outputs (since we didn't build
+            // anything).
+            if (auto store2 = store.dynamic_pointer_cast<LocalFSStore>()) {
+                std::set<StorePath> roots;
+                for (auto & c : context)
+                    std::visit(
+                        overloaded{
+                            [&](const NixStringContextElem::Opaque & o) { roots.insert(state->devirtualize(o.path)); },
+                            [&](const NixStringContextElem::DrvDeep & d) { roots.insert(d.drvPath); },
+                            [&](const NixStringContextElem::Built & b) { roots.insert(b.drvPath->getBaseStorePath()); },
+                            [&](const NixStringContextElem::Path &) {},
+                        },
+                        c.raw);
+                for (const auto & [i, path] : enumerate(roots)) {
+                    auto symlink = *drvLink;
+                    if (i)
+                        symlink += fmt("-%d", i);
+                    state->waitForPath(path);
+                    store2->addPermRoot(path, absPath(symlink).string());
+                }
+            }
+        }
     }
 };
 

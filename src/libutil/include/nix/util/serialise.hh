@@ -9,10 +9,6 @@
 #include "nix/util/util.hh"
 #include "nix/util/file-descriptor.hh"
 
-namespace boost::context {
-struct stack_context;
-}
-
 namespace nix {
 
 /**
@@ -78,6 +74,14 @@ public:
     void operator()(std::string_view data) override;
 
     void flush();
+
+    /**
+     * Check whether the buffer has unflushed data.
+     */
+    bool hasData() const noexcept
+    {
+        return bufPos;
+    }
 
 protected:
 
@@ -194,6 +198,12 @@ private:
 public:
     Descriptor fd;
     size_t written = 0;
+    /**
+     * A hint to the sink as to whether the destination is a regular file.
+     * Specifying a true for a non regular file doesn't affect correctness - only
+     * efficiency.
+     */
+    bool isRegularFile:1 = false;
 
     FdSink()
         : fd(INVALID_DESCRIPTOR)
@@ -466,16 +476,12 @@ class LambdaSink : public Sink
     void anchor() override;
 
 public:
-    typedef fun<void(std::string_view data)> data_t;
-    typedef fun<void()> cleanup_t;
+    typedef fun<void(std::string_view data)> lambda_t;
 
-    data_t dataFun;
-    cleanup_t cleanupFun;
+    lambda_t lambda;
 
-    LambdaSink(
-        const data_t & dataFun, const cleanup_t & cleanupFun = []() {})
-        : dataFun(dataFun)
-        , cleanupFun(cleanupFun)
+    LambdaSink(const lambda_t & lambda)
+        : lambda(lambda)
     {
     }
 
@@ -483,15 +489,11 @@ public:
     LambdaSink(const LambdaSink &) = delete;
     LambdaSink & operator=(LambdaSink &&) = delete;
     LambdaSink & operator=(const LambdaSink &) = delete;
-
-    ~LambdaSink()
-    {
-        cleanupFun();
-    }
+    ~LambdaSink() = default;
 
     void operator()(std::string_view data) override
     {
-        dataFun(data);
+        lambda(data);
     }
 };
 
@@ -781,6 +783,8 @@ public:
     {
         try {
             finish();
+        } catch (EndOfFile &) {
+            // Ignore this, since an EOF will generally already have been encountered by the user of EnsureRead.
         } catch (...) {
             ignoreExceptionInDestructor();
         }

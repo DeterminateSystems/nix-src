@@ -1,3 +1,4 @@
+#include "nix/util/json-utils.hh"
 #include "nix/cmd/command.hh"
 #include "nix/cmd/installable-flake.hh"
 #include "nix/main/common-args.hh"
@@ -156,8 +157,8 @@ struct ProfileManifest
                 }
                 if (e.value(sUrl, "") != "") {
                     element.source = ProfileElementSource{
-                        parseFlakeRef(fetchSettings, e[sOriginalUrl]),
-                        parseFlakeRef(fetchSettings, e[sUrl]),
+                        parseFlakeRef(getString(e[sOriginalUrl])),
+                        parseFlakeRef(getString(e[sUrl])),
                         e["attrPath"],
                         e["outputs"].get<ExtendedOutputsSpec>()};
                 }
@@ -280,27 +281,49 @@ struct ProfileManifest
         return std::move(info.path);
     }
 
-    static void printDiff(const ProfileManifest & prev, const ProfileManifest & cur, std::string_view indent)
+    static void
+    printDiff(const ProfileManifest & prev, const ProfileManifest & cur, std::string_view indent, bool showSource)
     {
         auto i = prev.elements.begin();
         auto j = cur.elements.begin();
 
         bool changes = false;
 
+        auto flakeRef = [&](const ProfileElement & element) -> std::string {
+            if (!showSource || !element.source)
+                return "";
+            return fmt(" (%s)", element.source->lockedRef.to_string(true));
+        };
+
+        auto flakeRefChange = [&](const ProfileElement & e1, const ProfileElement & e2) -> std::string {
+            if (!showSource || !e1.source || !e2.source)
+                return "";
+            return fmt(" (%s -> %s)", e1.source->lockedRef.to_string(true), e2.source->lockedRef.to_string(true));
+        };
+
         while (i != prev.elements.end() || j != cur.elements.end()) {
             if (j != cur.elements.end() && (i == prev.elements.end() || i->first > j->first)) {
-                logger->cout("%s%s: ∅ -> %s", indent, j->second.identifier(), j->second.versions());
+                auto & e = j->second;
+                logger->cout("%s%s: %s added%s", indent, e.identifier(), e.versions(), flakeRef(e));
                 changes = true;
                 ++j;
             } else if (i != prev.elements.end() && (j == cur.elements.end() || i->first < j->first)) {
-                logger->cout("%s%s: %s -> ∅", indent, i->second.identifier(), i->second.versions());
+                auto & e = i->second;
+                logger->cout("%s%s: %s removed%s", indent, e.identifier(), e.versions(), flakeRef(e));
                 changes = true;
                 ++i;
             } else {
-                auto v1 = i->second.versions();
-                auto v2 = j->second.versions();
+                auto & e1 = i->second;
+                auto & e2 = j->second;
+                auto v1 = e1.versions();
+                auto v2 = e2.versions();
                 if (v1 != v2) {
-                    logger->cout("%s%s: %s -> %s", indent, i->second.identifier(), v1, v2);
+                    logger->cout("%s%s: %s -> %s%s", indent, e1.identifier(), v1, v2, flakeRefChange(e1, e2));
+                    changes = true;
+                } else if (e1.storePaths != e2.storePaths) {
+                    /* Same version, but a different store path (e.g. a
+                       rebuild due to a dependency change). */
+                    logger->cout("%s%s: %s changed%s", indent, e1.identifier(), v1, flakeRefChange(e1, e2));
                     changes = true;
                 }
                 ++i;
@@ -314,11 +337,11 @@ struct ProfileManifest
 };
 
 static std::map<Installable *, std::pair<BuiltPaths, ref<ExtraPathInfo>>>
-builtPathsPerInstallable(const std::vector<std::pair<ref<Installable>, BuiltPathWithResult>> & builtPaths)
+builtPathsPerInstallable(const std::vector<InstallableWithBuildResult> & builtPaths)
 {
     std::map<Installable *, std::pair<BuiltPaths, ref<ExtraPathInfo>>> res;
-    for (auto & [installable, builtPath] : builtPaths) {
-        auto & r = res.insert({&*installable,
+    for (auto & b : builtPaths) {
+        auto & r = res.insert({&*b.installable,
                                {
                                    {},
                                    make_ref<ExtraPathInfo>(),
@@ -328,6 +351,7 @@ builtPathsPerInstallable(const std::vector<std::pair<ref<Installable>, BuiltPath
            (e.g. meta.priority fields) if the installable returned
            multiple derivations. So pick one arbitrarily. FIXME:
            print a warning? */
+        auto builtPath = b.getSuccess();
         r.first.push_back(builtPath.path);
         r.second = builtPath.info;
     }
@@ -364,8 +388,10 @@ struct CmdProfileAdd : InstallablesCommand, MixDefaultProfile
     {
         ProfileManifest manifest(*getEvalState(), *profile);
 
-        auto builtPaths = builtPathsPerInstallable(
-            Installable::build2(getEvalStore(), store, Realise::Outputs, installables, bmNormal));
+        auto buildResults = Installable::build2(getEvalStore(), store, Realise::Outputs, installables, bmNormal);
+        Installable::throwBuildErrors(buildResults, *store);
+
+        auto builtPaths = builtPathsPerInstallable(buildResults);
 
         for (auto & installable : installables) {
             ProfileElement element;
@@ -745,11 +771,11 @@ struct CmdProfileUpgrade : virtual SourceExprCommand, MixProfileElementMatchers,
                 this,
                 getEvalState(),
                 FlakeRef(element.source->originalRef),
-                "",
+                "." + element.source->attrPath, // absolute lookup
                 element.source->outputs,
-                Strings{element.source->attrPath},
-                Strings{},
-                lockFlags);
+                StringSet{},
+                lockFlags,
+                getDefaultFlakeSchemas());
 
             auto derivedPaths = installable->toDerivedPaths();
             if (derivedPaths.empty())
@@ -759,8 +785,9 @@ struct CmdProfileUpgrade : virtual SourceExprCommand, MixProfileElementMatchers,
             assert(infop);
             auto & info = *infop;
 
+            /* Compare the URLs, which is what the manifest records. */
             if (info.flake.lockedRef.input.isLocked(getEvalState()->fetchSettings)
-                && element.source->lockedRef == info.flake.lockedRef)
+                && element.source->lockedRef.to_string() == info.flake.lockedRef.to_string())
                 continue;
 
             printInfo(
@@ -788,8 +815,10 @@ struct CmdProfileUpgrade : virtual SourceExprCommand, MixProfileElementMatchers,
         if (dryRun)
             return;
 
-        auto builtPaths = builtPathsPerInstallable(
-            Installable::build2(getEvalStore(), store, Realise::Outputs, installables, bmNormal));
+        auto buildResults = Installable::build2(getEvalStore(), store, Realise::Outputs, installables, bmNormal);
+        Installable::throwBuildErrors(buildResults, *store);
+
+        auto builtPaths = builtPathsPerInstallable(buildResults);
 
         for (size_t i = 0; i < installables.size(); ++i) {
             auto & installable = installables.at(i);
@@ -826,7 +855,7 @@ struct CmdProfileList : virtual EvalCommand, virtual StoreCommand, MixDefaultPro
                 auto & [name, element] = e;
                 if (i)
                     logger->cout("");
-                logger->cout(
+                logger->coutStyled(
                     "Name:               " ANSI_BOLD "%s" ANSI_NORMAL "%s",
                     name,
                     element.active ? "" : " " ANSI_RED "(inactive)" ANSI_NORMAL);
@@ -884,6 +913,17 @@ struct CmdProfileDiffClosures : virtual StoreCommand, MixDefaultProfile
 
 struct CmdProfileHistory : virtual StoreCommand, EvalCommand, MixDefaultProfile
 {
+    bool showSource = false;
+
+    CmdProfileHistory()
+    {
+        addFlag({
+            .longName = "show-source",
+            .description = "Show the locked flake reference of each added, removed or changed package.",
+            .handler = {&showSource, true},
+        });
+    }
+
     std::string description() override
     {
         return "show all versions of a profile";
@@ -910,14 +950,14 @@ struct CmdProfileHistory : virtual StoreCommand, EvalCommand, MixDefaultProfile
                 logger->cout("");
             first = false;
 
-            logger->cout(
+            logger->coutStyled(
                 "Version %s%d" ANSI_NORMAL " (%s)%s:",
                 gen.number == curGen ? ANSI_GREEN : ANSI_BOLD,
                 gen.number,
                 std::put_time(std::gmtime(&gen.creationTime), "%Y-%m-%d"),
                 prevGen ? fmt(" <- %d", prevGen->first.number) : "");
 
-            ProfileManifest::printDiff(prevGen ? prevGen->second : ProfileManifest(), manifest, "  ");
+            ProfileManifest::printDiff(prevGen ? prevGen->second : ProfileManifest(), manifest, "  ", showSource);
 
             prevGen = {gen, std::move(manifest)};
         }

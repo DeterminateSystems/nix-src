@@ -1,10 +1,12 @@
 #include "nix/store/store-registration.hh"
 #include "nix/util/archive.hh"
+#include "nix/util/logging.hh"
 #include "nix/util/callback.hh"
 #include "nix/util/memory-source-accessor.hh"
 #include "nix/util/json-utils.hh"
 #include "nix/store/dummy-store-impl.hh"
 #include "nix/store/realisation.hh"
+#include "nix/store/derivation/aterm.hh"
 
 #include <boost/unordered/concurrent_flat_map.hpp>
 
@@ -228,7 +230,9 @@ public:
         if (info.path.isDerivation()) {
             warn("back compat supporting `addToStore` for inserting derivations in dummy store");
             writeDerivation(
-                parseDerivation(*this, accessor->readFile(CanonPath::root), Derivation::nameFromPath(info.path)));
+                derivation::parse(*this, accessor->readFile(CanonPath::root), Derivation::nameFromPath(info.path)),
+                repair,
+                info.provenance);
             return;
         }
 
@@ -245,11 +249,12 @@ public:
     StorePath addToStoreFromDump(
         Source & source,
         std::string_view name,
-        FileSerialisationMethod dumpMethod = FileSerialisationMethod::NixArchive,
-        ContentAddressMethod hashMethod = FileIngestionMethod::NixArchive,
-        HashAlgorithm hashAlgo = HashAlgorithm::SHA256,
-        const StorePathSet & references = StorePathSet(),
-        RepairFlag repair = NoRepair) override
+        FileSerialisationMethod dumpMethod,
+        ContentAddressMethod hashMethod,
+        HashAlgorithm hashAlgo,
+        const StorePathSet & references,
+        RepairFlag repair,
+        std::shared_ptr<const Provenance> provenance) override
     {
         if (isDerivation(name))
             throw Error("Do not insert derivation into dummy store with `addToStoreFromDump`");
@@ -297,6 +302,7 @@ public:
             std::move(narHash.first));
 
         info.narSize = narHash.second.value();
+        info.provenance = provenance;
 
         auto path = info.path;
         auto accessor = make_ref<MemorySourceAccessor>(std::move(*temp));
@@ -312,7 +318,8 @@ public:
         return path;
     }
 
-    StorePath writeDerivation(const Derivation & drv, RepairFlag repair = NoRepair) override
+    StorePath
+    writeDerivation(const Derivation & drv, RepairFlag repair, std::shared_ptr<const Provenance> provenance) override
     {
         auto drvPath = nix::computeStorePath(*this, drv);
 
@@ -320,6 +327,7 @@ public:
             if (config->readOnly)
                 unsupported("writeDerivation");
             derivations.insert({drvPath, drv});
+            // FIXME: record provenance
         }
 
         return drvPath;
@@ -341,7 +349,7 @@ public:
         return readDerivation(drvPath);
     }
 
-    void registerDrvOutput(const Realisation & output) override
+    void registerDrvOutputUnchecked(const Realisation & output) override
     {
         buildTrace.insert_or_visit({output.id.drvPath, {{output.id.outputName, output}}}, [&](auto & kv) {
             kv.second.insert_or_assign(output.id.outputName, output);
@@ -371,7 +379,7 @@ public:
                 /* compute path info on demand */
                 auto res2 = make_ref<MemorySourceAccessor>();
                 res2->root = MemorySourceAccessor::File::Regular{
-                    .contents = kv.second.unparse(*this, false),
+                    .contents = unparse(kv.second, *this),
                 };
                 res = std::move(res2).get_ptr();
             });
@@ -404,10 +412,9 @@ static RegisterStoreImplementation<DummyStore::Config> regDummyStore;
 
 namespace nlohmann {
 
-using namespace nix;
-
-DummyStore::PathInfoAndContents adl_serializer<DummyStore::PathInfoAndContents>::from_json(const json & json)
+nix::DummyStore::PathInfoAndContents adl_serializer<nix::DummyStore::PathInfoAndContents>::from_json(const json & json)
 {
+    using namespace nix;
     auto & obj = getObject(json);
     return DummyStore::PathInfoAndContents{
         .info = valueAt(obj, "info"),
@@ -415,7 +422,8 @@ DummyStore::PathInfoAndContents adl_serializer<DummyStore::PathInfoAndContents>:
     };
 }
 
-void adl_serializer<DummyStore::PathInfoAndContents>::to_json(json & json, const DummyStore::PathInfoAndContents & val)
+void adl_serializer<nix::DummyStore::PathInfoAndContents>::to_json(
+    json & json, const nix::DummyStore::PathInfoAndContents & val)
 {
     json = {
         {"info", val.info},
@@ -423,8 +431,9 @@ void adl_serializer<DummyStore::PathInfoAndContents>::to_json(json & json, const
     };
 }
 
-ref<DummyStoreConfig> adl_serializer<ref<DummyStore::Config>>::from_json(const json & json)
+nix::ref<nix::DummyStoreConfig> adl_serializer<nix::ref<nix::DummyStore::Config>>::from_json(const json & json)
 {
+    using namespace nix;
     auto & obj = getObject(json);
     auto cfg = make_ref<DummyStore::Config>(DummyStore::Config::Params{});
     cfg->storeDir_.set(getString(valueAt(obj, "store")));
@@ -432,15 +441,16 @@ ref<DummyStoreConfig> adl_serializer<ref<DummyStore::Config>>::from_json(const j
     return cfg;
 }
 
-void adl_serializer<DummyStoreConfig>::to_json(json & json, const DummyStoreConfig & val)
+void adl_serializer<nix::DummyStoreConfig>::to_json(json & json, const nix::DummyStoreConfig & val)
 {
     json = {
         {"store", val.storeDir},
     };
 }
 
-ref<DummyStore> adl_serializer<ref<DummyStore>>::from_json(const json & json)
+nix::ref<nix::DummyStore> adl_serializer<nix::ref<nix::DummyStore>>::from_json(const json & json)
 {
+    using namespace nix;
     auto & obj = getObject(json);
     ref<DummyStore> res = adl_serializer<ref<DummyStoreConfig>>::from_json(valueAt(obj, "config"))->openDummyStore();
     for (auto & [k, v] : getObject(valueAt(obj, "contents")))
@@ -457,8 +467,9 @@ ref<DummyStore> adl_serializer<ref<DummyStore>>::from_json(const json & json)
     return res;
 }
 
-void adl_serializer<DummyStore>::to_json(json & json, const DummyStore & val)
+void adl_serializer<nix::DummyStore>::to_json(json & json, const nix::DummyStore & val)
 {
+    using namespace nix;
     json = {
         {"config", *val.config},
         {"contents",

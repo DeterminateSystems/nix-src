@@ -5,6 +5,7 @@
 #include "nix/util/canon-path.hh"
 #include "nix/util/strings-inline.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/logging.hh"
 
 #include <boost/url.hpp>
 
@@ -299,8 +300,8 @@ try {
     throw BadURL("invalid URI query '%s': %s", query, e.code().message());
 }
 
-const static std::string allowedInQuery = ":@/?";
-const static std::string allowedInPath = ":@";
+static const std::string allowedInQuery = ":@/?";
+static const std::string allowedInPath = ":@";
 
 std::string encodeUrlPath(std::span<const std::string> urlPath)
 {
@@ -335,6 +336,15 @@ std::string ParsedURL::renderPath(bool encode) const
     if (encode)
         return encodeUrlPath(path);
     return renderUrlPathNoPctEncoding(path);
+}
+
+std::string ParsedURL::renderSanitized() const
+{
+    auto url = *this;
+    if (url.authority)
+        url.authority->password.reset();
+    url.query.clear();
+    return url.to_string();
 }
 
 std::string ParsedURL::renderAuthorityAndPath() const
@@ -713,7 +723,7 @@ ParsedURL fixGitURL(std::string url)
 // https://www.rfc-editor.org/rfc/rfc3986#section-3.1
 bool isValidSchemeName(std::string_view s)
 {
-    const static std::string schemeNameRegex = "(?:[a-z][a-z0-9+.-]*)";
+    static const std::string schemeNameRegex = "(?:[a-z][a-z0-9+.-]*)";
     static std::regex regex(schemeNameRegex, std::regex::ECMAScript);
 
     return std::regex_match(s.begin(), s.end(), regex, std::regex_constants::match_default);
@@ -802,11 +812,13 @@ std::optional<std::string> VerbatimURL::lastPathSegment() const
             return std::nullopt;
         return segments.back();
     } catch (BadURL &) {
-        // Fall back to baseNameOf for unparsable URLs
-        auto name = baseNameOf(to_string());
+        // Fall back to baseNameOf for unparsable URLs. Note that
+        // `baseNameOf()` returns a view into the temporary, so copy
+        // it before the temporary is destroyed.
+        std::string name{baseNameOf(to_string())};
         if (name.empty())
             return std::nullopt;
-        return std::string{name};
+        return name;
     }
 }
 

@@ -42,11 +42,6 @@ struct CmdConfigShow : Command, MixJSON
         return "show the Nix configuration or the value of a specific setting";
     }
 
-    Category category() override
-    {
-        return catUtility;
-    }
-
     void run() override
     {
         if (name) {
@@ -62,7 +57,7 @@ struct CmdConfigShow : Command, MixJSON
                 throw Error("could not find setting '%1%'", *name);
             } else {
                 const auto & value = setting->second.value;
-                logger->cout("%s", value);
+                logger->cout(value);
             }
 
             return;
@@ -72,7 +67,7 @@ struct CmdConfigShow : Command, MixJSON
             // FIXME: use appropriate JSON types (bool, ints, etc).
             printJSON(globalConfig.toJSON());
         } else {
-            logger->cout("%s", globalConfig.toKeyValue());
+            logger->cout(trim(globalConfig.toKeyValue(), "\n"));
         }
     }
 };

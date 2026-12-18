@@ -5,6 +5,7 @@
 #include "nix/util/experimental-features.hh"
 #include "nix/util/util.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/system-error.hh"
 
 #include "nix/util/config-impl.hh"
 
@@ -51,23 +52,20 @@ void Config::addSetting(AbstractSetting * setting)
 
     bool set = false;
 
-    if (auto i = unknownSettings.find(setting->name); i != unknownSettings.end()) {
-        setting->set(std::move(i->second));
+    if (auto i = unknownSettings.extract(setting->name)) {
+        setting->set(std::move(i.mapped()));
         setting->overridden = true;
-        unknownSettings.erase(i);
         set = true;
     }
 
     for (auto & alias : setting->aliases) {
-        if (auto i = unknownSettings.find(alias); i != unknownSettings.end()) {
-            if (set)
+        if (set) {
+            if (unknownSettings.contains(alias))
                 warn("setting '%s' is set, but it's an alias of '%s' which is also set", alias, setting->name);
-            else {
-                setting->set(std::move(i->second));
-                setting->overridden = true;
-                unknownSettings.erase(i);
-                set = true;
-            }
+        } else if (auto i = unknownSettings.extract(alias)) {
+            setting->set(std::move(i.mapped()));
+            setting->overridden = true;
+            set = true;
         }
     }
 }
@@ -96,7 +94,12 @@ void Config::getSettings(std::map<std::string, SettingInfo> & res, bool overridd
     for (const auto & opt : _settings)
         if (!opt.second.isAlias && (!overriddenOnly || opt.second.setting->overridden)
             && experimentalFeatureSettings.isEnabled(opt.second.setting->experimentalFeature))
-            res.emplace(opt.first, SettingInfo{opt.second.setting->to_string(), opt.second.setting->description});
+            res.emplace(
+                opt.first,
+                SettingInfo{
+                    opt.second.setting->to_string(),
+                    opt.second.setting->description,
+                    opt.second.setting->excludedFromFullSerialisation()});
 }
 
 /**
@@ -212,12 +215,15 @@ nlohmann::json Config::toJSON()
     return res;
 }
 
-std::string Config::toKeyValue()
+std::string Config::toKeyValue(bool overriddenOnly)
 {
     std::string res;
-    for (const auto & s : _settings)
-        if (s.second.isAlias)
-            res += fmt("%s = %s\n", s.first, s.second.setting->to_string());
+    for (const auto & [name, data] : _settings) {
+        if (data.isAlias || (overriddenOnly && !data.setting->overridden))
+            continue;
+        if (overriddenOnly || !data.setting->excludedFromFullSerialisation())
+            res += fmt("%s = %s\n", name, data.setting->to_string());
+    }
     return res;
 }
 
@@ -427,11 +433,11 @@ std::set<ExperimentalFeature> BaseSetting<std::set<ExperimentalFeature>>::parse(
 {
     std::set<ExperimentalFeature> res;
     for (auto & s : tokenizeString<StringSet>(str)) {
-        if (auto thisXpFeature = parseExperimentalFeature(s); thisXpFeature) {
+        if (auto thisXpFeature = parseExperimentalFeature(s))
             res.insert(thisXpFeature.value());
-            if (thisXpFeature.value() == Xp::Flakes)
-                res.insert(Xp::FetchTree);
-        } else if (s == "no-url-literals")
+        else if (stabilizedFeatures.count(s))
+            debug("experimental feature '%s' is now stable", s);
+        else if (s == "no-url-literals")
             warn(
                 "experimental feature '%s' has been stabilized and renamed; use 'lint-url-literals = fatal' setting instead",
                 s);

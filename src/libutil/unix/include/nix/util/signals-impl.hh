@@ -37,7 +37,7 @@ namespace unix {
 
 extern std::atomic<bool> _isInterrupted;
 
-extern thread_local std::function<bool()> interruptCheck;
+[[gnu::tls_model("initial-exec")]] extern thread_local std::function<bool()> interruptCheck;
 
 void _interrupted();
 
@@ -45,7 +45,8 @@ void _interrupted();
  * Start a thread that handles various signals. Also block those signals
  * on the current thread (and thus any threads created by it).
  * Saves the signal mask before changing the mask to block those signals.
- * See saveSignalMask().
+ * See saveSignalMask(). Also ignores SIGXFSZ, which restoreSignals()
+ * undoes.
  */
 void startSignalHandlerThread();
 
@@ -62,6 +63,17 @@ void saveSignalMask();
 void restoreSignals();
 
 void triggerInterrupt();
+
+/**
+ * Stop the process group of the calling process, as the terminal does
+ * when the user types the suspend character (Ctrl-Z), and return once
+ * this process has been resumed. This is for programs that disable
+ * signal generation by the terminal (`ISIG`) and handle Ctrl-Z
+ * themselves, e.g. to restore the terminal before stopping.
+ *
+ * Requires that `startSignalHandlerThread()` has been called.
+ */
+void suspend();
 
 } // namespace unix
 

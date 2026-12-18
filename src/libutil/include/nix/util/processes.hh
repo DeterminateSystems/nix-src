@@ -5,7 +5,6 @@
 #include "nix/util/error.hh"
 #include "nix/util/fun.hh"
 #include "nix/util/file-descriptor.hh"
-#include "nix/util/file-path.hh"
 #include "nix/util/logging.hh"
 #include "nix/util/ansicolor.hh"
 #include "nix/util/os-string.hh"
@@ -23,21 +22,26 @@
 #include <map>
 #include <sstream>
 #include <optional>
-#include <thread>
+#include <chrono>
 
 namespace nix {
 
 struct Sink;
 struct Source;
 
+namespace unix {
+#ifndef _WIN32
+constexpr static pid_t INVALID_PID = -1;
+#endif
+}; // namespace unix
+
 class Pid
 {
 #ifndef _WIN32
-    pid_t pid = -1;
+    pid_t pid = unix::INVALID_PID;
     bool separatePG = false;
     int killSignal = SIGKILL;
-    std::chrono::milliseconds killTimeout;
-    std::thread killThread;
+    std::chrono::milliseconds killTimeout{0};
 #else
     AutoCloseFD pid = INVALID_DESCRIPTOR;
 #endif
@@ -50,17 +54,40 @@ public:
 #ifndef _WIN32
     Pid(pid_t pid);
     void operator=(pid_t pid);
-    operator pid_t();
+    operator pid_t() const;
 #else
     Pid(AutoCloseFD pid);
     void operator=(AutoCloseFD pid);
 #endif
     ~Pid();
+
+    /**
+     * Whether this holds a child at all, as opposed to having been
+     * default-constructed, moved from, or waited for.
+     *
+     * @note On Unix `Pid` also has an implicit `operator pid_t`. This wins
+     * overload resolution over it only because both are `const`: `bool` is an
+     * exact match where `pid_t` needs a further boolean conversion. If
+     * `operator pid_t` is ever made non-`const` it becomes the better match for
+     * a non-`const` `Pid`, which is nearly all of them, and then every
+     * `if (pid)` silently means `pid != 0` -- true for a `Pid` holding no child
+     * -- with no diagnostic. Measured: with a non-`const` `operator pid_t`,
+     * both `if (pid)` and `static_cast<bool>(pid)` select it.
+     */
+    explicit operator bool() const noexcept;
+
     int kill(bool allowInterrupts = true);
     int wait(bool allowInterrupts = true);
 
     // TODO: Implement for Windows
 #ifndef _WIN32
+    /**
+     * Check whether the child process is still running, without
+     * blocking. If it has exited (or was reaped elsewhere), the child
+     * is reaped if necessary and this object is reset so that the
+     * destructor won't kill()/wait() an already-dead process.
+     */
+    bool isAlive();
     void setSeparatePG(bool separatePG);
     void setKillSignal(int signal);
     void setKillTimeout(std::chrono::milliseconds duration);
@@ -74,6 +101,7 @@ public:
         swap(lhs.pid, rhs.pid);
         swap(lhs.separatePG, rhs.separatePG);
         swap(lhs.killSignal, rhs.killSignal);
+        swap(lhs.killTimeout, rhs.killTimeout);
 #else
         swap(lhs.pid, rhs.pid);
 #endif
@@ -96,17 +124,53 @@ struct ProcessOptions
 {
     std::string errorPrefix = "";
     bool dieWithParent = true;
-    bool runExitHandlers = false;
-    bool allowVfork = false;
     /**
      * use clone() with the specified flags (Linux only)
      */
     int cloneFlags = 0;
+    /**
+     * If set, create the child directly in the cgroup referred to by
+     * this directory file descriptor, using `clone3(CLONE_INTO_CGROUP)`
+     * (Linux only). This is much cheaper than migrating the child
+     * afterwards by writing to `cgroup.procs`.
+     */
+    int cgroupFd = -1;
+};
+
+/**
+ * Register a callback to be run by `startProcess()` in the forked
+ * child, before the child's main function. This is for state that
+ * doesn't survive a `fork()`, in particular objects owning a thread:
+ * the thread doesn't exist in the child, so such objects can be
+ * neither used nor destroyed there. Typical usage:
+ *
+ *     static RegisterForkCallback resetFoo([]() { ... });
+ *
+ * Note that callbacks are not run for `vfork()`ed children, since
+ * those share the parent's memory. Exceptions thrown by a callback
+ * are ignored, since there's not much the child can do about them.
+ */
+struct RegisterForkCallback
+{
+    typedef std::vector<fun<void()>> Callbacks;
+
+    static Callbacks & callbacks();
+
+    RegisterForkCallback(fun<void()> callback)
+    {
+        callbacks().push_back(std::move(callback));
+    }
 };
 
 #ifndef _WIN32
 pid_t startProcess(fun<void()> processMain, const ProcessOptions & options = ProcessOptions());
 #endif
+
+/**
+ * The POSIX shell used to run command strings with `-c` (build-time
+ * configurable via the `sh-program` option; always an absolute path).
+ */
+const std::filesystem::path & shProgram();
 
 /**
  * Run a program and return its stdout in a string (i.e., like the
@@ -118,24 +182,78 @@ std::string runProgram(
     const OsStrings & args = OsStrings(),
     bool isInteractive = false);
 
-struct RunOptions
+/**
+ * Options for creating a new process running the specified program.
+ */
+struct SpawnOptions
 {
     std::filesystem::path program;
     bool lookupPath = true;
     OsStrings args;
 #ifndef _WIN32
+    std::optional<std::string> argv0;
     std::optional<uid_t> uid;
     std::optional<uid_t> gid;
 #endif
     std::optional<std::filesystem::path> chdir;
     std::optional<OsStringMap> environment;
+    /**
+     * @brief (Linux-only) whether to have the process die when its parent (us) exists.
+     *
+     * Implemented on best-effort basis and ignored if not implemented.
+     */
+    bool dieWithParent = true;
+    bool setSid = false;
+    /**
+     * @brief (Linux-only) whether to restore the mount ns in the child.
+     * Only set this to false if the child process needs a writable store.
+     * Ignored on non-Linux because it's irrelevant.
+     */
+    bool restoreMounts = true;
+};
+
+struct RunOptions
+{
+    SpawnOptions spawnOptions;
     Sink * standardOut = nullptr;
     bool mergeStderrToStdout = false;
     bool isInteractive = false;
 };
 
+struct FdRedirection
+{
+    Descriptor from, to;
+
+#ifdef _WIN32
+    /* These are just dummy values to represent distinct file descriptors one might want
+       to redirect. On Windows we'll do equality checks on the "from"/"to" to implement
+       the same dup housekeeping semantics as on POSIX. */
+    static inline const Descriptor stdInput = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(STD_INPUT_HANDLE));
+    static inline const Descriptor stdOut = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(STD_OUTPUT_HANDLE));
+    static inline const Descriptor stdError = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(STD_ERROR_HANDLE));
+#else
+    static constexpr Descriptor stdInput = STDIN_FILENO;
+    static constexpr Descriptor stdOut = STDOUT_FILENO;
+    static constexpr Descriptor stdError = STDERR_FILENO;
+#endif
+};
+
 // Output = error code + "standard out" output stream
 std::pair<int, std::string> runProgram(RunOptions && options);
+
+/**
+ * @brief Spawn a program as a subprocess.
+ *
+ * @return Pid of the spawned process.
+ * @throws SysError if fork() or vfork() fail in the parent, ExecError if
+ * housekeeping fails with status code 127 (as does posix_spawn).
+ *
+ * @param fdr Unless specified, standard in, out and error are inherited.
+ * Redirections are applied in the same order in the child housekeeping.
+ * It's the callers responsibility to ensure that the redirected file descriptors
+ * are inheritable.
+ */
+Pid spawnProgram(const SpawnOptions & options, std::span<const FdRedirection> fdr);
 
 void runProgram2(const RunOptions & options);
 
@@ -147,8 +265,8 @@ public:
     int status;
 
     template<typename... Args>
-    ExecError(int status, const Args &... args)
-        : CloneableError(args...)
+    ExecError(int status, Args &&... args)
+        : CloneableError(std::forward<Args>(args)...)
         , status(status)
     {
     }

@@ -1,4 +1,6 @@
 #include "nix/fetchers/fetchers.hh"
+
+#include "fetchers-config-private.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/fmt.hh"
 #include "nix/util/os-string.hh"
@@ -14,8 +16,6 @@
 #include <sys/time.h>
 #include <variant>
 
-using namespace std::string_literals;
-
 namespace nix::fetchers {
 
 static RunOptions hgOptions(OsStrings args)
@@ -24,7 +24,12 @@ static RunOptions hgOptions(OsStrings args)
     // Set HGPLAIN: this means we get consistent output from hg and avoids leakage from a user or system .hgrc.
     env[OS_STR("HGPLAIN")] = OS_STR("");
 
-    return {.program = "hg", .lookupPath = true, .args = std::move(args), .environment = env};
+    return {{
+        .program = HG_PROGRAM,
+        .lookupPath = true,
+        .args = std::move(args),
+        .environment = env,
+    }};
 }
 
 // runProgram wrapper that uses hgOptions instead of stock RunOptions.
@@ -42,7 +47,7 @@ static std::string runHg(OsStrings args)
 
 struct MercurialInputScheme : InputScheme
 {
-    std::optional<Input> inputFromURL(const Settings & settings, const ParsedURL & url, bool requireTree) const override
+    std::optional<Input> inputFromURL(const ParsedURL & url, bool requireTree) const override
     {
         if (url.scheme != "hg+http" && url.scheme != "hg+https" && url.scheme != "hg+ssh" && url.scheme != "hg+file")
             return {};
@@ -63,7 +68,7 @@ struct MercurialInputScheme : InputScheme
 
         attrs.emplace("url", url2.to_string());
 
-        return inputFromAttrs(settings, attrs);
+        return inputFromAttrs(attrs);
     }
 
     std::string_view schemeName() const override
@@ -71,10 +76,22 @@ struct MercurialInputScheme : InputScheme
         return "hg";
     }
 
+    std::optional<ParsedURL> localRepoURL(const std::filesystem::path & path) const override
+    {
+        if (!pathExists(path / ".hg"))
+            return std::nullopt;
+        return ParsedURL{
+            .scheme = "hg+file",
+            .authority = ParsedURL::Authority{},
+            .path = pathToUrlPath(path),
+        };
+    }
+
     std::string schemeDescription() const override
     {
-        // TODO
-        return "";
+        return stripIndentation(R"(
+          Fetch a Mercurial tree and copy it to the Nix store.
+        )");
     }
 
     const std::map<std::string, AttributeInfo> & allowedAttrs() const override
@@ -108,7 +125,7 @@ struct MercurialInputScheme : InputScheme
         return attrs;
     }
 
-    std::optional<Input> inputFromAttrs(const Settings & settings, const Attrs & attrs) const override
+    std::optional<Input> inputFromAttrs(const Attrs & attrs) const override
     {
         parseURL(getStrAttr(attrs, "url"));
 
@@ -122,7 +139,7 @@ struct MercurialInputScheme : InputScheme
         return input;
     }
 
-    ParsedURL toURL(const Input & input) const override
+    ParsedURL toURL(const Input & input, bool abbreviate) const override
     {
         auto url = parseURL(getStrAttr(input.attrs, "url"));
         url.scheme = "hg+" + url.scheme;
@@ -227,6 +244,8 @@ struct MercurialInputScheme : InputScheme
 
                 input.attrs.insert_or_assign("ref", chomp(runHg({OS_STR("branch"), OS_STR("-R"), localPath.native()})));
 
+                using namespace std::string_literals;
+
                 auto files = tokenizeString<StringSet>(
                     runHg({
                         OS_STR("status"),
@@ -278,9 +297,7 @@ struct MercurialInputScheme : InputScheme
 
         auto revInfoKey = [&](const Hash & rev) {
             if (rev.algo != HashAlgorithm::SHA1)
-                throw Error(
-                    "Hash '%s' is not supported by Mercurial. Only sha1 is supported.",
-                    rev.to_string(HashFormat::Base16, true));
+                throw Error("Hash '%s' is not supported by Mercurial. Only sha1 is supported.", rev.gitRev());
 
             return Cache::Key{"hgRev", {{"store", store.storeDir}, {"name", name}, {"rev", input.getRev()->gitRev()}}};
         };
@@ -344,22 +361,30 @@ struct MercurialInputScheme : InputScheme
             }
         }
 
-        /* Fetch the remote rev or ref. */
-        auto tokens = tokenizeString<std::vector<std::string>>(runHg({
-            OS_STR("log"),
-            OS_STR("-R"),
-            cacheDir.native(),
-            OS_STR("-r"),
-            string_to_os_string(input.getRev() ? input.getRev()->gitRev() : *input.getRef()),
-            OS_STR("--template"),
-            OS_STR("{node} {rev} {branch}"),
-        }));
-        assert(tokens.size() == 3);
+        /* Fetch the remote rev or ref. Since a ref is evaluated as a
+           revset, it can match any number of revisions. The fields are
+           separated by newlines because branch names can contain
+           spaces (but not newlines). */
+        auto revOrRef = input.getRev() ? input.getRev()->gitRev() : *input.getRef();
+        auto lines = tokenizeString<std::vector<std::string>>(
+            runHg({
+                OS_STR("log"),
+                OS_STR("-R"),
+                cacheDir.native(),
+                OS_STR("-r"),
+                string_to_os_string(revOrRef),
+                OS_STR("--template"),
+                OS_STR("{node}\n{rev}\n{branch}\n"),
+            }),
+            "\n");
+        if (lines.size() != 3)
+            throw Error(
+                "'%s' does not identify exactly one revision in Mercurial repository '%s'", revOrRef, actualUrl);
 
-        auto rev = Hash::parseAny(tokens[0], HashAlgorithm::SHA1);
+        auto rev = Hash::parseAny(lines[0], HashAlgorithm::SHA1);
         input.attrs.insert_or_assign("rev", rev.gitRev());
-        auto revCount = std::stoull(tokens[1]);
-        input.attrs.insert_or_assign("ref", tokens[2]);
+        auto revCount = std::stoull(lines[1]);
+        input.attrs.insert_or_assign("ref", lines[2]);
 
         /* Now that we have the rev, check the cache again for a
            cached store path. */
@@ -402,7 +427,7 @@ struct MercurialInputScheme : InputScheme
         auto storePath = fetchToStore(settings, store, input);
         auto accessor = store.requireStoreObjectAccessor(storePath);
 
-        accessor->setPathDisplay("«" + input.to_string() + "»");
+        accessor->setPathDisplay("«" + input.to_string(true) + "»");
 
         return {accessor, input};
     }
@@ -415,7 +440,7 @@ struct MercurialInputScheme : InputScheme
     std::optional<std::string> getFingerprint(Store & store, const Input & input) const override
     {
         if (auto rev = input.getRev())
-            return rev->gitRev();
+            return "hg:" + rev->gitRev();
         else
             return std::nullopt;
     }

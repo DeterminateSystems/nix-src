@@ -74,9 +74,26 @@ struct SQLite
      */
     void isCache();
 
+    /**
+     * Execute a statement. Retry if the database is busy. Do not call this inside a transaction; use execNoRetry()
+     * instead.
+     */
     void exec(const std::string & stmt);
 
+    /**
+     * Execute a statement.
+     */
+    void execNoRetry(const std::string & stmt);
+
     uint64_t getLastInsertedRowId();
+
+    /**
+     * Set the value returned by `getLastInsertedRowId()`. Since only
+     * successful inserts update the last-inserted rowid, this can be
+     * used to detect whether an upsert statement performed an insert
+     * or an update.
+     */
+    void setLastInsertedRowId(uint64_t id);
 };
 
 /**
@@ -140,6 +157,13 @@ struct SQLiteStmt
         bool next();
 
         std::string getStr(int col);
+
+        /**
+         * Return the contents of a blob (or text) column. The result is
+         * only valid until the next call to `next()` or until this
+         * `Use` is destroyed.
+         */
+        std::string_view getBlob(int col);
         int64_t getInt(int col);
         bool isNull(int col);
     };
@@ -176,9 +200,9 @@ class SQLiteError : public CloneableError<SQLiteError, Error>
 
 public:
     template<typename... Args>
-    [[noreturn]] static void throw_(sqlite3 * db, const std::string & fs, const Args &... args)
+    [[noreturn]] static void throw_(sqlite3 * db, const std::string & fs, Args &&... args)
     {
-        throw_(db, HintFmt(fs, args...));
+        throw_(db, HintFmt(fs, std::forward<Args>(args)...));
     }
 
     SQLiteError(const char * path, const char * errMsg, int errNo, int extendedErrNo, int offset, HintFmt && hf);
@@ -193,8 +217,8 @@ protected:
         int extendedErrNo,
         int offset,
         const std::string & fs,
-        const Args &... args)
-        : SQLiteError(path, errMsg, errNo, extendedErrNo, offset, HintFmt(fs, args...))
+        Args &&... args)
+        : SQLiteError(path, errMsg, errNo, extendedErrNo, offset, HintFmt(fs, std::forward<Args>(args)...))
     {
     }
 

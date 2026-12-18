@@ -7,12 +7,20 @@
 #include "nix/util/signals.hh"
 #include "nix/util/callback.hh"
 
+#include <nlohmann/json.hpp>
+#include <array>
+
 namespace nix {
 
 PathSubstitutionGoal::PathSubstitutionGoal(
-    const StorePath & storePath, Worker & worker, RepairFlag repair, std::optional<ContentAddress> ca)
+    const StorePath & storePath,
+    Worker & worker,
+    bool pathRequired,
+    RepairFlag repair,
+    std::optional<ContentAddress> ca)
     : Goal(worker, init())
     , storePath(storePath)
+    , pathRequired(pathRequired)
     , repair(repair)
     , ca(ca)
 {
@@ -26,7 +34,20 @@ PathSubstitutionGoal::~PathSubstitutionGoal()
     cleanup();
 }
 
-Goal::Co PathSubstitutionGoal::init()
+Goal::Co<Goal::ExitCode> PathSubstitutionGoal::init()
+{
+    auto result = co_await substitute();
+    buildResult = std::move(result.second);
+    co_return result.first;
+}
+
+PathSubstitutionGoal::Result PathSubstitutionGoal::reportResult(Result result, ActivityId act)
+{
+    logBuildResult(act, KeyedBuildResult(result.second, DerivedPath::Opaque{storePath}));
+    return result;
+}
+
+Goal::Co<PathSubstitutionGoal::Result> PathSubstitutionGoal::substitute()
 {
     trace("init");
 
@@ -34,12 +55,29 @@ Goal::Co PathSubstitutionGoal::init()
 
     /* If the path already exists we're done. */
     if (!repair && worker.store.isValidPath(storePath)) {
-        co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::AlreadyValid});
+        co_return Result{
+            ecSuccess,
+            BuildResult{.inner = BuildResult::Success{.status = BuildResult::Success::AlreadyValid}},
+        };
     }
 
     if (worker.store.config.getReadOnly())
         throw Error(
             "cannot substitute path '%s' - no write access to the Nix store", worker.store.printStorePath(storePath));
+
+    /* Covers the lifetime of this goal, including querying
+       substituters and the actual substitution. Note that the
+       progress bar only shows the `actSubstitute` activity, which
+       denotes that the actual substitution is happening. */
+    Activity act(
+        *logger,
+        lvlDebug,
+        "SubstitutionGoal",
+        std::to_array<std::pair<std::string_view, Logger::Field>>({
+            {"nix.store.path", worker.store.printStorePath(storePath)},
+        }),
+        "",
+        worker.actSubstitutions.id);
 
     auto subs = worker.getSubstituters();
 
@@ -73,10 +111,13 @@ Goal::Co PathSubstitutionGoal::init()
 
         try {
             info = co_await AsyncCallback<ref<const ValidPathInfo>>(
-                [sub, path = subPath.value_or(storePath)](auto cb) { sub->queryPathInfo(path, std::move(cb)); });
+                [&act, sub, path = subPath.value_or(storePath)](auto cb) {
+                    /* Note: narrowly scoped so that the `PushActivity`
+                       does not extend across a suspension point. */
+                    PushActivity pact(act.id);
+                    sub->queryPathInfo(path, std::move(cb));
+                });
         } catch (InvalidPath &) {
-            continue;
-        } catch (SubstituterDisabled & e) {
             continue;
         } catch (Error & e) {
             lastStoresException = std::make_optional(std::move(e));
@@ -127,14 +168,41 @@ Goal::Co PathSubstitutionGoal::init()
            paths referenced by this one. */
         for (auto & i : info->references)
             if (i != storePath) /* ignore self-references */
-                waitees.insert(worker.makePathSubstitutionGoal(i));
+                waitees.insert(worker.makePathSubstitutionGoal(i, pathRequired));
 
         co_await await(std::move(waitees));
 
-        // FIXME: consider returning boolean instead of passing in reference
-        bool out = false; // is mutated by tryToRun
-        co_await tryToRun(subPath ? *subPath : storePath, sub, info, out);
-        substituterFailed = substituterFailed || out;
+        if (nrFailed > 0) {
+            co_return reportResult(
+                Result{
+                    nrNoSubstituters > 0 ? ecNoSubstituters : ecFailed,
+                    BuildResult{
+                        .inner = BuildResult::Failure{{
+                            .status = BuildResult::Failure::DependencyFailed,
+                            .msg = HintFmt(
+                                "some references of path '%s' could not be realised",
+                                worker.store.printStorePath(storePath)),
+                        }}},
+                },
+                act.id);
+        }
+
+        auto [res, provenance] = co_await tryToRun(subPath ? *subPath : storePath, sub, info, act.id);
+        if (res == SubstitutionResult::Ok)
+            co_return reportResult(
+                Result{
+                    ecSuccess,
+                    BuildResult{
+                        .inner =
+                            BuildResult::Success{
+                                .status = BuildResult::Success::Substituted,
+                                .provenance = provenance,
+                            },
+                    },
+                },
+                act.id);
+
+        substituterFailed = substituterFailed || (res == SubstitutionResult::SubstituterFailed);
     }
 
     /* None left.  Terminate this goal and let someone else deal
@@ -154,30 +222,25 @@ Goal::Co PathSubstitutionGoal::init()
     /* Hack: don't indicate failure if there were no substituters.
        In that case the calling derivation should just do a
        build. */
-    co_return doneFailure(
-        substituterFailed ? ecFailed : ecNoSubstituters,
-        BuildResult::Failure{{
-            .status = BuildResult::Failure::NoSubstituters,
-            .msg = HintFmt(
-                "path '%s' is required, but there is no substituter that can build it",
-                worker.store.printStorePath(storePath)),
-        }});
+    co_return reportResult(
+        Result{
+            substituterFailed || pathRequired ? ecFailed : ecNoSubstituters,
+            BuildResult{
+                .inner = BuildResult::Failure{{
+                    .status = BuildResult::Failure::NoSubstituters,
+                    .msg = HintFmt(
+                        "path '%s' is required, but there is no substituter that can build it",
+                        worker.store.printStorePath(storePath)),
+                }}},
+        },
+        act.id);
 }
 
-Goal::Co PathSubstitutionGoal::tryToRun(
-    StorePath subPath, nix::ref<Store> sub, std::shared_ptr<const ValidPathInfo> info, bool & substituterFailed)
+Goal::Co<std::pair<PathSubstitutionGoal::SubstitutionResult, std::shared_ptr<const Provenance>>>
+PathSubstitutionGoal::tryToRun(
+    StorePath subPath, nix::ref<Store> sub, std::shared_ptr<const ValidPathInfo> info, ActivityId parentAct)
 {
     trace("all references realised");
-
-    if (nrFailed > 0) {
-        co_return doneFailure(
-            nrNoSubstituters > 0 ? ecNoSubstituters : ecFailed,
-            BuildResult::Failure{{
-                .status = BuildResult::Failure::DependencyFailed,
-                .msg = HintFmt(
-                    "some references of path '%s' could not be realised", worker.store.printStorePath(storePath)),
-            }});
-    }
 
     for (auto & i : info->references)
         /* ignore self-references */
@@ -204,7 +267,7 @@ Goal::Co PathSubstitutionGoal::tryToRun(
     auto maintainRunningSubstitutions = std::make_unique<MaintainCount<uint64_t>>(worker.runningSubstitutions);
     worker.updateProgress();
 
-    auto promise = std::promise<void>();
+    auto promise = std::promise<std::shared_ptr<const ValidPathInfo>>();
     auto future = promise.get_future();
 
     /* Be careful with ownership. cleanup() doesn't signal the worker thread
@@ -218,7 +281,8 @@ Goal::Co PathSubstitutionGoal::tryToRun(
                        repair = repair,
                        sub,
                        maybeWaker = worker.getCrossThreadWaker(),
-                       maybeWorkerStore = worker.store.weak_from_this()]() mutable {
+                       maybeWorkerStore = worker.store.weak_from_this(),
+                       parentAct]() mutable {
         try {
             ReceiveInterrupts receiveInterrupts;
 
@@ -230,12 +294,20 @@ Goal::Co PathSubstitutionGoal::tryToRun(
             Activity act(
                 *logger,
                 actSubstitute,
-                Logger::Fields{workerStore->printStorePath(storePath), sub->config.getHumanReadableURI()});
+                std::to_array<Logger::Field>(
+                    {workerStore->printStorePath(storePath), sub->config.getHumanReadableURI()}),
+                parentAct);
             PushActivity pact(act.id);
 
-            copyStorePath(*sub, *workerStore, subPath, repair, sub->config.isTrusted ? NoCheckSigs : CheckSigs);
-
-            promise.set_value();
+            try {
+                promise.set_value(copyStorePath(
+                    *sub, *workerStore, subPath, repair, sub->config.isTrusted ? NoCheckSigs : CheckSigs));
+            } catch (...) {
+                /* Record why the substitution failed, since `act`
+                   can't tell once it's destroyed by the rethrow. */
+                act.fail(std::current_exception());
+                throw;
+            }
         } catch (...) {
             promise.set_exception(std::current_exception());
         }
@@ -258,8 +330,12 @@ Goal::Co PathSubstitutionGoal::tryToRun(
     thr.join();
     worker.childTerminated(this);
 
+    std::shared_ptr<const Provenance> provenance;
+
     try {
-        future.get();
+        auto info = future.get();
+        if (info)
+            provenance = info->provenance;
     } catch (std::exception & e) {
         /* Cause the parent build to fail unless --fallback is given,
            or the substitute has disappeared. The latter case behaves
@@ -271,12 +347,13 @@ Goal::Co PathSubstitutionGoal::tryToRun(
             /* Missing NARs are expected when they've been garbage collected.
                This is not a failure, so log as a warning instead of an error. */
             logWarning({.msg = sg.info().msg});
+            co_return std::pair{SubstitutionResult::SubstituteGone, std::shared_ptr<const Provenance>{}};
         } catch (...) {
             printError(e.what());
-            substituterFailed = true;
+            co_return std::pair{SubstitutionResult::SubstituterFailed, std::shared_ptr<const Provenance>{}};
         }
 
-        co_return Return{};
+        unreachable();
     }
 
     worker.markContentsGood(storePath);
@@ -300,7 +377,7 @@ Goal::Co PathSubstitutionGoal::tryToRun(
 
     worker.updateProgress();
 
-    co_return doneSuccess(BuildResult::Success{.status = BuildResult::Success::Substituted});
+    co_return std::pair{SubstitutionResult::Ok, std::move(provenance)};
 }
 
 void PathSubstitutionGoal::cleanup()

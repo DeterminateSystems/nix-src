@@ -28,14 +28,14 @@ GroupedPaths getClosureInfo(ref<Store> store, const StorePath & toplevel)
 
     GroupedPaths groupedPaths;
 
-    for (auto const & path : closure) {
+    for (const auto & path : closure) {
         /* Strip the output name. Unfortunately this is ambiguous (we
            can't distinguish between output names like "bin" and
            version suffixes like "unstable"). */
         static std::regex regex("(.*)-([a-z]+|lib32|lib64)");
         std::cmatch match;
         std::string name{path.name()};
-        std::string_view const origName = path.name();
+        const std::string_view origName = path.name();
         std::string outputName;
 
         if (std::regex_match(origName.begin(), origName.end(), match, regex)) {
@@ -53,10 +53,10 @@ GroupedPaths getClosureInfo(ref<Store> store, const StorePath & toplevel)
 std::string showVersions(const StringSet & versions)
 {
     if (versions.empty())
-        return "∅";
+        return "(absent)";
     StringSet versions2;
     for (auto & version : versions)
-        versions2.insert(version.empty() ? "ε" : version);
+        versions2.insert(version.empty() ? "(no version)" : version);
     return concatStringsSep(", ", versions2);
 }
 
@@ -103,11 +103,16 @@ void printClosureDiff(
 
         if (showDelta || !removed.empty() || !added.empty()) {
             std::vector<std::string> items;
-            if (!removed.empty() || !added.empty())
+            if (!removed.empty() && !added.empty()) {
                 items.push_back(fmt("%s → %s", showVersions(removed), showVersions(added)));
+            } else if (!removed.empty()) {
+                items.push_back(fmt("%s removed", showVersions(removed)));
+            } else if (!added.empty()) {
+                items.push_back(fmt("%s added", showVersions(added)));
+            }
             if (showDelta)
                 items.push_back(fmt("%s%s" ANSI_NORMAL, sizeDelta > 0 ? ANSI_RED : ANSI_GREEN, renderSize(sizeDelta)));
-            logger->cout("%s%s: %s", indent, name, concatStringsSep(", ", items));
+            logger->coutStyled("%s%s: %s", indent, name, concatStringsSep(", ", items));
         }
     }
 }

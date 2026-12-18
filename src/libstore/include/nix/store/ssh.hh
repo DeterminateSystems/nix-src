@@ -9,6 +9,13 @@
 
 namespace nix {
 
+/**
+ * The ssh program used for all ssh invocations (build-time configurable
+ * via the `ssh-program` option; either a name resolved via PATH or an
+ * absolute path).
+ */
+const std::filesystem::path & sshProgram();
+
 OsStrings getNixSshOpts();
 
 class SSHMaster
@@ -27,24 +34,30 @@ private:
     const bool compress;
     const Descriptor logFD;
 
-    const ref<const AutoDelete> tmpDir;
+    /**
+     * Temporary directory for the SSH master's control socket and the
+     * known hosts file. Only created if needed, i.e. if we use an SSH
+     * master or have a public host key.
+     */
+    const std::shared_ptr<const AutoDelete> tmpDir;
+
+    /**
+     * Known hosts file containing `sshPublicHostKey`, if set.
+     */
+    const std::optional<std::filesystem::path> knownHostsFile;
 
     struct State
     {
-#ifndef _WIN32 // TODO re-enable on Windows, once we can start processes.
         Pid sshMaster;
-#endif
         std::filesystem::path socketPath;
     };
 
     Sync<State> state_;
 
-    void addCommonSSHOpts(OsStrings & args);
-    bool isMasterRunning();
+    void addCommonSSHOpts(OsStrings & args, std::optional<std::filesystem::path> socketPath);
+    bool isMasterRunning(std::filesystem::path socketPath);
 
-#ifndef _WIN32 // TODO re-enable on Windows, once we can start processes.
-    std::filesystem::path startMaster();
-#endif
+    std::optional<std::filesystem::path> startMaster();
 
 public:
 
@@ -56,11 +69,18 @@ public:
         bool compress,
         Descriptor logFD = INVALID_DESCRIPTOR);
 
+    /**
+     * Not copyable or movable, since the cleanup registry (see
+     * `ssh.cc`) refers to it by address.
+     */
+    SSHMaster(const SSHMaster &) = delete;
+    SSHMaster(SSHMaster &&) = delete;
+
+    ~SSHMaster();
+
     struct Connection
     {
-#ifndef _WIN32 // TODO re-enable on Windows, once we can start processes.
         Pid sshPid;
-#endif
         AutoCloseFD out, in;
 
         /**

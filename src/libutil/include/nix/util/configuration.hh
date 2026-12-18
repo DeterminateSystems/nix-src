@@ -74,6 +74,7 @@ public:
     {
         std::string value;
         std::string description;
+        bool excludedFromFullSerialisation = false;
     };
 
     /**
@@ -105,7 +106,7 @@ public:
      * Outputs all settings in a key-value pair format suitable to be used as
      * `nix.conf`
      */
-    virtual std::string toKeyValue() = 0;
+    virtual std::string toKeyValue(bool overriddenOnly = false) = 0;
 
     /**
      * Converts settings to `Args` to be used on the command line interface
@@ -176,7 +177,7 @@ public:
 
     nlohmann::json toJSON() override;
 
-    std::string toKeyValue() override;
+    std::string toKeyValue(bool overriddenOnly = false) override;
 
     void convertToArgs(Args & args, const std::string & category) override;
 };
@@ -198,6 +199,11 @@ public:
     std::optional<ExperimentalFeature> experimentalFeature;
 
     bool isOverridden() const;
+
+    virtual bool excludedFromFullSerialisation() const
+    {
+        return false;
+    }
 
 protected:
 
@@ -489,6 +495,20 @@ public:
 };
 
 /**
+ * A setting whose value is represented as JSON. The type `T` must be supported by `nlohmann::json`'s `get<T>()`.
+ */
+template<typename T>
+class JSONSetting : public Setting<T>
+{
+public:
+    using Setting<T>::Setting;
+
+    T parse(const std::string & str) const override;
+
+    std::string to_string() const override;
+};
+
+/**
  * `AbsolutePath` wraps `std::filesystem::path`, so implicit conversion
  * from `Setting<AbsolutePath>` to `const path &` requires two
  * user-defined conversions (`Setting` -> `AbsolutePath` -> `path`),
@@ -564,7 +584,7 @@ public:
           Example:
 
           ```
-          experimental-features = nix-command flakes
+          experimental-features = ca-derivations
           ```
 
           The following experimental features are available:

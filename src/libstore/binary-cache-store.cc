@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <future>
+#include <array>
 #include <regex>
 #include <sstream>
 #include <variant>
@@ -34,13 +35,13 @@ BinaryCacheStore::BinaryCacheStore(Config & config)
     : config{config}
 {
     if (auto & skf = config.secretKeyFile.get())
-        signers.push_back(std::make_unique<LocalSigner>(SecretKey{readFile(*skf)}));
+        signers.push_back(std::make_unique<LocalSigner>(SecretKey::parse(readFile(*skf))));
 
     if (config.secretKeyFiles != "") {
         std::stringstream ss(config.secretKeyFiles);
         std::string keyPath;
         while (std::getline(ss, keyPath, ',')) {
-            signers.push_back(std::make_unique<LocalSigner>(SecretKey{readFile(keyPath)}));
+            signers.push_back(std::make_unique<LocalSigner>(SecretKey::parse(readFile(keyPath))));
         }
     }
 
@@ -49,8 +50,10 @@ BinaryCacheStore::BinaryCacheStore(Config & config)
     narMagic = sink.s;
 }
 
-void BinaryCacheStore::init()
+std::map<std::string, std::string> BinaryCacheStore::parseNixCacheInfo()
 {
+    std::map<std::string, std::string> fields;
+
     auto cacheInfo = getNixCacheInfo();
     if (!cacheInfo) {
         upsertFile(cacheInfoFile, "StoreDir: " + storeDir + "\n", "text/x-nix-cache-info");
@@ -68,13 +71,31 @@ void BinaryCacheStore::init()
                         config.getHumanReadableURI(),
                         value,
                         storeDir);
-            } else if (name == "WantMassQuery") {
-                config.wantMassQuery.setDefault(value == "1");
-            } else if (name == "Priority") {
-                config.priority.setDefault(std::stoi(value));
+            } else {
+                /* Keep every other field verbatim, including ones we
+                   don't (yet) understand. The known ones are applied
+                   by applyCacheInfoFields(). */
+                fields.insert_or_assign(name, value);
             }
         }
     }
+
+    return fields;
+}
+
+void BinaryCacheStore::applyCacheInfoFields(const std::map<std::string, std::string> & fields)
+{
+    if (auto * value = get(fields, "WantMassQuery"))
+        config.wantMassQuery.setDefault(*value == "1");
+    if (auto * value = get(fields, "Priority")) {
+        if (auto priority = string2Int<int>(*value))
+            config.priority.setDefault(*priority);
+    }
+}
+
+void BinaryCacheStore::init()
+{
+    applyCacheInfoFields(parseNixCacheInfo());
 }
 
 std::optional<std::string> BinaryCacheStore::getNixCacheInfo()
@@ -133,7 +154,8 @@ void BinaryCacheStore::writeNarInfo(ref<NarInfo> narInfo)
 
     upsertFile(narInfoFile, narInfo->to_string(*this), "text/x-nix-narinfo");
 
-    pathInfoCache->lock()->upsert(narInfo->path, PathInfoCacheValue{.value = std::shared_ptr<NarInfo>(narInfo)});
+    if (pathInfoCache)
+        pathInfoCache->lock()->upsert(narInfo->path, PathInfoCacheValue{.value = std::shared_ptr<NarInfo>(narInfo)});
 
     if (diskCache)
         diskCache->upsertNarInfo(
@@ -170,7 +192,30 @@ ref<NarInfo> BinaryCacheStore::uploadData(Source & narSource, RepairFlag repair,
 
     auto now2 = std::chrono::steady_clock::now();
 
-    auto info = mkInfo(narHashSink.finish());
+    auto nar = narHashSink.finish();
+    auto info = mkInfo(nar);
+
+    /* Refuse to publish a .narinfo that doesn't describe the NAR we
+       received, e.g. because the source path was modified after it
+       was registered. Every client would reject such a .narinfo when
+       substituting from it, so fail here instead, before writing
+       anything to the cache. */
+    if (nar.numBytesDigested != info.narSize)
+        throw Error(
+            "size mismatch uploading path '%s' to '%s';\n  specified: %s\n  got:       %s",
+            printStorePath(info.path),
+            config.getHumanReadableURI(),
+            info.narSize,
+            nar.numBytesDigested);
+
+    if (nar.hash != info.narHash)
+        throw Error(
+            "hash mismatch uploading path '%s' to '%s';\n  specified: %s\n  got:       %s",
+            printStorePath(info.path),
+            config.getHumanReadableURI(),
+            info.narHash.to_string(HashFormat::SRI, true),
+            nar.hash.to_string(HashFormat::SRI, true));
+
     auto narInfo = make_ref<NarInfo>(info);
     narInfo->compression = config.compression;
     auto [fileHash, fileSize] = fileHashSink.finish();
@@ -265,14 +310,8 @@ ref<NarInfo> BinaryCacheStore::uploadData(Source & narSource, RepairFlag repair,
     if (repair || !fileExists(narInfo->url)) {
         FdSource source{fdTemp.get()};
         source.restart(); /* Seek back to the start of the file. */
-        stats.narWrite++;
         upsertFile(narInfo->url, source, "application/x-nix-nar", narInfo->fileSize);
-    } else
-        stats.narWriteAverted++;
-
-    stats.narWriteBytes += info.narSize;
-    stats.narWriteCompressedBytes += fileSize;
-    stats.narWriteCompressionTimeMs += duration;
+    }
 
     return narInfo;
 }
@@ -296,8 +335,6 @@ void BinaryCacheStore::uploadNarInfo(ref<NarInfo> narInfo)
 
     /* Atomically write the NAR info file.*/
     writeNarInfo(narInfo);
-
-    stats.narInfoWrite++;
 }
 
 ref<const ValidPathInfo> BinaryCacheStore::addToStoreCommon(
@@ -314,13 +351,7 @@ void BinaryCacheStore::addToStore(
     if (!repair && isValidPath(info.path))
         return;
 
-    addToStoreCommon(narSource, repair, checkSigs, {[&](HashResult nar) {
-                         /* FIXME reinstate these, once we can correctly do hash modulo sink as
-                            needed. We need to throw here in case we uploaded a corrupted store path. */
-                         // assert(info.narHash == nar.first);
-                         // assert(info.narSize == nar.second);
-                         return info;
-                     }});
+    addToStoreCommon(narSource, repair, checkSigs, {[&](HashResult) { return info; }});
 }
 
 void BinaryCacheStore::addMultipleToStore(
@@ -342,7 +373,9 @@ void BinaryCacheStore::addMultipleToStore(
 
     /* The NarInfos produced by uploading the NARs, to be consumed when
        writing the .narinfo files. Populated by the `UploadNar` nodes
-       and read by the corresponding `UploadNarInfo` nodes. */
+       and read by the corresponding `UploadNarInfo` nodes. A path has
+       no entry if its NAR wasn't uploaded because it was already
+       valid. */
     Sync<std::map<StorePath, ref<NarInfo>>> narInfos_;
 
     /* The work graph has two kinds of nodes: uploading the NAR for a
@@ -443,11 +476,13 @@ void BinaryCacheStore::addMultipleToStore(
                         showProgress();
                     },
                     [&](const UploadNarInfo & n) {
-                        auto & info = infosMap.at(n.path)->first;
-                        if (!repair && isValidPath(info.path))
-                            return;
-                        auto narInfo = narInfos_.lock()->at(n.path);
-                        uploadNarInfo(narInfo);
+                        /* Upload the .narinfo only if the `UploadNar`
+                           node uploaded the NAR, i.e. if the path wasn't
+                           valid then. Don't call `isValidPath()` again:
+                           its result may have changed in the meantime. */
+                        auto narInfo = narInfos_.lock()->extract(n.path);
+                        if (narInfo)
+                            uploadNarInfo(narInfo.mapped());
                     },
                 },
                 node);
@@ -461,7 +496,8 @@ StorePath BinaryCacheStore::addToStoreFromDump(
     ContentAddressMethod hashMethod,
     HashAlgorithm hashAlgo,
     const StorePathSet & references,
-    RepairFlag repair)
+    RepairFlag repair,
+    std::shared_ptr<const Provenance> provenance)
 {
     std::optional<Hash> caHash;
     std::string nar;
@@ -524,6 +560,7 @@ StorePath BinaryCacheStore::addToStoreFromDump(
                            }),
                        nar.hash);
                    info.narSize = nar.numBytesDigested;
+                   info.provenance = provenance;
                    return info;
                })
         ->path;
@@ -552,26 +589,13 @@ void BinaryCacheStore::narFromPath(const StorePath & storePath, Sink & sink)
 {
     auto info = queryPathInfo(storePath).cast<const NarInfo>();
 
-    uint64_t narSize = 0;
-
-    LambdaSink uncompressedSink{
-        [&](std::string_view data) {
-            narSize += data.size();
-            sink(data);
-        },
-        [&]() {
-            stats.narRead++;
-            // stats.narReadCompressedBytes += nar->size(); // FIXME
-            stats.narReadBytes += narSize;
-        }};
-
     /* makeDecompressionSink used to treat empty strings as "none". It seems
        impossible that it would actually end up here with an empty string though
        (since an empty `Compression: ' is treated as bzip2 when parsed from a
        .narinfo file and the narinfo disk cache wouldn't handle empty strings).
        TODO: Revisit this and convert to an assert probably or even made
        compression a non-optional field. */
-    auto decompressor = makeDecompressionSink(info->compression.value_or(CompressionAlgo::none), uncompressedSink);
+    auto decompressor = makeDecompressionSink(info->compression.value_or(CompressionAlgo::none), sink);
 
     try {
         getFile(info->url, *decompressor);
@@ -580,8 +604,6 @@ void BinaryCacheStore::narFromPath(const StorePath & storePath, Sink & sink)
     }
 
     decompressor->finish();
-
-    // Note: don't do anything here because it's never reached if we're called as a coroutine.
 }
 
 void BinaryCacheStore::queryPathInfoUncached(
@@ -597,7 +619,7 @@ void BinaryCacheStore::queryPathInfoUncached(
             lvlTalkative,
             actQueryPathInfo,
             fmt("querying info about '%s' on '%s'", storePathS, uri),
-            Logger::Fields{storePathS, uri});
+            std::to_array<Logger::Field>({storePathS, uri}));
         PushActivity pact(act->id);
 
         auto narInfoFile = narInfoFileFor(storePath);
@@ -608,8 +630,6 @@ void BinaryCacheStore::queryPathInfoUncached(
 
                         if (!data)
                             return (*callbackPtr)({});
-
-                        stats.narInfoRead++;
 
                         (*callbackPtr)(
                             (std::shared_ptr<ValidPathInfo>) std::make_shared<NarInfo>(*this, *data, narInfoFile));
@@ -659,6 +679,7 @@ StorePath BinaryCacheStore::addToStore(
                            }),
                        nar.hash);
                    info.narSize = nar.numBytesDigested;
+                   info.provenance = path.getProvenance();
                    return info;
                })
         ->path;
@@ -702,7 +723,7 @@ void BinaryCacheStore::queryRealisationUncached(
     getFile(outputInfoFilePath, std::move(newCallback));
 }
 
-void BinaryCacheStore::registerDrvOutput(const Realisation & info)
+void BinaryCacheStore::registerDrvOutputUnchecked(const Realisation & info)
 {
     if (diskCache)
         diskCache->upsertRealisation(config.getReference().render(/*FIXME withParams=*/false), info);

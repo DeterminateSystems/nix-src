@@ -1,4 +1,5 @@
 #include "nix/util/serialise.hh"
+#include "nix/util/error.hh"
 #include "nix/store/path-with-outputs.hh"
 #include "nix/store/build-result.hh"
 #include "nix/store/common-protocol.hh"
@@ -8,6 +9,8 @@
 #include "nix/util/signature/local-keys.hh"
 
 #include <nlohmann/json.hpp>
+
+#include <utility>
 
 namespace nix {
 
@@ -26,13 +29,15 @@ void CommonProto::Serialise<std::string>::write(
 
 StorePath CommonProto::Serialise<StorePath>::read(const StoreDirConfig & store, CommonProto::ReadConn conn)
 {
-    return store.parseStorePath(readString(conn.from));
+    return conn.shortStorePaths
+               ? StorePath(readString(conn.from, StorePath::MaxBasenameLen))
+               : store.parseStorePathCanonical(readString(conn.from, store.maxCanonicalStorePathLen()));
 }
 
 void CommonProto::Serialise<StorePath>::write(
     const StoreDirConfig & store, CommonProto::WriteConn conn, const StorePath & storePath)
 {
-    conn.to << store.printStorePath(storePath);
+    conn.to << (conn.shortStorePaths ? storePath.to_string() : store.printStorePath(storePath));
 }
 
 ContentAddress CommonProto::Serialise<ContentAddress>::read(const StoreDirConfig & store, CommonProto::ReadConn conn)
@@ -49,14 +54,18 @@ void CommonProto::Serialise<ContentAddress>::write(
 std::optional<StorePath>
 CommonProto::Serialise<std::optional<StorePath>>::read(const StoreDirConfig & store, CommonProto::ReadConn conn)
 {
-    auto s = readString(conn.from);
-    return s == "" ? std::optional<StorePath>{} : store.parseStorePath(s);
+    auto s = readString(conn.from, conn.shortStorePaths ? StorePath::MaxBasenameLen : store.maxCanonicalStorePathLen());
+    return s == ""                ? std::optional<StorePath>{}
+           : conn.shortStorePaths ? StorePath(s)
+                                  : store.parseStorePathCanonical(s);
 }
 
 void CommonProto::Serialise<std::optional<StorePath>>::write(
     const StoreDirConfig & store, CommonProto::WriteConn conn, const std::optional<StorePath> & storePathOpt)
 {
-    conn.to << (storePathOpt ? store.printStorePath(*storePathOpt) : "");
+    conn.to
+        << (storePathOpt ? (conn.shortStorePaths ? storePathOpt->to_string() : store.printStorePath(*storePathOpt))
+                         : "");
 }
 
 std::optional<ContentAddress>
@@ -105,6 +114,8 @@ constexpr static BuildResultStatus buildResultStatusTable[] = {
     BuildResultFailureStatus::NotDeterministic,       // 12
     BuildResultSuccessStatus::ResolvesToAlreadyValid, // 13
     BuildResultFailureStatus::NoSubstituters,         // 14
+    BuildResultFailureStatus::HashMismatch,           // 15
+    BuildResultFailureStatus::Cancelled,              // 16
 };
 
 BuildResultStatus
@@ -134,6 +145,17 @@ void CommonProto::Serialise<BuildResultStatus>::write(
             return;
         }
     unreachable();
+}
+
+Verbosity CommonProto::Serialise<Verbosity>::read(const StoreDirConfig & store, CommonProto::ReadConn conn)
+{
+    return verbosityFromIntClamped(readInt(conn.from));
+}
+
+void CommonProto::Serialise<Verbosity>::write(
+    const StoreDirConfig & store, CommonProto::WriteConn conn, const Verbosity & verbosity)
+{
+    conn.to << std::to_underlying(verbosity);
 }
 
 } // namespace nix

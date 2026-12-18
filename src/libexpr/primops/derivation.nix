@@ -1,5 +1,5 @@
-# This is the implementation of the ‘derivation’ builtin function.
-# It's actually a wrapper around the ‘derivationStrict’ primop.
+# This is the implementation of the `derivation` builtin function.
+# It's actually a wrapper around the `derivationStrict` primop.
 # Note that the following comment will be shown in :doc in the repl, but not in the manual.
 
 /**
@@ -26,6 +26,7 @@
   Note that `derivation` is very bare-bones, and provides almost no commands during the build.
   Most likely, you'll want to use functions like `stdenv.mkDerivation` in Nixpkgs to set up a basic environment.
 */
+drvFunc:
 drvAttrs@{
   outputs ? [ "out" ],
   ...
@@ -33,7 +34,7 @@ drvAttrs@{
 
 let
 
-  strict = derivationStrict drvAttrs;
+  strict = drvFunc drvAttrs;
 
   commonAttrs =
     drvAttrs

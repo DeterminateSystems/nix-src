@@ -15,13 +15,13 @@ class PosIdx
 private:
     uint32_t id;
 
-    explicit PosIdx(uint32_t id)
+public:
+    constexpr explicit PosIdx(uint32_t id)
         : id(id)
     {
     }
 
-public:
-    PosIdx()
+    constexpr PosIdx()
         : id(0)
     {
     }
@@ -44,6 +44,11 @@ public:
     size_t hash() const noexcept
     {
         return std::hash<uint32_t>{}(id);
+    }
+
+    uint32_t get() const
+    {
+        return id;
     }
 };
 

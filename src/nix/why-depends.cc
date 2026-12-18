@@ -110,7 +110,7 @@ struct CmdWhyDepends : SourceExprCommand, MixOperateOnOptions
         auto dependencyPath = *optDependencyPath;
         auto dependencyPathHash = dependencyPath.hashPart();
 
-        auto const inf = std::numeric_limits<size_t>::max();
+        const auto inf = std::numeric_limits<size_t>::max();
 
         struct Node
         {
@@ -286,7 +286,7 @@ struct CmdWhyDepends : SourceExprCommand, MixOperateOnOptions
         RunPager pager;
         try {
             if (!precise) {
-                logger->cout("%s", store->printStorePath(graph.at(packagePath).path));
+                logger->cout(store->printStorePath(graph.at(packagePath).path));
             }
             printNode(graph.at(packagePath), "", "");
         } catch (BailOut &) {

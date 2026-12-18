@@ -10,6 +10,9 @@ headers = files(
   'git-lfs-fetch.hh',
   'git-utils.hh',
   'input-cache.hh',
+  'merkle-tar-adapter.hh',
+  'provenance.hh',
   'registry.hh',
+  'tarball-cache.hh',
   'tarball.hh',
 )

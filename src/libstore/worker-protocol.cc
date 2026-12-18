@@ -10,6 +10,7 @@
 #include "nix/store/path-info.hh"
 #include "nix/util/json-utils.hh"
 #include "nix/util/util.hh"
+#include "nix/util/provenance.hh"
 
 #include <chrono>
 #include <cstdint>
@@ -25,10 +26,16 @@ const WorkerProto::Version WorkerProto::latest = {
         },
     .features =
         {
-            std::string{
-                WorkerProto::featureRealisationWithPath,
-            },
+            std::string{WorkerProto::featureRealisationWithPath},
             std::string{WorkerProto::featureDeleteDeadSpecificReferrers},
+            std::string{WorkerProto::featureQueryActiveBuilds},
+            std::string{WorkerProto::featureProvenance},
+            std::string{WorkerProto::featureVersionedAddToStoreMultiple},
+            std::string{WorkerProto::featureAddTempRoots},
+            std::string{WorkerProto::featureQueryPathInfos},
+            std::string{WorkerProto::featureOpenTelemetry},
+            std::string{WorkerProto::featureNamedActivities},
+            std::string{WorkerProto::featureStringlyResults},
         },
 };
 
@@ -37,6 +44,21 @@ const WorkerProto::Version WorkerProto::minimum = {
         {
             .major = 1,
             .minor = 18,
+        },
+};
+
+const WorkerProto::Version WorkerProto::builderRpcV0 = {
+    .number =
+        {
+            .major = 1,
+            .minor = 38,
+        },
+    .features =
+        {
+            std::string{WorkerProto::featureRealisationWithPath},
+            std::string{WorkerProto::featureDisableSetOptions},
+            std::string{WorkerProto::featureAddToStoreScanning},
+            std::string{WorkerProto::featureSubmitOutput},
         },
 };
 
@@ -227,6 +249,45 @@ void WorkerProto::Serialise<DerivedPath>::write(
     }
 }
 
+SingleDerivedPath
+WorkerProto::Serialise<SingleDerivedPath>::read(const StoreDirConfig & store, WorkerProto::ReadConn conn)
+{
+    auto tag = readNum<uint8_t>(conn.from);
+    switch (tag) {
+    case 0:
+        return SingleDerivedPath::Opaque{
+            .path = WorkerProto::Serialise<StorePath>::read(store, conn),
+        };
+    case 1: {
+        auto drvPath = make_ref<SingleDerivedPath>(WorkerProto::Serialise<SingleDerivedPath>::read(store, conn));
+        return SingleDerivedPath::Built{
+            .drvPath = std::move(drvPath),
+            .output = readString(conn.from),
+        };
+    }
+    default:
+        throw Error("Invalid tag %d for single derived path", tag);
+    }
+}
+
+void WorkerProto::Serialise<SingleDerivedPath>::write(
+    const StoreDirConfig & store, WorkerProto::WriteConn conn, const SingleDerivedPath & req)
+{
+    std::visit(
+        overloaded{
+            [&](const SingleDerivedPath::Opaque & o) {
+                conn.to << uint8_t{0};
+                WorkerProto::write(store, conn, o.path);
+            },
+            [&](const SingleDerivedPath::Built & b) {
+                conn.to << uint8_t{1};
+                WorkerProto::write(store, conn, *b.drvPath);
+                conn.to << b.output;
+            },
+        },
+        req.raw());
+}
+
 KeyedBuildResult
 WorkerProto::Serialise<KeyedBuildResult>::read(const StoreDirConfig & store, WorkerProto::ReadConn conn)
 {
@@ -379,6 +440,8 @@ UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const St
         info.sigs = WorkerProto::Serialise<std::set<Signature>>::read(store, conn);
         info.ca = ContentAddress::parseOpt(readString(conn.from));
     }
+    if (conn.version.features.contains(WorkerProto::featureProvenance))
+        info.provenance = Provenance::from_json_str_optional(readString(conn.from));
     return info;
 }
 
@@ -394,6 +457,8 @@ void WorkerProto::Serialise<UnkeyedValidPathInfo>::write(
         WorkerProto::write(store, conn, pathInfo.sigs);
         conn.to << renderContentAddress(pathInfo.ca);
     }
+    if (conn.version.features.contains(WorkerProto::featureProvenance))
+        conn.to << (pathInfo.provenance ? pathInfo.provenance->to_json_str() : "");
 }
 
 WorkerProto::ClientHandshakeInfo

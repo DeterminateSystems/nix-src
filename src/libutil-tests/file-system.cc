@@ -1,11 +1,12 @@
 #include "nix/util/serialise.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/system-error.hh"
 
 #include <limits.h>
 #include <gtest/gtest.h>
 #include <rapidcheck/gtest.h>
 
-using namespace std::string_view_literals;
+#include <ranges>
 
 #ifdef _WIN32
 #  define FS_SEP L"\\"
@@ -111,6 +112,8 @@ TEST(canonPath, removesDots2)
 
 TEST(canonPath, requiresAbsolutePath)
 {
+    using namespace std::string_view_literals;
+
     ASSERT_ANY_THROW(canonPath("."sv));
     ASSERT_ANY_THROW(canonPath(".."sv));
     ASSERT_ANY_THROW(canonPath("../"sv));
@@ -265,7 +268,7 @@ TEST(chmodIfNeeded, works)
 #ifdef _WIN32
     // Windows doesn't support Unix-style permission bits - lstat always
     // returns the same mode regardless of what chmod sets.
-    GTEST_SKIP() << "Broken on Windows";
+    GTEST_SKIP() << "chmod on Windows not expected to work";
 #endif
     auto [autoClose_, tmpFile] = nix::createTempFile();
     auto deleteTmpFile = AutoDelete(tmpFile);
@@ -307,6 +310,32 @@ TEST(DirectoryIterator, nonexistent)
     ASSERT_THROW(DirectoryIterator("/schnitzel/darmstadt/pommes"), SystemError);
 }
 
+#ifdef __linux__
+TEST(DirectoryIterator, readError)
+{
+    auto tmpDir = nix::createTempDir();
+    nix::AutoDelete delTmpDir(tmpDir, true);
+
+    nix::writeFile(tmpDir / "somefile", "");
+
+    DirectoryIterator it(tmpDir);
+
+    /* Make the next read of the directory fail by closing the FD of the iterator's directory stream. */
+    auto target = std::filesystem::canonical(tmpDir);
+    bool closed = false;
+    for (auto & fd : DirectoryIterator("/proc/self/fd")) {
+        std::error_code ec;
+        if (std::filesystem::read_symlink(fd.path(), ec) == target) {
+            ::close(std::stoi(fd.path().filename().string()));
+            closed = true;
+        }
+    }
+    ASSERT_TRUE(closed);
+
+    ASSERT_THROW((void) std::distance(it, DirectoryIterator{}), SystemError);
+}
+#endif
+
 /* ----------------------------------------------------------------------------
  * createAnonymousTempFile
  * --------------------------------------------------------------------------*/
@@ -315,12 +344,12 @@ TEST(createAnonymousTempFile, works)
 {
     auto fd = createAnonymousTempFile();
     writeFull(fd.get(), "test");
-    lseek(fd.get(), 0, SEEK_SET);
+    ASSERT_TRUE(seek(fd.get(), 0, SEEK_SET));
     FdSource source{fd.get()};
     EXPECT_EQ(source.drain(), "test");
-    lseek(fd.get(), 0, SEEK_END);
+    ASSERT_TRUE(seek(fd.get(), 0, SEEK_END));
     writeFull(fd.get(), "test");
-    lseek(fd.get(), 0, SEEK_SET);
+    ASSERT_TRUE(seek(fd.get(), 0, SEEK_SET));
     EXPECT_EQ(source.drain(), "testtest");
 }
 
@@ -332,7 +361,7 @@ TEST(FdSource, restartWorks)
 {
     auto fd = createAnonymousTempFile();
     writeFull(fd.get(), "hello world");
-    lseek(fd.get(), 0, SEEK_SET);
+    ASSERT_TRUE(seek(fd.get(), 0, SEEK_SET));
     FdSource source{fd.get()};
     EXPECT_EQ(source.drain(), "hello world");
     source.restart();
@@ -346,5 +375,93 @@ TEST(createTempDir, works)
     nix::AutoDelete delTmpDir(tmpDir, /*recursive=*/true);
     ASSERT_TRUE(std::filesystem::is_directory(tmpDir));
 }
+
+/* ----------------------------------------------------------------------------
+ * movePath
+ * --------------------------------------------------------------------------*/
+
+class MovePathTest : public ::testing::Test
+{
+protected:
+    std::filesystem::path tmpDir;
+    nix::AutoDelete delTmpDir;
+
+private:
+    void SetUp() override
+    {
+        tmpDir = createTempDir();
+        delTmpDir = {tmpDir, /*recursive=*/true};
+    }
+
+    void TearDown() override
+    {
+        delTmpDir.deletePath();
+    }
+};
+
+TEST_F(MovePathTest, works)
+{
+    auto regSrc = tmpDir / OS_STR("reg1");
+    auto regAnother = tmpDir / OS_STR("reg2");
+    writeFile(regSrc, "hello1");
+    writeFile(regAnother, "hello2");
+    // Overwrite existing.
+    movePath(regAnother, regSrc);
+
+    auto dirSrc = tmpDir / OS_STR("dir");
+    createDir(dirSrc);
+    writeFile(dirSrc / OS_STR("reg"), "hello3");
+    auto dst = tmpDir / OS_STR("renamed");
+    movePath(regSrc, dst);
+    ASSERT_FALSE(pathExists(regSrc));
+    ASSERT_EQ(readFile(dst), "hello2");
+
+    // Non-empty directory can't replace a regular file.
+    unlink(dst);
+    movePath(dirSrc, dst);
+    auto files = std::ranges::to<std::vector<std::filesystem::path>>(DirectoryIterator{dst});
+    ASSERT_EQ(files, std::vector{dst / OS_STR("reg")});
+}
+
+#ifndef _WIN32
+
+TEST_F(MovePathTest, nonWritableDirectories)
+{
+    // Non-writable source directory.
+    auto srcDir = tmpDir / "src";
+    auto dstDir = tmpDir / "dst";
+    createDir(srcDir, 0500);
+    movePath(srcDir, dstDir);
+    ASSERT_FALSE(pathExists(srcDir));
+    ASSERT_EQ(lstat(dstDir).st_mode & 0777, 0500);
+
+    ASSERT_THROW(movePath(dstDir, tmpDir / "nonexistent" / "dir"), SysError);
+    // Permissions are restored on rename errors.
+    ASSERT_EQ(lstat(dstDir).st_mode & 0777, 0500);
+}
+
+TEST_F(MovePathTest, symlinkReplacesSymlink)
+{
+    auto srcLink = tmpDir / "link";
+    auto dstLink = tmpDir / "dst";
+    createSymlink("dangling", srcLink);
+    createSymlink("other", dstLink);
+
+    movePath(srcLink, dstLink);
+    ASSERT_EQ(readLink(dstLink), "dangling");
+}
+
+TEST_F(MovePathTest, symlinkReplacesRegular)
+{
+    auto srcLink = tmpDir / "link";
+    auto dst = tmpDir / "dst";
+    createSymlink("hello", srcLink);
+    writeFile(dst, "test");
+
+    movePath(srcLink, dst);
+    ASSERT_EQ(readLink(dst), "hello");
+}
+
+#endif
 
 } // namespace nix

@@ -1,3 +1,4 @@
+#include "nix/store/build/worker.hh"
 #include "nix/util/logging.hh"
 #include "nix/util/signature/local-keys.hh"
 #include "nix/util/source-accessor.hh"
@@ -5,7 +6,10 @@
 #include "nix/store/derived-path.hh"
 #include "nix/store/realisation.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/resolution.hh"
+#include "nix/store/derivation/aterm.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/build.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/outputs-query.hh"
 #include "nix/util/util.hh"
@@ -18,10 +22,13 @@
 #include "nix/util/signals.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/file-system.hh"
+#include "nix/store/provenance.hh"
 
 #include "store-config-private.hh"
 
 #include <filesystem>
+#include <array>
+
 #include <nlohmann/json.hpp>
 
 #ifdef _WIN32
@@ -38,13 +45,13 @@ void InvalidPath::anchor() {}
 
 void Unsupported::anchor() {}
 
-void SubstituteGone::anchor() {}
-
-void SubstituterDisabled::anchor() {}
+void HashMismatchError::anchor() {}
 
 void InvalidStoreReference::anchor() {}
 
 void StoreConfigBase::anchor() {}
+
+void Builder::anchor() {}
 
 static std::string canonStoreDir(std::string path)
 {
@@ -142,6 +149,31 @@ std::pair<StorePath, CanonPath> StoreDirConfig::toStorePath(std::string_view pat
         return {parseStorePath(path.substr(0, slash)), CanonPath{path.substr(slash)}};
 }
 
+std::expected<std::pair<StorePath, CanonPath>, BadStorePathReason>
+StoreDirConfig::maybeToStorePath(const CanonPath & path) const
+{
+    std::string_view s = path.abs();
+    if (s.size() <= storeDir.size() + 1 || !s.starts_with(storeDir) || s[storeDir.size()] != '/')
+        return std::unexpected(BadStorePathReason::NotInStore);
+    auto rest = s.substr(storeDir.size() + 1);
+    auto slash = rest.find('/');
+    return StorePath::parse(rest.substr(0, slash)).transform([&](StorePath && storePath) {
+        return std::pair{
+            std::move(storePath),
+            /* A suffix of a canonical path starting at a slash is
+               canonical. */
+            slash == rest.npos ? CanonPath::root
+                               : CanonPath(CanonPath::unchecked_t(), std::string(rest.substr(slash)))};
+    });
+}
+
+ref<Builder> Store::getBuilder(std::shared_ptr<Store> evalStore)
+{
+    auto store = ref<Store>(shared_from_this());
+    auto evalStoreRef = evalStore ? ref<Store>(std::move(evalStore)) : store;
+    return make_ref<LocalBuilder>(store, evalStoreRef);
+}
+
 std::filesystem::path Store::followLinksToStore(std::string_view _path) const
 {
     auto path = absPath(std::string(_path));
@@ -197,13 +229,23 @@ StorePath Store::addToStore(
     std::optional<StorePath> storePath;
     auto sink = sourceToSink([&](Source & source) {
         LengthSource lengthSource(source);
-        storePath = addToStoreFromDump(lengthSource, name, fsm, method, hashAlgo, references, repair);
-        if (settings.warnLargePathThreshold && lengthSource.total >= settings.warnLargePathThreshold)
-            warn("copied large path '%s' to the store (%s)", path, renderSize(lengthSource.total));
+        storePath =
+            addToStoreFromDump(lengthSource, name, fsm, method, hashAlgo, references, repair, path.getProvenance());
+        if (settings.warnLargePathThreshold && lengthSource.total >= settings.warnLargePathThreshold) {
+            static bool failOnLargePath = getEnv("_NIX_TEST_FAIL_ON_LARGE_PATH").value_or("") == "1";
+            if (failOnLargePath)
+                throw Error("doesn't copy large path '%s' to the store (%d)", path, renderSize(lengthSource.total));
+            warn("copied large path '%s' to the store (%d)", path, renderSize(lengthSource.total));
+        }
     });
     dumpPath(path, *sink, fsm, filter);
     sink->finish();
     return storePath.value();
+}
+
+void Store::addTempRoots(const StorePathSet & paths, bool skipIfSlow)
+{
+    debug("not creating temporary roots, store doesn't support GC");
 }
 
 void Store::addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs)
@@ -362,6 +404,7 @@ ValidPathInfo Store::addToStoreSlow(
             }),
         narHash);
     info.narSize = narSize;
+    info.provenance = srcPath.getProvenance();
 
     if (!isValidPath(info.path)) {
         auto source = sinkToSource([&](Sink & scratchpadSink) { srcPath.dumpPath(scratchpadSink); });
@@ -385,8 +428,13 @@ StringSet Store::Config::getDefaultSystemFeatures()
     if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations))
         res.insert("ca-derivations");
 
-    if (experimentalFeatureSettings.isEnabled(Xp::RecursiveNix))
+    if (experimentalFeatureSettings.isEnabled(Xp::RecursiveNix)) {
         res.insert("recursive-nix");
+    }
+
+    if (experimentalFeatureSettings.isEnabled(Xp::DynamicDerivations)) {
+        res.insert(std::string{drvFeatureBuilderRpcV0});
+    }
 
     return res;
 }
@@ -394,7 +442,10 @@ StringSet Store::Config::getDefaultSystemFeatures()
 Store::Store(const Store::Config & config)
     : StoreDirConfig{config}
     , config{config}
-    , pathInfoCache(make_ref<decltype(pathInfoCache)::element_type>((size_t) config.pathInfoCacheSize))
+    , pathInfoCache(
+          config.pathInfoCacheSize
+              ? std::make_shared<decltype(pathInfoCache)::element_type>((size_t) config.pathInfoCacheSize)
+              : nullptr)
 {
     assertLibStoreInitialized();
 }
@@ -419,14 +470,15 @@ bool Store::PathInfoCacheValue::isKnownNow(const NarInfoDiskCacheSettings & sett
 
 void Store::invalidatePathInfoCacheFor(const StorePath & path)
 {
-    pathInfoCache->lock()->erase(path);
+    if (pathInfoCache)
+        pathInfoCache->lock()->erase(path);
 }
 
 std::map<std::string, std::optional<StorePath>> Store::queryStaticPartialDerivationOutputMap(const StorePath & path)
 {
     std::map<std::string, std::optional<StorePath>> outputs;
     auto drv = readInvalidDerivation(path);
-    for (auto & [outputName, output] : drv.outputsAndOptPaths(*this)) {
+    for (auto & [outputName, output] : outputsAndOptPaths(drv, *this)) {
         outputs.emplace(outputName, output.second);
     }
     return outputs;
@@ -436,7 +488,7 @@ std::optional<StorePath>
 Store::queryStaticPartialDerivationOutput(const StorePath & path, const std::string & outputName)
 {
     auto drv = readInvalidDerivation(path);
-    auto outputs = drv.outputsAndOptPaths(*this);
+    auto outputs = outputsAndOptPaths(drv, *this);
     auto it = outputs.find(outputName);
     if (it == outputs.end())
         throw Error("derivation '%s' does not have an output named '%s'", printStorePath(path), outputName);
@@ -517,21 +569,21 @@ StorePathSet Store::querySubstitutablePaths(const StorePathSet & paths)
 
 bool Store::isValidPath(const StorePath & storePath)
 {
-    auto res = pathInfoCache->lock()->get(storePath);
-    if (res && res->isKnownNow(settings.getNarInfoDiskCacheSettings())) {
-        stats.narInfoReadAverted++;
-        return res->didExist();
+    if (pathInfoCache) {
+        auto res = pathInfoCache->lock()->get(storePath);
+        if (res && res->isKnownNow(settings.getNarInfoDiskCacheSettings()))
+            return res->didExist();
     }
 
     if (diskCache) {
         auto res = diskCache->lookupNarInfo(
             config.getReference().render(/*FIXME withParams=*/false), std::string(storePath.hashPart()));
         if (res.first != NarInfoDiskCache::oUnknown) {
-            stats.narInfoReadAverted++;
-            pathInfoCache->lock()->upsert(
-                storePath,
-                res.first == NarInfoDiskCache::oInvalid ? PathInfoCacheValue{}
-                                                        : PathInfoCacheValue{.value = res.second});
+            if (pathInfoCache)
+                pathInfoCache->lock()->upsert(
+                    storePath,
+                    res.first == NarInfoDiskCache::oInvalid ? PathInfoCacheValue{}
+                                                            : PathInfoCacheValue{.value = res.second});
             return res.first == NarInfoDiskCache::oValid;
         }
     }
@@ -573,6 +625,23 @@ ref<const ValidPathInfo> Store::queryPathInfo(const StorePath & storePath)
     return promise.get_future().get();
 }
 
+std::shared_ptr<const ValidPathInfo> Store::maybeQueryPathInfo(const StorePath & storePath)
+{
+    std::promise<std::shared_ptr<const ValidPathInfo>> promise;
+
+    queryPathInfo(storePath, {[&](std::future<ref<const ValidPathInfo>> result) {
+                      try {
+                          promise.set_value(result.get());
+                      } catch (InvalidPath &) {
+                          promise.set_value(nullptr);
+                      } catch (...) {
+                          promise.set_exception(std::current_exception());
+                      }
+                  }});
+
+    return promise.get_future().get();
+}
+
 static bool goodStorePath(const StorePath & expected, const StorePath & actual)
 {
     return expected.hashPart() == actual.hashPart()
@@ -583,23 +652,25 @@ std::optional<std::shared_ptr<const ValidPathInfo>> Store::queryPathInfoFromClie
 {
     auto hashPart = std::string(storePath.hashPart());
 
-    auto res = pathInfoCache->lock()->get(storePath);
-    if (res && res->isKnownNow(settings.getNarInfoDiskCacheSettings())) {
-        stats.narInfoReadAverted++;
-        if (res->didExist())
-            return std::make_optional(res->value);
-        else
-            return std::make_optional(nullptr);
+    if (pathInfoCache) {
+        auto res = pathInfoCache->lock()->get(storePath);
+        if (res && res->isKnownNow(settings.getNarInfoDiskCacheSettings())) {
+            if (res->didExist())
+                return std::make_optional(res->value);
+            else
+                return std::make_optional(nullptr);
+        }
     }
 
     if (diskCache) {
         auto res = diskCache->lookupNarInfo(config.getReference().render(/*FIXME withParams=*/false), hashPart);
         if (res.first != NarInfoDiskCache::oUnknown) {
-            stats.narInfoReadAverted++;
-            pathInfoCache->lock()->upsert(
-                storePath,
-                res.first == NarInfoDiskCache::oInvalid ? PathInfoCacheValue{}
-                                                        : PathInfoCacheValue{.value = res.second});
+            if (pathInfoCache)
+                pathInfoCache->lock()->upsert(
+                    storePath,
+                    res.first == NarInfoDiskCache::oInvalid ? PathInfoCacheValue{}
+                                                            : PathInfoCacheValue{.value = res.second});
+
             if (res.first == NarInfoDiskCache::oInvalid || !goodStorePath(storePath, res.second->path))
                 return std::make_optional(nullptr);
             assert(res.second);
@@ -637,18 +708,36 @@ void Store::queryPathInfo(const StorePath & storePath, Callback<ref<const ValidP
                 if (diskCache)
                     diskCache->upsertNarInfo(config.getReference().render(/*FIXME withParams=*/false), hashPart, info);
 
-                pathInfoCache->lock()->upsert(storePath, PathInfoCacheValue{.value = info});
+                if (pathInfoCache)
+                    pathInfoCache->lock()->upsert(storePath, PathInfoCacheValue{.value = info});
 
-                if (!info || !goodStorePath(storePath, info->path)) {
-                    stats.narInfoMissing++;
+                if (!info || !goodStorePath(storePath, info->path))
                     throw InvalidPath("path '%s' is not valid", printStorePath(storePath));
-                }
 
                 (*callbackPtr)(ref<const ValidPathInfo>(info));
             } catch (...) {
                 callbackPtr->rethrow();
             }
         }});
+}
+
+asio::awaitable<void> Store::queryPathInfos(
+    const std::set<StorePath> & paths,
+    fun<void(std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>>)> callback)
+{
+    /* Default implementation: query each path individually, reporting
+       each result as it arrives. */
+    co_await forEachAsync(paths, [&](const StorePath & path) -> asio::awaitable<void> {
+        std::shared_ptr<const ValidPathInfo> info;
+        try {
+            auto i = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
+                [&](Callback<ref<const ValidPathInfo>> cb) { queryPathInfo(path, std::move(cb)); });
+            info = i.get_ptr();
+        } catch (InvalidPath &) {
+        }
+        std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> result{{path, info}};
+        callback(std::move(result));
+    });
 }
 
 void Store::queryRealisation(
@@ -734,7 +823,7 @@ void Store::substitutePaths(const StorePathSet & paths)
             std::vector<DerivedPath> subs;
             for (auto & p : missing.willSubstitute)
                 subs.emplace_back(DerivedPath::Opaque{p});
-            buildPaths(subs);
+            getBuilder()->buildPaths(subs, bmNormal);
         } catch (Error & e) {
             logWarning(e.info());
         }
@@ -850,7 +939,7 @@ StorePathSet Store::exportReferences(const StorePathSet & storePaths, const Stor
     for (auto & j : paths2) {
         if (j.isDerivation()) {
             Derivation drv = derivationFromPath(j);
-            for (auto & k : drv.outputsAndOptPaths(*this)) {
+            for (auto & k : outputsAndOptPaths(drv, *this)) {
                 if (!k.second.second)
                     /* FIXME: I am confused why we are calling
                        `computeFSClosure` on the output path, rather than
@@ -863,12 +952,6 @@ StorePathSet Store::exportReferences(const StorePathSet & storePaths, const Stor
     }
 
     return paths;
-}
-
-const Store::Stats & Store::getStats()
-{
-    stats.pathInfoCacheSize = pathInfoCache->readLock()->size();
-    return stats;
 }
 
 static std::string
@@ -900,13 +983,62 @@ makeCopyPathMessage(const StoreConfig & srcCfg, const StoreConfig & dstCfg, std:
         "copying path '%s' from '%s' to '%s'", storePath, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI());
 }
 
-void copyStorePath(
+/**
+ * Wrap upstream provenance in a "copied" provenance record to record
+ * where the path was copied from. But uninformative origins like
+ * LocalStore are omitted.
+ */
+static std::shared_ptr<const Provenance>
+addCopiedProvenance(std::shared_ptr<const Provenance> provenance, Store & srcStore)
+{
+    if (!srcStore.includeInProvenance())
+        return provenance;
+    return std::make_shared<const CopiedProvenance>(srcStore.config.getReference().render(false), provenance);
+}
+
+/**
+ * Return the path under which the path described by `info` (obtained
+ * from `srcStore`) is to be added to `dstStore`. This differs from
+ * `info.path` only for content-addressed paths without references
+ * when the two stores have different store directories.
+ */
+static StorePath computeStorePathForDst(const Store & srcStore, const Store & dstStore, const ValidPathInfo & info)
+{
+    if (!info.ca || !info.references.empty())
+        return info.path;
+
+    auto storePathForDst =
+        dstStore.makeFixedOutputPathFromCA(info.path.name(), info.contentAddressWithReferences().value());
+
+    if (storePathForDst != info.path) {
+        /* With the same store directory, the content address must
+           produce the same path. If it doesn't, the source store's
+           metadata is corrupt (e.g. a .narinfo with a wrong 'CA'
+           field). */
+        if (dstStore.storeDir == srcStore.storeDir)
+            throw Error(
+                "path '%s' in '%s' claims to be content-addressed but isn't: its content address '%s' corresponds to path '%s'",
+                srcStore.printStorePath(info.path),
+                srcStore.config.getHumanReadableURI(),
+                renderContentAddress(info.ca),
+                dstStore.printStorePath(storePathForDst));
+        debug(
+            "replaced path '%s' to '%s' for substituter '%s'",
+            srcStore.printStorePath(info.path),
+            dstStore.printStorePath(storePathForDst),
+            dstStore.config.getHumanReadableURI());
+    }
+
+    return storePathForDst;
+}
+
+std::shared_ptr<const ValidPathInfo> copyStorePath(
     Store & srcStore, Store & dstStore, const StorePath & storePath, RepairFlag repair, CheckSigsFlag checkSigs)
 {
     /* Bail out early (before starting a download from srcStore) if
        dstStore already has this path. */
     if (!repair && dstStore.isValidPath(storePath))
-        return;
+        return nullptr;
 
     const auto & srcCfg = srcStore.config;
     const auto & dstCfg = dstStore.config;
@@ -916,28 +1048,20 @@ void copyStorePath(
         lvlInfo,
         actCopyPath,
         makeCopyPathMessage(srcCfg, dstCfg, storePathS),
-        {storePathS, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI()});
+        std::to_array<Logger::Field>({storePathS, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI()}));
     PushActivity pact(act.id);
 
-    auto info = srcStore.queryPathInfo(storePath);
+    auto srcInfo = srcStore.queryPathInfo(storePath);
+    auto info = std::make_shared<ValidPathInfo>(*srcInfo);
 
     uint64_t total = 0;
 
     // recompute store path on the chance dstStore does it differently
-    if (info->ca && info->references.empty()) {
-        auto info2 = make_ref<ValidPathInfo>(*info);
-        info2->path =
-            dstStore.makeFixedOutputPathFromCA(info->path.name(), info->contentAddressWithReferences().value());
-        if (dstStore.storeDir == srcStore.storeDir)
-            assert(info->path == info2->path);
-        info = info2;
-    }
+    info->path = computeStorePathForDst(srcStore, dstStore, *srcInfo);
 
-    if (info->ultimate) {
-        auto info2 = make_ref<ValidPathInfo>(*info);
-        info2->ultimate = false;
-        info = info2;
-    }
+    info->ultimate = false;
+
+    info->provenance = addCopiedProvenance(info->provenance, srcStore);
 
     if (getEnv("_NIX_TEST_CONCURRENT_SUBSTITUTION"))
         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -959,6 +1083,8 @@ void copyStorePath(
         });
 
     dstStore.addToStore(*info, *source, repair, checkSigs);
+
+    return info;
 }
 
 std::map<StorePath, StorePath> copyPaths(
@@ -1011,6 +1137,10 @@ std::map<StorePath, StorePath> copyPaths(
     CheckSigsFlag checkSigs,
     SubstituteFlag substitute)
 {
+    /* This is optional to avoid a performance regression when talking to old daemons that don't have the AddTempRoots
+     * operation. */
+    dstStore.addTempRoots(storePaths, true);
+
     auto valid = dstStore.queryValidPaths(storePaths, substitute);
 
     StorePathSet missing;
@@ -1034,37 +1164,20 @@ std::map<StorePath, StorePath> copyPaths(
 
     Store::PathsSource pathsToCopy;
 
-    auto computeStorePathForDst = [&](const ValidPathInfo & currentPathInfo) -> StorePath {
-        auto storePathForSrc = currentPathInfo.path;
-        auto storePathForDst = storePathForSrc;
-        if (currentPathInfo.ca && currentPathInfo.references.empty()) {
-            storePathForDst = dstStore.makeFixedOutputPathFromCA(
-                currentPathInfo.path.name(), currentPathInfo.contentAddressWithReferences().value());
-            if (dstStore.storeDir == srcStore.storeDir)
-                assert(storePathForDst == storePathForSrc);
-            if (storePathForDst != storePathForSrc)
-                debug(
-                    "replaced path '%s' to '%s' for substituter '%s'",
-                    srcStore.printStorePath(storePathForSrc),
-                    dstStore.printStorePath(storePathForDst),
-                    dstStore.config.getHumanReadableURI());
-        }
-        return storePathForDst;
-    };
-
     for (auto & missingPath : sortedMissing | std::views::reverse) {
         auto info = srcStore.queryPathInfo(missingPath);
 
-        auto storePathForDst = computeStorePathForDst(*info);
+        auto storePathForDst = computeStorePathForDst(srcStore, dstStore, *info);
         pathsMap.insert_or_assign(missingPath, storePathForDst);
 
         ValidPathInfo infoForDst = *info;
         infoForDst.path = storePathForDst;
+        infoForDst.provenance = addCopiedProvenance(info->provenance, srcStore);
 
         auto source = sinkToSource([&, narSize = info->narSize](Sink & sink) {
             // We can reasonably assume that the copy will happen whenever we
             // read the path, so log something about that at that point
-            uint64_t total = 0;
+            uint64_t total = 0, latch = 0;
             const auto & srcCfg = srcStore.config;
             const auto & dstCfg = dstStore.config;
             auto storePathS = srcStore.printStorePath(missingPath);
@@ -1073,16 +1186,27 @@ std::map<StorePath, StorePath> copyPaths(
                 lvlInfo,
                 actCopyPath,
                 makeCopyPathMessage(srcCfg, dstCfg, storePathS),
-                {storePathS, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI()});
+                std::to_array<Logger::Field>({storePathS, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI()}));
             PushActivity pact(act.id);
 
             LambdaSink progressSink([&](std::string_view data) {
+                /* Accumulate progress. narFromPath implementation will almost
+                   certainly either emit dumpPath or tee parseDump, which gives
+                   us data in small pieces like NAR framing. 128 KiB seems like
+                   a reasonable threshold. */
+                static constexpr size_t progressThreshold = 128 * 1024;
                 total += data.size();
-                act.progress(total, narSize);
+                latch += data.size();
+                /* Emit progress update once we cross the threshold. */
+                if (latch >= progressThreshold) {
+                    latch = 0;
+                    act.progress(total, narSize);
+                }
             });
             TeeSink tee{sink, progressSink};
 
             srcStore.narFromPath(missingPath, tee);
+            act.progress(total, narSize);
         });
         pathsToCopy.emplace_back(std::move(infoForDst), std::move(source));
     }
@@ -1176,7 +1300,7 @@ decodeValidPathInfo(const Store & store, std::istream & str, std::optional<HashR
 
 Derivation Store::derivationFromPath(const StorePath & drvPath)
 {
-    ensurePath(drvPath);
+    getBuilder()->ensurePath(drvPath);
     return readDerivation(drvPath);
 }
 
@@ -1190,7 +1314,7 @@ static Derivation readDerivationCommon(Store & store, const StorePath & drvPath,
         if (contents.empty())
             throw FormatError("file is empty (possible filesystem corruption)");
 
-        return parseDerivation(store, std::move(contents), Derivation::nameFromPath(drvPath));
+        return derivation::parse(store, std::move(contents), Derivation::nameFromPath(drvPath));
     } catch (FormatError & e) {
         throw Error("error parsing derivation '%s': %s", store.printStorePath(drvPath), e.message());
     }
@@ -1214,12 +1338,12 @@ std::optional<StorePath> Store::getBuildDerivationPath(const StorePath & path)
         return path;
 
     auto drv = readDerivation(path);
-    if (!drv.type().hasKnownOutputPaths()) {
+    if (!type(drv).hasKnownOutputPaths()) {
         // The build log is actually attached to the corresponding
         // resolved derivation, so we need to get it first
-        auto resolvedDrv = drv.tryResolve(*this);
+        auto resolvedDrv = tryResolve(drv, *this);
         if (resolvedDrv)
-            return nix::computeStorePath(*this, Derivation{*resolvedDrv});
+            return nix::computeStorePath(*this, unresolve(*resolvedDrv));
     }
 
     return path;
@@ -1242,8 +1366,7 @@ void Store::signPathInfo(ValidPathInfo & info)
     auto secretKeyFiles = settings.secretKeyFiles;
 
     for (auto & secretKeyFile : secretKeyFiles.get()) {
-        SecretKey secretKey(readFile(secretKeyFile));
-        LocalSigner signer(std::move(secretKey));
+        LocalSigner signer(SecretKey::parse(readFile(secretKeyFile)));
         info.sign(*this, signer);
     }
 }
@@ -1255,8 +1378,7 @@ void Store::signRealisation(Realisation & realisation)
     auto secretKeyFiles = settings.secretKeyFiles;
 
     for (auto & secretKeyFile : secretKeyFiles.get()) {
-        SecretKey secretKey(readFile(secretKeyFile));
-        LocalSigner signer(std::move(secretKey));
+        LocalSigner signer(SecretKey::parse(readFile(secretKeyFile)));
         realisation.sign(realisation.id, signer);
     }
 }

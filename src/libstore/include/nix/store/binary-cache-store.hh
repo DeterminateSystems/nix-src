@@ -115,11 +115,21 @@ protected:
      * the build trace entries themselves than the entire directory, for
      * a smoother migration path.
      */
-    constexpr const static std::string realisationsPrefix = "build-trace-v2";
+    constexpr static const std::string realisationsPrefix = "build-trace-v2";
 
-    constexpr const static std::string cacheInfoFile = "nix-cache-info";
+    constexpr static const std::string cacheInfoFile = "nix-cache-info";
 
     BinaryCacheStore(Config &);
+
+    /**
+     * Fetch and parse `nix-cache-info`.
+     */
+    std::map<std::string, std::string> parseNixCacheInfo();
+
+    /**
+     * Apply the known `nix-cache-info` fields from `fields` to this store.
+     */
+    void applyCacheInfoFields(const std::map<std::string, std::string> & fields);
 
     /**
      * Compute the path to the given realisation
@@ -129,6 +139,11 @@ protected:
     std::string makeRealisationPath(const DrvOutput & id);
 
 public:
+
+    bool includeInProvenance() override
+    {
+        return true;
+    }
 
     virtual bool fileExists(const std::string & path) = 0;
 
@@ -189,6 +204,10 @@ private:
      * listing, and optional debuginfo links), and construct the
      * corresponding `NarInfo`. The returned `NarInfo` is neither signed
      * nor published yet; call `uploadNarInfo()` to do that.
+     *
+     * `mkInfo` gets the hash and size of the NAR read from `narSource`.
+     * Throws, before writing anything, if they differ from the
+     * `narHash` and `narSize` of the `ValidPathInfo` it returns.
      */
     ref<NarInfo> uploadData(Source & narSource, RepairFlag repair, fun<ValidPathInfo(HashResult)> mkInfo);
 
@@ -230,7 +249,8 @@ public:
         ContentAddressMethod hashMethod,
         HashAlgorithm hashAlgo,
         const StorePathSet & references,
-        RepairFlag repair) override;
+        RepairFlag repair,
+        std::shared_ptr<const Provenance> provenance) override;
 
     StorePath addToStore(
         std::string_view name,
@@ -241,7 +261,7 @@ public:
         PathFilter & filter,
         RepairFlag repair) override;
 
-    void registerDrvOutput(const Realisation & info) override;
+    void registerDrvOutputUnchecked(const Realisation & info) override;
 
     void queryRealisationUncached(
         const DrvOutput &, Callback<std::shared_ptr<const UnkeyedRealisation>> callback) noexcept override;

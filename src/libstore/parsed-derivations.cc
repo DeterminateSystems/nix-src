@@ -4,37 +4,62 @@
 #include "nix/store/derivation-options.hh"
 
 #include <nlohmann/json.hpp>
+#include <cassert>
 #include <regex>
 
 namespace nix {
 
+StructuredAttrs StructuredAttrs::fromJSON(nlohmann::json json)
+{
+    if (!json.is_object())
+        throw Error("structured attributes must be a JSON object, but got a JSON %s", json.type_name());
+    return StructuredAttrs{
+        .structuredAttrs = std::move(json),
+    };
+}
+
 StructuredAttrs StructuredAttrs::parse(std::string_view encoded)
 {
     try {
-        return StructuredAttrs{
-            .structuredAttrs = nlohmann::json::parse(encoded),
-        };
+        auto res = fromJSON(nlohmann::json::parse(encoded));
+        /* Defensively assume it is not canonical */
+        res.verbatim = std::string{encoded};
+        return res;
     } catch (std::exception & e) {
         throw Error("cannot process %s attribute: %s", envVarName, e.what());
     }
 }
 
+bool StructuredAttrs::operator==(const StructuredAttrs & other) const
+{
+    if (verbatim && other.verbatim) {
+        bool res = *verbatim == *other.verbatim;
+        /* Parsing is deterministic, so the same encoding must have
+           yielded the same value. */
+        if (res)
+            assert(structuredAttrs == other.structuredAttrs);
+        return res;
+    }
+    if (!verbatim && !other.verbatim)
+        return structuredAttrs == other.structuredAttrs;
+    /* Exactly one side is canonical, so dump that one to compare. */
+    return verbatim ? *verbatim == other.unparse().second : unparse().second == *other.verbatim;
+}
+
 std::optional<StructuredAttrs> StructuredAttrs::tryExtract(StringPairs & env)
 {
     /* Parse the __json attribute, if any. */
-    auto jsonAttr = env.find(envVarName);
-    if (jsonAttr != env.end()) {
-        auto encoded = std::move(jsonAttr->second);
-        env.erase(jsonAttr);
-        return parse(encoded);
-    } else
+    if (auto jsonAttr = env.extract(std::string(envVarName)))
+        return parse(jsonAttr.mapped());
+    else
         return {};
 }
 
 std::pair<std::string_view, std::string> StructuredAttrs::unparse() const
 {
-    // TODO don't copy the JSON object just to dump it.
-    return {envVarName, static_cast<nlohmann::json>(structuredAttrs).dump()};
+    if (verbatim)
+        return {envVarName, *verbatim};
+    return {envVarName, structuredAttrs.dump()};
 }
 
 void StructuredAttrs::checkKeyNotInUse(const StringPairs & env)
@@ -102,10 +127,10 @@ nlohmann::json::object_t StructuredAttrs::prepareStructuredAttrs(
     Store & store,
     const DerivationOptions<StorePath> & drvOptions,
     const StorePathSet & inputPaths,
-    const DerivationOutputs & outputs) const
+    const std::map<std::string, derivation::Output> & outputs) const
 {
     /* Copy to then modify */
-    auto json = structuredAttrs;
+    auto json = object();
 
     /* Add an "outputs" object containing the output paths. */
     nlohmann::json outputsJson;

@@ -9,14 +9,22 @@
 #include "nix/store/remote-store-connection.hh"
 #include "nix/store/store-open.hh"
 #include "nix/util/serialise.hh"
+#include "nix/util/file-descriptor.hh"
+#include "nix/util/strings.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/config-global.hh"
 #include "nix/store/derivations.hh"
 #include "nix/cmd/legacy.hh"
 #include "nix/cmd/unix-socket-server.hh"
 #include "nix/store/daemon.hh"
-#include "man-pages.hh"
+#include "otel-logger.hh"
 #include "nix/util/socket.hh"
+#include "nix/util/users.hh"
+#include "nix/util/current-process.hh"
+#include "nix/util/system-error.hh"
+
+#include "man-pages.hh"
+#include "stdio-descriptors-private.hh"
 
 #include <algorithm>
 #include <climits>
@@ -28,17 +36,34 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <errno.h>
-#include <pwd.h>
-#include <grp.h>
 #include <fcntl.h>
 
+#if defined(__APPLE__)
+#  include <membership.h>
+#endif
 #ifdef __linux__
 #  include "nix/util/cgroup.hh"
 #endif
 
 namespace nix {
+
+/**
+ * Set up distributed tracing for a daemon connection: create a span
+ * covering the connection's lifetime, parented under the trace
+ * context received from the client, if any. No-op unless
+ * OpenTelemetry export is configured.
+ *
+ * Note that `main()` deliberately doesn't set up tracing for the
+ * daemon, so this is where it happens, once per connection (which is
+ * once per process, since the listening daemon re-executes itself in
+ * `--stdio` mode for every connection).
+ */
+static void setupConnectionTelemetry(std::string_view traceparent)
+{
+    initOtel("nix-daemon", "daemon connection", traceparent, /*isServer=*/true);
+}
 
 /**
  * Settings related to authenticating clients for the Nix daemon.
@@ -119,7 +144,8 @@ static ssize_t splice(int fd_in, void * off_in, int fd_out, void * off_out, size
 }
 #endif
 
-static unix::SelfPipe sigChldPipe;
+// The signal handler can run during static destruction; keep the pipe alive.
+static unix::SelfPipe & sigChldPipe = *new unix::SelfPipe;
 
 static void sigChldHandler(int sigNo)
 {
@@ -150,14 +176,29 @@ static void setSigChldAction(bool autoReap)
  * @return Is the given user a member of this group?
  *
  * @param user User specified by username.
+ * @param peer Information about the peer.
  *
  * @param group Group the user might be a member of.
  */
-static bool matchUser(std::string_view user, const struct group & gr)
+static bool matchUser(std::string_view user, [[maybe_unused]] const unix::PeerInfo & peer, const GroupEntry & gr)
 {
-    for (char ** mem = gr.gr_mem; *mem; mem++)
-        if (user == std::string_view(*mem))
-            return true;
+    if (std::ranges::find(gr.members, user) != gr.members.end())
+        return true;
+
+#if defined(__APPLE__)
+    if (peer.uid) {
+        /* This is just a typedef to an array, so don't be confused when you see it passed seemingly by-value.
+           The C-style array decays into a pointer. */
+        uuid_t userUUID, groupUUID;
+        if (!::mbr_uid_to_uuid(*peer.uid, userUUID) && !::mbr_gid_to_uuid(gr.gid, groupUUID)) {
+            int ismember = 0;
+            if (!::mbr_check_membership(userUUID, groupUUID, &ismember)) {
+                return !!ismember;
+            }
+        }
+    }
+#endif
+
     return false;
 }
 
@@ -175,8 +216,11 @@ static bool matchUser(std::string_view user, const struct group & gr)
  *
  * Otherwise: No.
  */
-static bool
-matchUser(const std::optional<std::string> & user, const std::optional<std::string> & group, const Strings & users)
+static bool matchUser(
+    const std::optional<std::string> & user,
+    const std::optional<std::string> & group,
+    const Strings & users,
+    const unix::PeerInfo & peer)
 {
     if (find(users.begin(), users.end(), "*") != users.end())
         return true;
@@ -188,10 +232,10 @@ matchUser(const std::optional<std::string> & user, const std::optional<std::stri
         if (i.substr(0, 1) == "@") {
             if (group && *group == i.substr(1))
                 return true;
-            struct group * gr = getgrnam(i.c_str() + 1);
+            auto gr = getGroupByName(i.substr(1));
             if (!gr)
                 continue;
-            if (user && matchUser(*user, *gr))
+            if (user && matchUser(*user, peer, *gr))
                 return true;
         }
 
@@ -213,23 +257,24 @@ static std::pair<TrustedFlag, std::optional<std::string>> authPeer(const unix::P
 {
     TrustedFlag trusted = NotTrusted;
 
-    auto pw = peer.uid ? getpwuid(*peer.uid) : nullptr;
-    auto user = pw         ? std::optional<std::string>(pw->pw_name)
+    auto pw = peer.uid ? getUserById(*peer.uid) : std::nullopt;
+    auto user = pw         ? std::optional<std::string>(pw->name)
                 : peer.uid ? std::optional(std::to_string(*peer.uid))
                            : std::nullopt;
 
-    auto gr = peer.gid ? getgrgid(*peer.gid) : 0;
-    auto group = gr         ? std::optional<std::string>(gr->gr_name)
+    auto gr = peer.gid ? getGroupById(*peer.gid) : std::nullopt;
+    auto group = gr         ? std::optional<std::string>(gr->name)
                  : peer.gid ? std::optional(std::to_string(*peer.gid))
                             : std::nullopt;
 
     const Strings & trustedUsers = authorizationSettings.trustedUsers;
     const Strings & allowedUsers = authorizationSettings.allowedUsers;
 
-    if (matchUser(user, group, trustedUsers))
+    if (matchUser(user, group, trustedUsers, peer))
         trusted = Trusted;
 
-    if ((!trusted && !matchUser(user, group, allowedUsers)) || group == settings.getLocalSettings().buildUsersGroup)
+    if ((!trusted && !matchUser(user, group, allowedUsers, peer))
+        || group == settings.getLocalSettings().buildUsersGroup)
         throw Error("user '%1%' is not allowed to connect to the Nix daemon", user.value_or("<unknown>"));
 
     return {trusted, std::move(user)};
@@ -249,10 +294,8 @@ static void daemonLoop(
     std::optional<TrustedFlag> forceTrustClientOpt,
     std::filesystem::path socketPath)
 {
+    using namespace nix::unix;
     using namespace nix::daemon;
-
-    if (chdir("/") == -1)
-        throw SysError("cannot change current directory");
 
     sigChldPipe.create();
 
@@ -271,32 +314,85 @@ static void daemonLoop(
         auto rootCgroupPath = *cgroupFS / rootCgroup.rel();
         if (!pathExists(rootCgroupPath))
             throw Error("expected cgroup directory %s", PathFmt(rootCgroupPath));
-        auto daemonCgroupPath = rootCgroupPath + "/nix-daemon";
+        auto daemonCgroupPath = rootCgroupPath / "nix-daemon";
         //  Create new sub-cgroup for the daemon.
         if (mkdir(daemonCgroupPath.c_str(), 0755) != 0 && errno != EEXIST)
-            throw SysError("creating cgroup '%s'", daemonCgroupPath);
+            throw SysError("creating cgroup %s", PathFmt(daemonCgroupPath));
         //  Move daemon into the new cgroup.
-        writeFile(daemonCgroupPath + "/cgroup.procs", fmt("%d", getpid()));
+        writeFile(daemonCgroupPath / "cgroup.procs", fmt("%d", getpid()));
+
+        /* Now that the root cgroup has no processes, enable controllers
+           for the per-build sibling cgroups so they get memory/io stats. */
+        try {
+            auto available = tokenizeString<StringSet>(readFile(rootCgroupPath / "cgroup.controllers"));
+            Strings enable;
+            for (auto & c : {"cpu", "memory", "io", "pids"})
+                if (available.count(c))
+                    enable.push_back(fmt("+%s", c));
+            if (!enable.empty())
+                writeFile(rootCgroupPath / "cgroup.subtree_control", concatStringsSep(" ", enable));
+        } catch (SystemError & e) {
+            /* This is what we get when trying to violate the "no internal processes" rule. */
+            if (e.is(std::errc::device_or_resource_busy))
+                warn(
+                    "could not enable cgroup controllers because current cgroup (%s) is not process-free",
+                    PathFmt(rootCgroupPath));
+            else
+                warn("could not enable cgroup controllers for builds: %s", e.ec().message());
+        }
     }
 #endif
 
-    /* Check for anything that might be a crash. Too many crashes aren't
-       supposed to happen and we should limit the amount if someone is
-       intentionally triggering those as an ASLR bypass attempt (each forked
-       daemon worker has the same address space layout as we do). TODO: Ideally
-       we'd re-exec the daemon worker so that it gets a fresh address space
-       for each connection. Alternatively, we could make the daemon socket use
-       Accept=yes systemd.socket(5). */
+    /* Daemon workers are not supposed to crash, so this many crashes means
+       something is badly wrong: stop serving. It is not an ASLR defence;
+       each worker re-execs and gets its own address space layout. */
     unsigned crashCount = 0;
-
-    /* For now we are just limiting the number of crashes experienced by this
-       daemon instance. systemd (e.g.) would restart us, which would get us
-       a fresh address space layout - which is exactly what we want in case
-       someone is intentionally crashing the daemon to brute-force ASLR. */
     static constexpr unsigned crashLimit = 64;
 
+    /* We only want overrides from the cli, the nix.conf state will get picked up
+       immediately without needing to restart the daemon acceptor process (us). */
+    const OsString workerConfig = globalConfig.toKeyValue(/*overriddenOnly=*/true);
+
+    /* Path to ourselves, for starting a daemon worker for handling each connection. */
+    std::optional<std::filesystem::path> selfProgramPath;
+
+#if defined(__linux__) || defined(__CYGWIN__) || defined(__gnu_hurd__)
+    /* When /proc/self/exe is available, execute it directly. */
+    selfProgramPath = "/proc/self/exe";
+#else
+    selfProgramPath = getSelfExe();
+    if (!selfProgramPath)
+        throw Error("can't figure out the path to current executable for starting a daemon worker");
+
+    /* Just a sanity check. We shouldn't depend on the working directory. */
+    if (!selfProgramPath->is_absolute())
+        throw Error("path to the current executable %1% is unexpectedly not absolute", PathFmt(*selfProgramPath));
+#endif
+
+    OsStringMap workerEnv = getEnvOs();
+    /* This will include the store reference for the worker to use. Don't use storeConfig.getReference()!
+       It doesn't actually roundtrip. Note that a relative path shorthand will be resolved by StoreReference::parse
+       called during option parsing (quite janky). */
+    workerEnv[OS_STR("NIX_CONFIG")] = workerConfig;
+
+#ifdef __linux__
+    /* Workers start in the `nix-daemon` sub-cgroup created above, so their
+       own cgroup is the wrong parent for build cgroups: it has processes,
+       so it cannot delegate the controllers we enabled. */
+    if (settings.getLocalSettings().useCgroups)
+        workerEnv["_NIX_DAEMON_ROOT_CGROUP"] = linux::getRootCgroup().abs();
+#endif
+
+    /* lvlInfo is the default used by nix-daemon (or anything using RegisterLegacyCommand for that matter). */
+    std::vector<OsString> workerVerbosityFlags = [&]() -> std::vector<OsString> {
+        if (verbosity > lvlInfo)
+            return {OS_STR("-") + OsString((std::to_underlying(verbosity) - std::to_underlying(lvlInfo)), OS_STR('v'))};
+        /* Doesn't seem worth the trouble to support smaller verbosity than the default. */
+        return {};
+    }();
+
     try {
-        unix::serveUnixSocket(
+        serveUnixSocket(
             {
                 .socketPath = std::move(socketPath),
                 .socketMode = 0666,
@@ -324,24 +420,32 @@ static void daemonLoop(
                             }
 
                             if (crashCount >= crashLimit)
-                                throw unix::AbortServeSocket("too many daemon worker crashes (%1%)", crashLimit);
+                                throw AbortServeSocket("too many daemon worker crashes (%1%)", crashLimit);
                         }
                     },
             },
-            [&](AutoCloseFD remote, std::function<void()> closeListeners) {
-                unix::closeOnExec(remote.get());
+            [&](AutoCloseFD remote) {
+                /* Listening sockets are already marked CLOEXEC by the accept loop in serveUnixSocket. */
+                closeOnExec(remote.get());
 
-                unix::PeerInfo peer;
+                PeerInfo peer;
                 TrustedFlag trusted;
                 std::optional<std::string> userName;
 
                 if (forceTrustClientOpt)
                     trusted = *forceTrustClientOpt;
                 else {
-                    peer = unix::getPeerInfo(remote.get());
-                    auto [_trusted, _userName] = authPeer(peer);
-                    trusted = _trusted;
-                    userName = _userName;
+                    peer = getPeerInfo(remote.get());
+                    try {
+                        auto [_trusted, _userName] = authPeer(peer);
+                        trusted = _trusted;
+                        userName = _userName;
+                    } catch (const Error & e) {
+                        // Don't just hang up on the user.
+                        FdSink sink(remote.get());
+                        sink << WORKER_MAGIC_ACCESS_DENIED;
+                        throw;
+                    }
                 };
 
                 printInfo(
@@ -349,42 +453,45 @@ static void daemonLoop(
                     peer.pid ? std::to_string(*peer.pid) : "<unknown>",
                     userName.value_or("<unknown>"));
 
-                // Fork a child to handle the connection.
-                ProcessOptions options;
-                options.errorPrefix = "unexpected Nix daemon error: ";
-                options.dieWithParent = false;
-                options.runExitHandlers = true;
-                options.allowVfork = false;
-                startProcess(
-                    [&, storeConfig, closeListeners = std::move(closeListeners)]() {
-                        closeListeners();
+                OsStrings args = {
+                    OS_STR("--stdio"),
+                    trusted ? OS_STR("--force-trusted") : OS_STR("--force-untrusted"),
+                    // Log format is not a setting. The worker doesn't log much
+                    // to its own stderr and using anything other than "raw" is
+                    // counterproductive.
+                    OS_STR("--log-format"),
+                    OS_STR("raw"),
+                    // With a forking acceptor daemon we always used to process ops.
+                    // The same is achieved via --process-ops.
+                    OS_STR("--process-ops"),
+                };
 
+                args.append_range(workerVerbosityFlags);
+
+                /* Re-exec ourselves as a worker process to handle the connection.
+                   By spawning a child that re-execs ourselves we get fresh ASLR entropy which is good
+                   for security. Also Apple frameworks don't play well with fork-without-exec, as do several of
+                   our dependencies like libcurl. */
+                spawnProgram(
+                    {
+                        .program = *selfProgramPath,
+                        .lookupPath = false,
+                        .args = std::move(args),
+                        // For debugging, stuff the pid into argv[0]. The cli considers everything after the last
+                        // dot to be the "extension". (Ab)use that feature.
+                        .argv0 = fmt("nix-daemon.worker%s", peer.pid ? fmt("-%d", *peer.pid) : ""),
+                        .chdir = OS_STR("/"),
+                        .environment = workerEnv,
+                        // So that daemon sessions don't die if we (the acceptor) are restarted.
+                        .dieWithParent = false,
                         // Background the daemon.
-                        if (setsid() == -1)
-                            throw SysError("creating a new session");
-
-                        // Restore normal handling of SIGCHLD.
-                        setSigChldAction(false);
-
-                        // For debugging, stuff the pid into argv[1].
-                        if (peer.pid && savedArgv[1]) {
-                            auto processName = std::to_string(*peer.pid);
-                            strncpy(savedArgv[1], processName.c_str(), strlen(savedArgv[1]));
-                        }
-
-                        // Handle the connection.
-                        auto store = storeConfig->openStore();
-                        store->init();
-                        processConnection(
-                            std::move(store),
-                            FdSource(remote.get()),
-                            FdSink(remote.get()),
-                            trusted,
-                            RecursiveFlag::NotRecursive);
-
-                        exit(0);
+                        .setSid = true,
                     },
-                    options);
+                    std::to_array<FdRedirection>({
+                        {.from = remote.get(), .to = FdRedirection::stdInput},
+                        {.from = remote.get(), .to = FdRedirection::stdOut},
+                    }))
+                    .release();
             });
     } catch (Interrupted & e) {
         return;
@@ -405,23 +512,27 @@ static void forwardStdioConnection(RemoteStore & store)
     int from = conn->from.fd;
     int to = conn->to.fd;
 
-    Socket fromSock = toSocket(from), stdinSock = toSocket(getStandardInput());
-    auto nfds = std::max(fromSock, stdinSock) + 1;
     while (true) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(fromSock, &fds);
-        FD_SET(stdinSock, &fds);
-        if (select(nfds, &fds, nullptr, nullptr, nullptr) == -1)
+        struct pollfd pfds[2];
+        pfds[0].fd = from;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = getStandardInput();
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        if (poll(pfds, 2, -1) == -1) {
+            if (errno == EINTR)
+                continue;
             throw SysError("waiting for data from client or server");
-        if (FD_ISSET(fromSock, &fds)) {
+        }
+        if (pfds[0].revents) {
             auto res = splice(from, nullptr, STDOUT_FILENO, nullptr, SSIZE_MAX, SPLICE_F_MOVE);
             if (res == -1)
                 throw SysError("splicing data from daemon socket to stdout");
             else if (res == 0)
                 throw EndOfFile("unexpected EOF from daemon socket");
         }
-        if (FD_ISSET(stdinSock, &fds)) {
+        if (pfds[1].revents) {
             auto res = splice(STDIN_FILENO, nullptr, to, nullptr, SSIZE_MAX, SPLICE_F_MOVE);
             if (res == -1)
                 throw SysError("splicing data from stdin to daemon socket");
@@ -437,12 +548,25 @@ static void forwardStdioConnection(RemoteStore & store)
  * Unlike `forwardStdioConnection()` we do process commands ourselves in
  * this case, not delegating to another daemon.
  *
+ * Note that this function takes ownership of previous stdin/stdout file descriptors
+ * and replaces them with `/dev/null` to avoid accidentally inheriting both
+ * ends of the connection FDs when spawning subprocesses. We already practice
+ * fd hygiene but not when it comes to stdio file descriptors.
+ *
  * @param trustClient Whether to trust the client. Forwarded directly to
  * `processConnection()`.
  */
 static void processStdioConnection(ref<Store> store, TrustedFlag trustClient)
 {
-    processConnection(store, FdSource(STDIN_FILENO), FdSink(STDOUT_FILENO), trustClient, daemon::NotRecursive);
+    auto [fromFd, toFd] = takeStdioDescriptors();
+    processConnection(
+        store,
+        FdSource(fromFd.get()),
+        FdSink(toFd.get()),
+        trustClient,
+        daemon::RecursiveFlag::NotRecursive,
+        nullptr,
+        setupConnectionTelemetry);
 }
 
 /**
@@ -486,6 +610,13 @@ static void runDaemon(
     std::visit(
         overloaded{
             [&](StdIO) {
+#ifdef __linux__
+                if (auto rootCgroup = getEnv("_NIX_DAEMON_ROOT_CGROUP")) {
+                    linux::setRootCgroup(CanonPath(*rootCgroup));
+                    unsetEnv("_NIX_DAEMON_ROOT_CGROUP");
+                }
+#endif
+
                 auto store = storeConfig->openStore();
                 store->init();
 
@@ -494,7 +625,7 @@ static void runDaemon(
                 // If --force-untrusted is passed, we cannot forward the connection and
                 // must process it ourselves (before delegating to the next store) to
                 // force untrusting the client.
-                processOps |= !forceTrustClientOpt || *forceTrustClientOpt != NotTrusted;
+                processOps |= forceTrustClientOpt == NotTrusted;
 
                 if (!processOps && (remoteStore = store.dynamic_pointer_cast<RemoteStore>()))
                     forwardStdioConnection(*remoteStore);
@@ -505,6 +636,8 @@ static void runDaemon(
                     processStdioConnection(store, forceTrustClientOpt.value_or(Trusted));
             },
             [&](UnixSocket socketPathOverride) {
+                /* Note: we don't trace in this process; the workers that
+                   it spawns set up tracing themselves, per connection. */
                 auto socketPath = std::move(socketPathOverride)
                                       .or_else([&]() -> std::optional<std::filesystem::path> {
                                           return getDaemonSocketPath(*storeConfig);
@@ -540,16 +673,12 @@ static int main_nix_daemon(int argc, char ** argv)
             else if (*arg == "--stdio")
                 stdio = true;
             else if (*arg == "--force-trusted") {
-                experimentalFeatureSettings.require(Xp::DaemonTrustOverride);
                 isTrustedOpt = Trusted;
             } else if (*arg == "--force-untrusted") {
-                experimentalFeatureSettings.require(Xp::DaemonTrustOverride);
                 isTrustedOpt = NotTrusted;
             } else if (*arg == "--default-trust") {
-                experimentalFeatureSettings.require(Xp::DaemonTrustOverride);
                 isTrustedOpt = std::nullopt;
             } else if (*arg == "--process-ops") {
-                experimentalFeatureSettings.require(Xp::MountedSSHStore);
                 processOps = true;
             } else
                 return false;
@@ -587,7 +716,6 @@ struct CmdDaemon : StoreConfigCommand
             .longName = "force-trusted",
             .description = "Force the daemon to trust connecting clients.",
             .handler = {[&]() { isTrustedOpt = Trusted; }},
-            .experimentalFeature = Xp::DaemonTrustOverride,
         });
 
         addFlag({
@@ -597,14 +725,12 @@ struct CmdDaemon : StoreConfigCommand
               The connection is processed by the receiving daemon before forwarding commands.
             )",
             .handler = {[&]() { isTrustedOpt = NotTrusted; }},
-            .experimentalFeature = Xp::DaemonTrustOverride,
         });
 
         addFlag({
             .longName = "default-trust",
             .description = "Use Nix's default trust.",
             .handler = {[&]() { isTrustedOpt = std::nullopt; }},
-            .experimentalFeature = Xp::DaemonTrustOverride,
         });
 
         addFlag({
@@ -615,7 +741,7 @@ struct CmdDaemon : StoreConfigCommand
               Incompatible with `--stdio`.
             )",
             .labels = {"path"},
-            .handler = {[&](std::filesystem::path s) { socketPath = std::move(s); }},
+            .handler = &socketPath,
         });
 
         addFlag({
@@ -626,7 +752,6 @@ struct CmdDaemon : StoreConfigCommand
               This is useful for the `mounted-ssh://` store where some actions need to be performed on the remote end but as connected user, and not as the user of the underlying daemon on the remote end.
             )",
             .handler = {[&]() { processOps = true; }},
-            .experimentalFeature = Xp::MountedSSHStore,
         });
     }
 
