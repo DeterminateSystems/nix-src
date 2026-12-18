@@ -38,7 +38,9 @@ Symbol SymbolTable::create(std::string_view s)
 
     auto visit = [&](const SymbolStr & sym) { idx = ((const char *) sym.s) - arena.data; };
 
-    symbols.insert_and_visit(SymbolStr::Key{s, arena}, visit, visit);
+    /* `cvisit` rather than `visit`, since we only read the element: that way, threads looking up the same symbol don't
+       lock each other out. */
+    symbols.insert_and_cvisit(SymbolStr::Key{s, arena}, visit, visit);
 
     return Symbol(idx);
 }

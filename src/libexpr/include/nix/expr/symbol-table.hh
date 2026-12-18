@@ -281,13 +281,14 @@ public:
 
     /**
      * Converts a forced string value without context into a symbol.
-     *
-     * Upstream has a fast path here for strings that come from the
-     * symbol table (they carry their symbol id); with our arena-based
-     * symbol table this is a plain lookup.
      */
     Symbol create(const Value & v)
     {
+        /* A string whose data is in the arena is a symbol (e.g. a name returned by `builtins.attrNames`). Its data
+           directly follows its `SymbolValue`, so its address gives us the symbol without a lookup. */
+        auto offset = (uintptr_t) &v.string_data() - (uintptr_t) arena.data;
+        if (offset < arena.maxSize)
+            return Symbol(offset - sizeof(SymbolValue));
         return create(v.string_view());
     }
 
