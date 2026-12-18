@@ -1,5 +1,6 @@
 #include "nix/store/async-path-writer.hh"
 #include "nix/store/globals.hh"
+#include "nix/store/worker-protocol.hh"
 #include "nix/util/archive.hh"
 #include "nix/util/provenance.hh"
 
@@ -196,31 +197,6 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
     void writePaths(const std::vector<Item> & items)
     {
-// FIXME: addMultipleToStore() shouldn't require a NAR hash.
-#if 0
-        Store::PathsSource sources;
-        RepairFlag repair = NoRepair;
-
-        for (auto & item : items) {
-            ValidPathInfo info{item.storePath, Hash(HashAlgorithm::SHA256)};
-            info.references = item.references;
-            info.ca = ContentAddress {
-                .method = ContentAddressMethod::Raw::Text,
-                .hash = item.hash,
-            };
-            if (item.repair) repair = item.repair;
-            auto source = sinkToSource([&](Sink & sink)
-            {
-                dumpString(item.contents, sink);
-            });
-            sources.push_back({std::move(info), std::move(source)});
-        }
-
-        Activity act(*logger, lvlDebug, actUnknown, fmt("adding %d paths to the store", items.size()));
-
-        store->addMultipleToStore(std::move(sources), act, repair);
-#endif
-
         /* Filter out the paths that the store already has. Add temp
            roots first so that a path found to be valid cannot be
            garbage-collected before we return. */
@@ -252,21 +228,52 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 std::rethrow_exception(ex);
         }
 
+        /* Send the remaining paths in spans that a daemon adds with one
+           call, see `WorkerProto::addMultipleBatchBytes`. Items are in
+           the order they were queued, so references come before the
+           paths that use them. */
+        Store::PathsSource sources;
+        uint64_t sourcesBytes = 0;
+        RepairFlag repair = NoRepair;
+
+        auto flush = [&]() {
+            if (sources.empty())
+                return;
+            Activity act(*logger, lvlDebug, actUnknown, fmt("adding %d paths to the store", sources.size()));
+            store->addMultipleToStore(std::move(sources), act, repair);
+            sources.clear();
+            sourcesBytes = 0;
+            repair = NoRepair;
+        };
+
         for (auto & item : items) {
             if (!item.repair && valid.contains(item.storePath))
                 continue;
-            StringSource source(item.contents);
-            auto storePath = store->addToStoreFromDump(
-                source,
-                item.storePath.name(),
-                FileSerialisationMethod::Flat,
-                ContentAddressMethod::Raw::Text,
-                HashAlgorithm::SHA256,
-                item.references,
-                item.repair,
-                item.provenance);
-            assert(storePath == item.storePath);
+
+            StringSink nar;
+            dumpString(item.contents, nar);
+
+            if (sources.size() >= WorkerProto::addMultipleBatchPaths
+                || sourcesBytes + nar.s.size() > WorkerProto::addMultipleBatchBytes)
+                flush();
+
+            if (item.repair)
+                repair = item.repair;
+
+            ValidPathInfo info{item.storePath, UnkeyedValidPathInfo(*store, hashString(HashAlgorithm::SHA256, nar.s))};
+            info.narSize = nar.s.size();
+            info.references = item.references;
+            info.ca = ContentAddress{
+                .method = ContentAddressMethod::Raw::Text,
+                .hash = item.hash,
+            };
+            info.provenance = item.provenance;
+
+            sourcesBytes += nar.s.size();
+            sources.emplace_back(std::move(info), std::make_unique<StringSource>(std::move(nar.s)));
         }
+
+        flush();
     }
 
     void anchor() override;

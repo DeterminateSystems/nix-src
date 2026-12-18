@@ -612,8 +612,11 @@ void RemoteStore::addMultipleToStore(
     conn->to << repair << !checkSigs;
     conn.withFramedSink([&](Sink & sink) { source->drainInto(sink); });
     /* The remote has pinned the paths for us if the call above succeeded. */
-    for (const auto & path : processedPaths)
+    for (const auto & path : processedPaths) {
         conn->tempRootsPinned.upsert(path, {});
+        /* We may have a negative cache entry for this path, so get rid of it. */
+        invalidatePathInfoCacheFor(path);
+    }
 }
 
 void RemoteStore::registerDrvOutputUnchecked(const Realisation & info)
