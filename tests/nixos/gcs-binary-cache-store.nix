@@ -267,10 +267,34 @@ in
       machine.succeed(f"{ENV} nix copy --no-check-sigs --from '{mp_url}' {large}")
       machine.succeed(f"nix path-info {large}")
 
+      # Force overlapping requests in both directions, including a short
+      # final range and part. Distinct bytes expose reordered data.
+      parallel = machine.succeed(
+          "dd if=/dev/urandom of=/tmp/parallel bs=1M count=64 2>/dev/null && "
+          "nix-store --add /tmp/parallel"
+      ).strip()
+      parallel_url = store_url(
+          "parallel-cache",
+          **{
+              "compression": "none",
+              "transfer-concurrency": "2",
+              "multipart-upload": "true",
+              "multipart-threshold": str(5 * 1024 * 1024),
+          }
+      )
+      machine.succeed(f"{ENV} nix copy --to '{parallel_url}' {parallel}")
+      machine.succeed(f"nix store delete --ignore-liveness {parallel}")
+      for fault, message in [("wrong_range", "invalid byte range"), ("changed_etag", "ETag changed")]:
+          machine.succeed(f"curl -sf -X POST http://localhost:${toString port}/_{fault}")
+          out = machine.fail(f"{ENV} nix copy --no-check-sigs --from '{parallel_url}' {parallel} 2>&1")
+          assert message in out, out
+      machine.succeed(f"{ENV} nix copy --no-check-sigs --from '{parallel_url}' {parallel}")
+      machine.succeed(f"cmp /tmp/parallel {parallel}")
+
       # A failed multipart upload is aborted, once.
       broken_url = store_url(
           "broken-parts",
-          **{"multipart-upload": "true", "multipart-threshold": str(5 * 1024 * 1024)}
+          **{"multipart-upload": "true", "multipart-threshold": str(5 * 1024 * 1024), "transfer-concurrency": "2"}
       )
       aborts = stats()["multipart_aborts"]
       out = machine.fail(f"{ENV} nix copy --to '{broken_url}' {large} 2>&1")

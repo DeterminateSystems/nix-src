@@ -18,6 +18,18 @@ struct GCSBinaryCacheStoreConfig : S3CompatBinaryCacheStoreConfig
 
     GCSBinaryCacheStoreConfig(std::string_view bucketName, const Params & params);
 
+    Setting<unsigned int> transferConcurrency{
+        this,
+        1,
+        "transfer-concurrency",
+        R"(
+          Maximum simultaneous requests per large NAR download or multipart upload (1 to 16).
+          The default of 1 keeps ordinary streaming downloads and sequential uploads.
+          Higher values use separate HTTP/1.1 connections and buffer up to 16 MiB per
+          download request or one multipart chunk per upload request. Uploads also
+          require `multipart-upload=true`.
+        )"};
+
     Setting<std::string> userProject{
         this,
         "",

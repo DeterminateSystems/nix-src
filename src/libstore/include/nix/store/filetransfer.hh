@@ -295,6 +295,24 @@ struct FileTransferRequest
     ActivityId parentAct;
     bool decompress = true;
 
+    /** Request independent connections for simultaneous parts of one object. */
+    bool forceHttp11 = false;
+
+    /** An exact range of the identity representation, for buffered GETs only. */
+    struct ByteRange
+    {
+        uint64_t offset;
+        uint64_t length;
+        uint64_t total;
+
+        std::string bounds() const
+        {
+            return fmt("%d-%d", offset, offset + length - 1);
+        }
+    };
+
+    std::optional<ByteRange> byteRange;
+
     /**
      * Per-request retry overrides. When set, these take precedence over the
      * global `FileTransferSettings`. Typically populated from a store's URL

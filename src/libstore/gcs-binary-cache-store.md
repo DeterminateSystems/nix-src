@@ -41,7 +41,29 @@ With `user-project`, the principal also needs `serviceusage.services.use` on tha
 
 Unlike the S3 store, a `403 Forbidden` response is reported as an error rather than treated as a missing file, so missing permissions show up as errors instead of cache misses.
 
+### Parallel transfers
+
+Set `transfer-concurrency` to a value between 2 and 16 to transfer several parts of one large object at a time.
+The default is 1. This setting is separate from parallel substitution of different store paths.
+
+For NARs with a compressed size of at least 64 MiB in the narinfo, Nix reads 16 MiB ranges and passes them to the decompressor in order.
+The first range supplies the ETag used to condition subsequent requests.
+Smaller NARs, unknown sizes and downloads with a configured `download-speed` limit use a single GET.
+This setting applies to binary cache reads, not standalone `gs://` fetches.
+
+Uploads still require `multipart-upload=true` and a file larger than `multipart-threshold`.
+Nix buffers at most one chunk per in-flight part and reduces concurrency to fit 256 MiB of part data per upload, always allowing at least one part.
+Each parallel transfer uses separate HTTP/1.1 connections within the existing `http-connections` limit.
+Consider the extra requests and memory use if several store paths transfer at once.
+
 ### Examples
+
+- To enable parallel transfers with up to eight requests per object and 16 MiB upload parts:
+
+  ```console
+  $ nix copy --to 'gs://example-nix-cache?transfer-concurrency=8&multipart-upload=true&multipart-chunk-size=16777216' ./result
+  $ nix copy --from 'gs://example-nix-cache?transfer-concurrency=8' /nix/store/...
+  ```
 
 - To upload to a GCS bucket using the ambient ADC credentials:
 

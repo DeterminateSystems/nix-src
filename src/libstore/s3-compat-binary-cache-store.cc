@@ -3,7 +3,8 @@
 #include "nix/util/serialise.hh"
 #include "nix/util/util.hh"
 
-#include <cstring>
+#include <algorithm>
+#include <deque>
 #include <ranges>
 #include <regex>
 #include <span>
@@ -82,6 +83,17 @@ struct S3CompatBinaryCacheStore::MultipartSink : Sink
     std::vector<std::string> partEtags;
     std::string buffer;
 
+    /* UploadData borrows its source. Keep it at a stable address until
+       FileTransfer finishes all attempts, including authentication retries. */
+    struct Part
+    {
+        StringSource payload;
+        std::future<FileTransferResult> result;
+    };
+
+    std::deque<Part> pending;
+    size_t concurrency;
+
     /**
      * Whether the upload was completed. If not, the destructor aborts
      * it, whatever the failure was (e.g. a failed part upload, an
@@ -101,6 +113,7 @@ struct S3CompatBinaryCacheStore::MultipartSink : Sink
     void operator()(std::string_view data) override;
     void finish();
     void uploadChunk(std::string chunk);
+    void finishPart();
 };
 
 void S3CompatBinaryCacheStore::upsertFile(
@@ -219,25 +232,23 @@ S3CompatBinaryCacheStore::MultipartSink::MultipartSink(
         estimatedParts = S3_MAX_PART_COUNT;
     }
 
-    buffer.reserve(chunkSize);
+    /* Don't multiply the memory cost of unusually large parts. */
+    constexpr size_t budget = 256 * 1024 * 1024;
+    concurrency = std::clamp<size_t>(budget / chunkSize, 1, store.multipartConcurrency());
     partEtags.reserve(estimatedParts);
     uploadId = store.createMultipartUpload(path, mimeType, std::move(headers));
 }
 
 void S3CompatBinaryCacheStore::MultipartSink::operator()(std::string_view data)
 {
-    buffer.append(data);
-
-    while (buffer.size() >= chunkSize) {
-        // Move entire buffer, extract excess, copy back remainder
-        auto chunk = std::move(buffer);
-        auto excessSize = chunk.size() > chunkSize ? chunk.size() - chunkSize : 0;
-        if (excessSize > 0) {
-            buffer.resize(excessSize);
-            std::memcpy(buffer.data(), chunk.data() + chunkSize, excessSize);
-        }
-        chunk.resize(std::min(chunkSize, chunk.size()));
-        uploadChunk(std::move(chunk));
+    while (!data.empty()) {
+        if (buffer.empty())
+            buffer.reserve(chunkSize);
+        auto n = std::min(data.size(), chunkSize - buffer.size());
+        buffer.append(data.substr(0, n));
+        data.remove_prefix(n);
+        if (buffer.size() == chunkSize)
+            uploadChunk(std::exchange(buffer, {}));
     }
 }
 
@@ -246,6 +257,8 @@ void S3CompatBinaryCacheStore::MultipartSink::finish()
     if (!buffer.empty()) {
         uploadChunk(std::move(buffer));
     }
+    while (!pending.empty())
+        finishPart();
 
     try {
         if (partEtags.empty()) {
@@ -261,16 +274,46 @@ void S3CompatBinaryCacheStore::MultipartSink::finish()
 
 S3CompatBinaryCacheStore::MultipartSink::~MultipartSink()
 {
-    if (!completed)
+    if (!completed) {
+        for (auto & part : pending)
+            if (part.result.valid())
+                part.result.wait();
         store.abortMultipartUpload(path, uploadId);
+    }
 }
 
 void S3CompatBinaryCacheStore::MultipartSink::uploadChunk(std::string chunk)
 {
-    auto partNumber = partEtags.size() + 1;
+    auto partNumber = partEtags.size() + pending.size() + 1;
+    if (partNumber > S3_MAX_PART_COUNT)
+        throw Error("%s multipart upload exceeded %d part limit", store.backendName(), S3_MAX_PART_COUNT);
+
+    auto req = store.makeRequest(path);
+    req.method = HttpMethod::Put;
+    store.prepareRequest(req);
+    auto url = req.uri.parsed();
+    url.query["partNumber"] = std::to_string(partNumber);
+    url.query["uploadId"] = uploadId;
+    req.uri = VerbatimURL(url);
+    req.forceHttp11 = concurrency > 1;
+    req.mimeType = "application/octet-stream";
+    auto & part = pending.emplace_back(StringSource{std::move(chunk)}, std::future<FileTransferResult>{});
+    req.data = {part.payload};
+    part.result = store.fileTransfer->enqueueFileTransfer(req);
+    if (pending.size() == concurrency)
+        finishPart();
+}
+
+void S3CompatBinaryCacheStore::MultipartSink::finishPart()
+{
+    const auto partNumber = partEtags.size() + 1;
     try {
-        std::string etag = store.uploadPart(path, uploadId, partNumber, std::move(chunk));
-        partEtags.push_back(std::move(etag));
+        auto result = pending.front().result.get();
+        pending.pop_front();
+        if (result.etag.empty())
+            throw Error("%s UploadPart response missing ETag for part %d", store.backendName(), partNumber);
+        debug("Part %d uploaded, ETag: %s", partNumber, result.etag);
+        partEtags.push_back(std::move(result.etag));
     } catch (Error & e) {
         e.addTrace({}, "while uploading part %d of %s multipart upload", partNumber, store.backendName());
         throw;
@@ -310,35 +353,6 @@ std::string S3CompatBinaryCacheStore::createMultipartUpload(
     }
 
     throw Error("%s CreateMultipartUpload response missing <UploadId>", backendName());
-}
-
-std::string S3CompatBinaryCacheStore::uploadPart(
-    std::string_view key, std::string_view uploadId, uint64_t partNumber, std::string data)
-{
-    if (partNumber > S3_MAX_PART_COUNT) {
-        throw Error("%s multipart upload exceeded %d part limit", backendName(), S3_MAX_PART_COUNT);
-    }
-
-    auto req = makeRequest(key);
-    req.method = HttpMethod::Put;
-    prepareRequest(req);
-
-    auto url = req.uri.parsed();
-    url.query["partNumber"] = std::to_string(partNumber);
-    url.query["uploadId"] = uploadId;
-    req.uri = VerbatimURL(url);
-    StringSource payload{data};
-    req.data = {payload};
-    req.mimeType = "application/octet-stream";
-
-    auto result = fileTransfer->enqueueFileTransfer(req).get();
-
-    if (result.etag.empty()) {
-        throw Error("%s UploadPart response missing ETag for part %d", backendName(), partNumber);
-    }
-
-    debug("Part %d uploaded, ETag: %s", partNumber, result.etag);
-    return std::move(result.etag);
 }
 
 void S3CompatBinaryCacheStore::abortMultipartUpload(std::string_view key, std::string_view uploadId) noexcept

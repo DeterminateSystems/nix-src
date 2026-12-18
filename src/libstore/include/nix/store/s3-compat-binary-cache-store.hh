@@ -110,6 +110,11 @@ protected:
     /** Per-upload extra headers (e.g. `x-amz-storage-class`). */
     virtual void addUploadHeaders(Headers & headers) const {}
 
+    virtual size_t multipartConcurrency() const
+    {
+        return 1;
+    }
+
 private:
     ref<S3CompatBinaryCacheStoreConfig> s3CompatConfig;
 
@@ -130,7 +135,6 @@ private:
     struct MultipartSink;
 
     std::string createMultipartUpload(std::string_view key, std::string_view mimeType, std::optional<Headers> headers);
-    std::string uploadPart(std::string_view key, std::string_view uploadId, uint64_t partNumber, std::string data);
     void
     completeMultipartUpload(std::string_view key, std::string_view uploadId, std::span<const std::string> partEtags);
     void abortMultipartUpload(std::string_view key, std::string_view uploadId) noexcept;

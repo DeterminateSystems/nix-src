@@ -172,6 +172,9 @@ public:
      */
     virtual void getFile(const std::string & path, Sink & sink);
 
+    /** Fetch a NAR when its compressed size is known from the narinfo. */
+    virtual void getNar(const NarInfo & info, Sink & sink);
+
     /**
      * Get the contents of /nix-cache-info. Return std::nullopt if it
      * doesn't exist.

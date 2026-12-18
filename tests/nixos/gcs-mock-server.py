@@ -11,6 +11,7 @@ import json
 import sys
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,6 +27,12 @@ STATS = {"token_requests": 0, "metadata_requests": 0, "multipart_aborts": 0}
 
 
 def make_handler(args):
+    # Hold an early request until a later one arrives. A sequential
+    # implementation must fail the test rather than silently pass it.
+    second_part = threading.Event()
+    third_range = threading.Event()
+    range_fault = None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -192,7 +199,13 @@ def make_handler(args):
         # GCS XML API
         # Test control endpoints
         def _maybe_control_endpoint(self) -> bool:
+            nonlocal range_fault
             path = urlsplit(self.path).path
+            if path in ("/_wrong_range", "/_changed_etag") and self.command == "POST":
+                with LOCK:
+                    range_fault = path
+                self._send(204)
+                return True
             if path == "/_rotate" and self.command == "POST":
                 with LOCK:
                     TOKEN["rotate_armed"] = True
@@ -217,6 +230,7 @@ def make_handler(args):
             self._send(200 if obj is not None else 404)
 
         def do_GET(self):
+            nonlocal range_fault
             if self._maybe_control_endpoint() or self._maybe_metadata_endpoint():
                 return
             bucket, key, _ = self._parse()
@@ -229,6 +243,31 @@ def make_handler(args):
                 obj = OBJECTS.get(bucket, {}).get(key)
             if obj is None:
                 return self._send(404)
+            if bucket == "parallel-cache" and key.startswith("nar/"):
+                if not self.headers.get("Range", "").startswith("bytes="):
+                    return self._send(400)
+                start, end = map(int, self.headers["Range"][6:].split("-"))
+                etag = '"test-version"'
+                if start and self.headers.get("If-Match") != etag:
+                    return self._send(412)
+                if start == 0:
+                    third_range.clear()
+                if start == 16 << 20:
+                    if not third_range.wait(timeout=10):
+                        return self._send(400)
+                    with LOCK:
+                        fault, range_fault = range_fault, None
+                    if fault == "/_changed_etag":
+                        etag = '"other-version"'
+                    if fault == "/_wrong_range":
+                        start, end = 0, (16 << 20) - 1
+                if start == 32 << 20:
+                    third_range.set()
+                return self._send(
+                    206,
+                    obj[start : end + 1],
+                    {"ETag": etag, "Content-Range": f"bytes {start}-{end}/{len(obj)}"},
+                )
             self._send(200, obj, {"Content-Type": "application/octet-stream"})
 
         def do_PUT(self):
@@ -242,9 +281,16 @@ def make_handler(args):
                     return self._send(400)
                 uid = q["uploadId"][0]
                 part_number = int(q["partNumber"][0])
+                if bucket == "parallel-cache":
+                    if part_number == 1 and not second_part.wait(timeout=10):
+                        return self._send(400)
+                    if part_number == 2:
+                        second_part.set()
                 with LOCK:
                     UPLOADS[uid]["parts"][part_number] = body
                 return self._send(200, headers={"ETag": f'"etag-{part_number}"'})
+            if bucket == "parallel-cache" and key.startswith("nar/"):
+                return self._send(400)
             with LOCK:
                 OBJECTS.setdefault(bucket, {})[key] = body
             self._send(200)
@@ -255,7 +301,7 @@ def make_handler(args):
             bucket, key, q = self._parse()
             if not self._authed(bucket):
                 return self._send(401)
-            self._body()  # drain
+            body = self._body()
             if "uploads" in q:
                 uid = uuid.uuid4().hex
                 with LOCK:
@@ -273,6 +319,12 @@ def make_handler(args):
                 uid = q["uploadId"][0]
                 with LOCK:
                     up = UPLOADS.pop(uid)
+                    if bucket == "parallel-cache":
+                        parts = ET.fromstring(body).findall("Part")
+                        actual = [(p.findtext("PartNumber"), p.findtext("ETag")) for p in parts]
+                        expected = [(str(i), f'"etag-{i}"') for i in sorted(up["parts"])]
+                        if actual != expected:
+                            return self._send(400)
                     blob = b"".join(up["parts"][i] for i in sorted(up["parts"]))
                     OBJECTS.setdefault(up["bucket"], {})[up["key"]] = blob
                 return self._send(
