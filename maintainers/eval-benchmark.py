@@ -5,10 +5,10 @@
 Benchmark Nix evaluation performance across a set of Nix releases.
 
 For each tag (e.g. `v3.23.1` for Determinate Nix, `2.35.2` for upstream Nix,
-or a full Git revision of DeterminateSystems/nix-src), each test and each run
-number, this runs the test and appends a row to the CSV file. Runs that are
-already recorded in the CSV file are skipped, and Nix versions are only built
-when needed.
+or a full Git revision of the Nix repo in the current directory), each test and
+each run number, this runs the test and appends a row to the CSV file. Runs
+that are already recorded in the CSV file are skipped, and Nix versions are
+only built when needed.
 """
 
 import argparse
@@ -43,8 +43,11 @@ HEADER = ["nix-tag", "test-name", "test-run", "elapsed-time", "cpu-time", "kerne
 
 
 def flake_ref(tag: str) -> str:
-    # Determinate Nix tags and revisions come from nix-src, upstream tags from NixOS/nix.
-    if tag.startswith("v") or re.fullmatch(r"[0-9a-f]{40}", tag):
+    # Revisions come from the Nix repo in the current directory, so they don't need to be pushed anywhere.
+    if re.fullmatch(r"[0-9a-f]{40}", tag):
+        return f".?rev={tag}"
+    # Determinate Nix tags come from nix-src, upstream tags from NixOS/nix.
+    if tag.startswith("v"):
         return f"github:DeterminateSystems/nix-src/{tag}"
     return f"github:NixOS/nix/{tag}"
 
@@ -84,9 +87,9 @@ def run_test(nix_bin: Path, test: str) -> list[str] | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("tags", metavar="TAG", nargs="+", help="Nix release tag or nix-src revision")
+    parser.add_argument("tags", metavar="TAG", nargs="+", help="Nix release tag or revision of the Nix repo in the current directory")
     parser.add_argument("-o", "--output", type=Path, default=Path("eval-benchmark.csv"), help="CSV file to append to")
-    parser.add_argument("-n", "--runs", type=int, default=5, help="number of runs per test/tag pair")
+    parser.add_argument("-n", "--runs", type=int, default=10, help="number of runs per test/tag pair")
     parser.add_argument("-t", "--test", dest="tests", action="append", choices=TESTS.keys(), help="test to run (default: all)")
     args = parser.parse_args()
 
