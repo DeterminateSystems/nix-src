@@ -3,7 +3,8 @@
 source common.sh
 
 # Make sure that 'nix build' returns all outputs by default.
-nix build -f multiple-outputs.nix --json a b --no-link | jq --exit-status '
+json=$(nix build -f multiple-outputs.nix --json a b --no-link)
+echo "$json" | jq --exit-status '
   (.[0] |
     (.drvPath | match(".*multiple-outputs-a.drv")) and
     (.outputs |
@@ -16,6 +17,9 @@ nix build -f multiple-outputs.nix --json a b --no-link | jq --exit-status '
       (keys | length == 1) and
       (.out | match(".*multiple-outputs-b"))))
 '
+
+# These were built, so the results include the start and stop time.
+echo "$json" | jq --exit-status 'all(.startTime > 0 and .stopTime >= .startTime)'
 
 # Duplicate installables should yield one result per command-line
 # argument (not one per argument squared), in command-line order even
