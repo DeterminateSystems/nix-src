@@ -15,7 +15,7 @@
       ];
 
       nix.settings.substituters = lib.mkForce [ ];
-      systemd.services.nix-daemon = {
+      systemd.services."nix-worker@" = {
         environment._NIX_IN_TEST = "1";
         serviceConfig = {
           # Functional tests connect to the daemon a bunch of times.
