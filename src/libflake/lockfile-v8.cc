@@ -714,6 +714,16 @@ LockFlakeResult lockFlakeV8(
             continue;
         if (input->ref && !input->ref->input.isRelative())
             cliOverrideOriginals.emplace(path, *input->ref);
+        else if (path.get().size() == 1 && !input->ref && !input->follows)
+            /* A top-level input declared without a flake reference
+               (e.g. `inputs.foo = { }`) implicitly refers to the
+               indirect flake reference `foo`, as in `createLock`. */
+            cliOverrideOriginals.emplace(
+                path,
+                FlakeRef::fromAttrs({
+                    {"type", "indirect"},
+                    {"id", std::string(path.inputName())},
+                }));
         else if (lockFlags.writeLockFile)
             /* The lock file entry for this override would be removed
                again by the next lock file update, since it has no

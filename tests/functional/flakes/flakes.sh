@@ -533,6 +533,29 @@ else
     [[ $(jq -r .nodes.flake1_2.locked.rev "$flake3Dir/flake.lock") =~ $hash2 ]]
 fi
 
+# Test --override-input of an input declared without a flake
+# reference, which implicitly refers to the indirect flake reference
+# with the same name.
+if [[ $lockFileFormat = 8 ]]; then
+    implicitDir=$TEST_ROOT/implicit-input
+    rm -rf "$implicitDir"
+    mkdir -p "$implicitDir"
+    cat > "$implicitDir/flake.nix" <<EOF
+{ inputs.flake1 = { }; outputs = { flake1, ... }: { }; }
+EOF
+    nix flake lock "$implicitDir" --override-input flake1 flake1/master/"$hash1"
+    [[ $(jq -c .locks.flake1.original "$implicitDir/flake.lock") = '{"id":"flake1","type":"indirect"}' ]]
+    [[ $(jq -r .locks.flake1.locked.rev "$implicitDir/flake.lock") = "$hash1" ]]
+
+    # The override sticks...
+    nix flake lock "$implicitDir"
+    [[ $(jq -r .locks.flake1.locked.rev "$implicitDir/flake.lock") = "$hash1" ]]
+
+    # ...until the input is updated.
+    nix flake update flake1 --flake "$implicitDir"
+    [[ $(jq -r .locks.flake1.locked.rev "$implicitDir/flake.lock") = "$hash2" ]]
+fi
+
 # Test 'nix flake metadata --json'.
 nix flake metadata "$flake3Dir" --json | jq .
 nix flake metadata "$flake3Dir" --json --eval-store "dummy://?read-only=false" | jq .
