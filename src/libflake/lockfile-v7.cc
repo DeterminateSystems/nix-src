@@ -425,6 +425,20 @@ struct LockedFlakeV7 : LockedFlake
 
     SourcePath getSourcePath(EvalState & state, const InputAttrPath & inputAttrPath) const override
     {
+        std::set<InputAttrPath> resolving;
+        return getSourcePath(state, inputAttrPath, resolving);
+    }
+
+private:
+
+    /**
+     * Helper for `getSourcePath()`. `resolving` contains the relative
+     * path inputs whose parents are currently being resolved, to
+     * detect cycles in the `parent` attributes of a lock file.
+     */
+    SourcePath
+    getSourcePath(EvalState & state, const InputAttrPath & inputAttrPath, std::set<InputAttrPath> & resolving) const
+    {
         /* The root node. */
         if (inputAttrPath.empty())
             return flake.path.parent();
@@ -449,7 +463,15 @@ struct LockedFlakeV7 : LockedFlake
             if (auto relativePath = lockedNode->lockedRef.input.isRelative()) {
                 /* Resolve relative path inputs against the source path of
                    their parent flake. */
-                auto parentPath = getSourcePath(state, lockedNode->parentInputAttrPath.value());
+                if (!lockedNode->parentInputAttrPath)
+                    throw Error(
+                        "relative path input '%s' lacks a 'parent' attribute in the lock file",
+                        printInputAttrPath(inputAttrPath));
+                if (!resolving.insert(inputAttrPath).second)
+                    throw Error(
+                        "the 'parent' attributes of relative path input '%s' in the lock file form a cycle",
+                        printInputAttrPath(inputAttrPath));
+                auto parentPath = getSourcePath(state, *lockedNode->parentInputAttrPath, resolving);
                 return SourcePath{parentPath.accessor, CanonPath(relativePath->string(), parentPath.path)}
                        / CanonPath(lockedNode->lockedRef.subdir);
             } else {
@@ -470,6 +492,8 @@ struct LockedFlakeV7 : LockedFlake
 
         return path;
     }
+
+public:
 
     std::optional<FlakeRef> isUnlocked(const fetchers::Settings & fetchSettings) const override
     {

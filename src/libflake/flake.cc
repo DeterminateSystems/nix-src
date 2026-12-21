@@ -819,13 +819,22 @@ static void prim_fetchFlakeInput(EvalState & state, CallSite callSite, Value * c
            parent flake, so their `sourceInfo` metadata comes from the
            nearest non-relative ancestor. */
         auto info2 = info;
+        auto path2 = path;
+        std::set<InputAttrPath> visited;
         while (info2 && info2->lockedRef.input.isRelative()) {
-            assert(info2->parentInputAttrPath);
-            if (info2->parentInputAttrPath->empty())
+            if (!info2->parentInputAttrPath)
+                throw Error(
+                    "relative path input '%s' lacks a 'parent' attribute in the lock file", printInputAttrPath(path2));
+            if (!visited.insert(path2).second)
+                throw Error(
+                    "the 'parent' attributes of relative path input '%s' in the lock file form a cycle",
+                    printInputAttrPath(path2));
+            path2 = *info2->parentInputAttrPath;
+            if (path2.empty())
                 /* The parent is the top-level flake. */
                 info2.reset();
             else
-                info2 = lockedFlake.findInput(state, *info2->parentInputAttrPath);
+                info2 = lockedFlake.findInput(state, path2);
         }
 
         emitTreeAttrs(

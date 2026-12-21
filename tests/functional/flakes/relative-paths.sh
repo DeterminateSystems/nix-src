@@ -328,3 +328,53 @@ EOF
   [[ $(nix eval "$rootFlake/only3#x") = 35 ]]
 )
 done
+
+# A version 8 flake uses the version 7 lock files of its dependencies
+# as is, so invalid 'parent' attributes in those must be reported
+# rather than crash or loop.
+(
+  v8Flags=(--extra-experimental-features lock-file-v8 --lock-file-format 8)
+
+  depFlake="$TEST_ROOT/badparent-dep"
+  topFlake="$TEST_ROOT/badparent-top"
+
+  rm -rf "$depFlake" "$topFlake"
+  mkdir -p "$depFlake/sub" "$topFlake"
+
+  cat > "$depFlake/sub/flake.nix" <<EOF
+{
+  outputs = { self }: { x = 3; };
+}
+EOF
+
+  cat > "$depFlake/flake.nix" <<EOF
+{
+  inputs.sub.url = "path:./sub";
+  outputs = { self, sub }: { x = sub.x * 2; };
+}
+EOF
+
+  cat > "$topFlake/flake.nix" <<EOF
+{
+  inputs.dep.url = "path:$depFlake";
+  outputs = { self, dep }: { x = dep.x; };
+}
+EOF
+
+  nix flake lock --lock-file-format 7 "$depFlake"
+  [[ $(jq -c .nodes.sub.parent "$depFlake/flake.lock") = '[]' ]]
+  [[ $(nix eval "${v8Flags[@]}" "$topFlake#x") = 6 ]]
+  [[ $(jq .version "$topFlake/flake.lock") = 8 ]]
+
+  jq 'del(.nodes.sub.parent)' "$depFlake/flake.lock" > "$TEST_ROOT/flake.lock.tmp"
+  mv "$TEST_ROOT/flake.lock.tmp" "$depFlake/flake.lock"
+  nix flake update "${v8Flags[@]}" dep --flake "$topFlake"
+  expectStderr 1 nix eval "${v8Flags[@]}" "$topFlake#x" \
+    | grepQuiet "relative path input 'sub' lacks a 'parent' attribute in the lock file"
+
+  jq '.nodes.sub.parent = ["sub"]' "$depFlake/flake.lock" > "$TEST_ROOT/flake.lock.tmp"
+  mv "$TEST_ROOT/flake.lock.tmp" "$depFlake/flake.lock"
+  nix flake update "${v8Flags[@]}" dep --flake "$topFlake"
+  expectStderr 1 nix eval "${v8Flags[@]}" "$topFlake#x" \
+    | grepQuiet "the 'parent' attributes of relative path input 'sub' in the lock file form a cycle"
+)
