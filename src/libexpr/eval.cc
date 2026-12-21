@@ -771,7 +771,7 @@ static void printStaticEnvBindings(const SymbolTable & st, const StaticEnv & se)
 // just for the current level of Env, not the whole chain.
 static void printWithBindings(const SymbolTable & st, const Env & env)
 {
-    if (env.values[0]->isFinished()) {
+    if (env.values[0]->peekType() == nAttrs) {
         std::cout << "with: ";
         std::cout << ANSI_MAGENTA;
         auto * bindings = env.values[0]->attrs();
@@ -825,7 +825,7 @@ void mapStaticEnvBindings(const SymbolTable & st, const StaticEnv & se, const En
     if (env.up && se.up) {
         mapStaticEnvBindings(st, *se.up, *env.up, vm);
 
-        if (se.isWith && env.values[0]->isFinished()) {
+        if (se.isWith && env.values[0]->peekType() == nAttrs) {
             // add 'with' bindings.
             for (auto & j : *env.values[0]->attrs())
                 vm.insert_or_assign(std::string(st[j.name]), RootValue(j.value));
