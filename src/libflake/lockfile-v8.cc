@@ -247,6 +247,23 @@ struct LockFileV8
 };
 
 /**
+ * Return whether any of `inputs` (including overrides of their
+ * inputs) would get an entry in a version 8 lock file, i.e. is
+ * neither a 'follows' nor a relative path input. If not, a missing
+ * lock file is equivalent to an empty one.
+ */
+static bool requiresLocks(const FlakeInputs & inputs)
+{
+    for (auto & [id, input] : inputs) {
+        if (!input.follows && !(input.ref && input.ref->input.isRelative()))
+            return true;
+        if (requiresLocks(input.overrides))
+            return true;
+    }
+    return false;
+}
+
+/**
  * Read and parse the lock file of `flake` (which may use any lock
  * file version). The lock file must exist.
  */
@@ -396,7 +413,8 @@ struct LockedFlakeV8 : LockedFlake
         } else {
             /* A relative path input (e.g. 'path:./foo'), resolved
                against our own source tree. It is required to have a
-               lock file of its own. */
+               lock file of its own, unless its flake.nix declares no
+               inputs that need locking. */
             auto decl = lookupDeclaration(key);
             assert(decl && decl->ref);
             auto relativePath = decl->ref->input.isRelative();
@@ -404,12 +422,16 @@ struct LockedFlakeV8 : LockedFlake
             SourcePath resolvedPath{
                 flake.path.accessor, CanonPath(relativePath->string(), flake.path.path.parent().value())};
             auto inputFlake = readFlake(state, *decl->ref, *decl->ref, *decl->ref, resolvedPath, {});
-            if (!inputFlake.lockFilePath().pathExists())
+            if (inputFlake.lockFilePath().pathExists())
+                child = readLockFile(state, std::move(inputFlake));
+            else if (!requiresLocks(inputFlake.inputs)) {
+                auto lockFilePath = fmt("%s", inputFlake.lockFilePath());
+                child = parseLockFile(state.fetchSettings, std::move(inputFlake), nullptr, lockFilePath, 8);
+            } else
                 throw Error(
                     "relative path input '%s' does not have a lock file; run 'nix flake lock %s' to create it",
                     printInputAttrPath(key),
                     inputFlake.path.parent());
-            child = readLockFile(state, std::move(inputFlake));
         }
 
         auto children_(children.lock());
@@ -774,11 +796,14 @@ LockFlakeResult lockFlakeV8(
                        not stored in the lock file, since they change
                        along with the flake that declares them. If
                        they're flakes, they must have a lock file of
-                       their own, which is used at evaluation time. */
+                       their own, which is used at evaluation time,
+                       unless their flake.nix declares no inputs that
+                       need locking. */
                     SourcePath resolvedRoot{
                         sourcePath.accessor, CanonPath(relativePath->string(), sourcePath.path.parent().value())};
                     auto resolved = resolvedRoot / CanonPath(ref.subdir);
-                    if (input.isFlake && !(resolved / "flake.lock").pathExists())
+                    if (input.isFlake && !(resolved / "flake.lock").pathExists()
+                        && requiresLocks(readFlake(state, ref, ref, ref, resolvedRoot, {}).inputs))
                         throw Error(
                             "relative path input '%s' does not have a lock file; run 'nix flake lock %s' to create it",
                             absPathS,

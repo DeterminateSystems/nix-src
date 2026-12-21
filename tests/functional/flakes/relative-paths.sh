@@ -214,3 +214,117 @@ EOF
   git add alt/deep/flake.nix
   [[ $(nix eval --raw --override-input sub "path:$TEST_ROOT/reldir/alt?dir=deep" .#tag) = "overridden" ]]
 )
+
+# Relative subflakes that don't have inputs that need locking don't
+# need a lock file of their own. Otherwise, version 8 lock files
+# require one, while version 7 lock files lock the inputs of relative
+# subflakes in the lock file of the referring flake.
+for lockFileFormat in 7 8; do
+(
+  export NIX_CONFIG="${NIX_CONFIG:-}
+extra-experimental-features = lock-file-v8
+lock-file-format = $lockFileFormat"
+
+  rootFlake="$TEST_ROOT/relsub-v$lockFileFormat"
+  depFlake="$TEST_ROOT/relsub-dep"
+
+  rm -rf "$rootFlake"
+  mkdir -p "$rootFlake/sub" "$rootFlake/sub2/inner" "$rootFlake/sub3" "$rootFlake/only3" "$depFlake"
+
+  initGitRepo "$rootFlake"
+
+  cat > "$depFlake/flake.nix" <<EOF
+{
+  outputs = { self }: { x = 5; };
+}
+EOF
+
+  # A subflake without inputs.
+  cat > "$rootFlake/sub/flake.nix" <<EOF
+{
+  outputs = { self }: { x = 2; };
+}
+EOF
+
+  # Same, but referenced with a subdirectory.
+  cat > "$rootFlake/sub2/inner/flake.nix" <<EOF
+{
+  outputs = { self }: { x = 3; };
+}
+EOF
+
+  # A subflake whose only input is another relative subflake.
+  cat > "$rootFlake/sub3/flake.nix" <<EOF
+{
+  inputs.sub.url = "path:../sub";
+  outputs = { self, sub }: { x = sub.x * 7; };
+}
+EOF
+
+  cat > "$rootFlake/flake.nix" <<EOF
+{
+  inputs.sub.url = "path:./sub";
+  inputs.sub2.url = "path:./sub2?dir=inner";
+  inputs.sub3.url = "path:./sub3";
+  outputs = { self, sub, sub2, sub3 }: { x = sub.x * sub2.x * sub3.x; };
+}
+EOF
+
+  # A flake that only reaches 'sub' via 'sub3'.
+  cat > "$rootFlake/only3/flake.nix" <<EOF
+{
+  inputs.sub3.url = "path:../sub3";
+  outputs = { self, sub3 }: { x = sub3.x; };
+}
+EOF
+
+  git -C "$rootFlake" add .
+
+  nix flake lock "$rootFlake"
+  [[ $(nix eval "$rootFlake#x") = 84 ]]
+  [[ $(nix eval "$rootFlake/only3#x") = 14 ]]
+  [[ ! -e "$rootFlake/sub/flake.lock" ]]
+  [[ ! -e "$rootFlake/sub2/inner/flake.lock" ]]
+  [[ ! -e "$rootFlake/sub3/flake.lock" ]]
+
+  # Give 'sub' an input that needs locking.
+  cat > "$rootFlake/sub/flake.nix" <<EOF
+{
+  inputs.dep.url = "path:$depFlake";
+  outputs = { self, dep }: { x = dep.x; };
+}
+EOF
+
+  if [[ $lockFileFormat = 8 ]]; then
+    # 'sub' now requires a lock file. This is checked when locking...
+    expectStderr 1 nix flake lock "$rootFlake" \
+      | grepQuiet "relative path input 'sub' does not have a lock file"
+
+    # ...and at evaluation time, since 'only3' only reaches 'sub' via
+    # 'sub3', which doesn't need a lock file.
+    nix flake lock "$rootFlake/only3"
+    [[ ! -e "$rootFlake/only3/flake.lock" ]]
+    expectStderr 1 nix eval "$rootFlake/only3#x" \
+      | grepQuiet "relative path input 'sub' does not have a lock file"
+
+    nix flake lock "$rootFlake/sub"
+    [[ -e "$rootFlake/sub/flake.lock" ]]
+  else
+    # Version 7 lock files record relative subflakes in the lock file
+    # of the referring flake, so a change to their inputs requires an
+    # update of that lock file.
+    expectStderr 1 nix eval "$rootFlake#x" \
+      | grepQuiet "called without required argument 'dep'"
+    nix flake update --flake "$rootFlake"
+    nix flake update --flake "$rootFlake/only3"
+    [[ $(jq -r .nodes.dep.locked.type "$rootFlake/flake.lock") = path ]]
+    [[ $(jq -r .nodes.dep.locked.type "$rootFlake/only3/flake.lock") = path ]]
+    [[ ! -e "$rootFlake/sub/flake.lock" ]]
+  fi
+
+  git -C "$rootFlake" add .
+  nix flake lock "$rootFlake"
+  [[ $(nix eval "$rootFlake#x") = 525 ]]
+  [[ $(nix eval "$rootFlake/only3#x") = 35 ]]
+)
+done
