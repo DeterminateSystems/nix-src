@@ -66,14 +66,14 @@ json printValueAsJSON(
                     // Quirk: builtins.toJSON { outPath.foo = true; } == "{\"foo\":true}"
                     // All that remains is to return a JSON object.
                     res = json::object();
-                    for (auto & a : peeled->attrs()->lexicographicOrder(state.symbols)) {
-                        json & j = res.emplace(state.symbols[a->name], json()).first.value();
+                    for (auto & a : *peeled->attrs()) {
+                        json & j = res.emplace(state.symbols[a.name], json()).first.value();
                         try {
-                            recurse(j, *a->value, a->pos, copyToStore);
+                            recurse(j, *a.value, a.pos, copyToStore);
                         } catch (Error & e) {
                             e.addTrace(
-                                state.positions[a->pos],
-                                HintFmt("while evaluating attribute '%1%'", state.symbols[a->name]));
+                                state.positions[a.pos],
+                                HintFmt("while evaluating attribute '%1%'", state.symbols[a.name]));
                             throw;
                         }
                     }

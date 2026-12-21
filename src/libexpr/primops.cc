@@ -1595,7 +1595,8 @@ static void derivationStrictInternal(
     StringSet outputs;
     outputs.insert("out");
 
-    for (auto & i : attrs->lexicographicOrder(state.symbols)) {
+    for (auto & a : *attrs) {
+        auto i = &a;
         if (i->name == state.s.ignoreNulls)
             continue;
         auto key = state.symbols[i->name];
