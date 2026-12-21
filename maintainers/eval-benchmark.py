@@ -24,7 +24,7 @@ NIXPKGS = "github:NixOS/nixpkgs/531670d871c0e29724a02f3cbcac170adc65b58c"
 
 TESTS = {
     "search": ["search", NIXPKGS, "fizzbuzz", "--no-eval-cache"],
-    "firefox": ["eval", "--json", f"{NIXPKGS}#firefox", "--read-only"],
+    "firefox": ["eval", "--json", f"{NIXPKGS}#firefox", "--read-only", "--no-eval-cache"],
     "plasma": [
         "eval",
         "--json",
