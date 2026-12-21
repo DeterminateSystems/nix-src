@@ -656,3 +656,30 @@ cat > "$inputsFromTop/flake.nix" <<EOF2
 EOF2
 git -C "$inputsFromTop" add flake.nix
 [[ "$(nix eval --raw --inputs-from "$inputsFromTop" dep#x)" = hi ]]
+
+# A version 7 lock file can't lock a flake that has a version 8 lock
+# file; the consumer has to switch to version 8 as well.
+if [[ $lockFileFormat = 8 ]]; then
+    v8Leaf=$TEST_ROOT/v8-leaf
+    v8Dep=$TEST_ROOT/v8-dep
+    v7Top=$TEST_ROOT/v7-top
+    rm -rf "$v8Leaf" "$v8Dep" "$v7Top"
+    mkdir -p "$v8Leaf" "$v8Dep" "$v7Top"
+    cat > "$v8Leaf/flake.nix" <<EOF
+{ outputs = _: { x = 1; }; }
+EOF
+    cat > "$v8Dep/flake.nix" <<EOF
+{ inputs.leaf.url = "path:$v8Leaf"; outputs = { leaf, ... }: { x = leaf.x; }; }
+EOF
+    nix flake lock "$v8Dep"
+    [[ $(jq .version "$v8Dep/flake.lock") = 8 ]]
+    cat > "$v7Top/flake.nix" <<EOF
+{ inputs.dep.url = "path:$v8Dep"; outputs = { dep, ... }: { x = dep.x; }; }
+EOF
+    expectStderr 1 nix flake lock --lock-file-format 7 "$v7Top" \
+        | grepQuiet "has version 8, so it can only be used by flakes that have a version 8 lock file as well"
+    [[ ! -e "$v7Top/flake.lock" ]]
+    nix flake lock "$v7Top"
+    [[ $(jq .version "$v7Top/flake.lock") = 8 ]]
+    [[ $(nix eval "$v7Top#x") = 1 ]]
+fi

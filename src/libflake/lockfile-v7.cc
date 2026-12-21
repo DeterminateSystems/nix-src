@@ -500,6 +500,17 @@ static LockFileV7 readLockFile(const fetchers::Settings & fetchSettings, const S
         }
     }();
 
+    /* Flakes with a version 8 lock file can't be locked in a version
+       7 lock file. This is by design: consumers of such flakes need
+       to switch to version 8 themselves (and they need the
+       `lock-file-v8` experimental feature anyway to use them). */
+    if (json.value("version", 0) == 8)
+        throw Error(
+            "lock file '%s' has version 8, so it can only be used by flakes that have a version 8 lock file as well; "
+            "use 'nix flake lock --recreate-lock-file --lock-file-format 8' to switch this flake to version 8 "
+            "(this requires the 'lock-file-v8' experimental feature)",
+            lockFilePath);
+
     return LockFileV7(fetchSettings, json, fmt("%s", lockFilePath));
 }
 
