@@ -180,9 +180,12 @@ void visit(
     std::function<void(const Leaf & leaf)> visitLeaf,
     std::function<void(std::function<void(ForEachChild)>)> visitNonLeaf,
     std::function<void(ref<AttrCursor> node, const std::vector<std::string> & systems)> visitFiltered,
-    std::function<void(ref<AttrCursor> node)> visitLegacy)
+    std::function<void(ref<AttrCursor> node)> visitLegacy,
+    bool showActivity)
 {
-    Activity act(*logger, lvlInfo, actUnknown, fmt("evaluating '%s'", node->getAttrPathStr()));
+    std::optional<Activity> act;
+    if (showActivity)
+        act.emplace(*logger, lvlInfo, actUnknown, fmt("evaluating '%s'", node->getAttrPathStr()));
 
     PushProvenance pushedProvenance(
         node->root->state,

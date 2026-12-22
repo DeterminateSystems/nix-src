@@ -59,7 +59,7 @@ The following roles are used by various Nix commands:
 * `nix-develop`: Used by `nix develop`.
 * `nix-fmt`: Used by `nix formatter`.
 * `nix-run`: Used by `nix run` and `nix bundle`.
-* `nix-search`: Denotes an output that will be searched by `nix search`.
+* `nix-search`: Denotes an output that will be searched by `nix search`. `nix search` walks the inventory of the output and considers every leaf except those whose `what` attribute is `"unknown"`. It matches the regular expressions against the attribute path, the name and the `shortDescription` of each leaf. If the leaf has a `derivationAttrPath` attribute, the name and version are taken from the `name` attribute of the derivation; otherwise the name is the attribute name.
 * `nix-template`: Used by `nix flake init` and `nix flake new`.
 
 Tools are free to define new roles. For instance, instead of hard-coding a flake output type like `nixosConfigurations`, `nixos-rebuild --flake` could use any flake output that implements a `nixos-configuration` role.
