@@ -94,7 +94,8 @@ struct AttrDb
         state->queryAttribute.create(
             state->db, "select rowid, type, value, context from Attributes where parent = ? and name = ?");
 
-        state->queryAttributes.create(state->db, "select name from Attributes where parent = ?");
+        // Note: `AttrCursor::maybeGetAttr()` relies on the names being sorted.
+        state->queryAttributes.create(state->db, "select name from Attributes where parent = ? order by name");
 
         state->upsertAttribute.create(
             state->db,
@@ -572,9 +573,15 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
 
         if (cachedValue) {
             if (auto attrs = std::get_if<std::vector<Symbol>>(&cachedValue->second)) {
-                for (auto & attr : *attrs)
-                    if (attr == name)
-                        return std::make_shared<AttrCursor>(root, std::make_pair(ref(shared_from_this()), attr));
+                /* The attribute names are sorted (see `getAttrs()` and
+                   `AttrDb::getAttr()`), so do a binary search. */
+                auto & symbols = root->state.symbols;
+                std::string_view nameS = symbols[name];
+                auto i = std::lower_bound(attrs->begin(), attrs->end(), nameS, [&](Symbol a, std::string_view b) {
+                    return std::string_view(symbols[a]) < b;
+                });
+                if (i != attrs->end() && *i == name)
+                    return std::make_shared<AttrCursor>(root, std::make_pair(ref(shared_from_this()), *i));
                 return nullptr;
             } else if (std::get_if<placeholder_t>(&cachedValue->second)) {
                 auto attr = root->db->getAttr({cachedValue->first, name});
