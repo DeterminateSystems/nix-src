@@ -1,1 +1,3 @@
-Found 1 matching packages out of 1.
+error: 'nix search' only supports flakes.
+
+Try 'nix --help' for more information.

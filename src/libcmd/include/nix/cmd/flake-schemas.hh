@@ -74,7 +74,8 @@ void visit(
     std::function<void(const Leaf & leaf)> visitLeaf,
     std::function<void(std::function<void(ForEachChild)>)> visitNonLeaf,
     std::function<void(ref<AttrCursor> node, const std::vector<std::string> & systems)> visitFiltered,
-    std::function<void(ref<AttrCursor> node)> visitLegacy);
+    std::function<void(ref<AttrCursor> node)> visitLegacy,
+    bool showActivity = true);
 
 struct OutputInfo
 {
