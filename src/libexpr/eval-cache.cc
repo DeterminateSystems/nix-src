@@ -46,9 +46,25 @@ create table if not exists Attributes (
 );
 )sql";
 
+static void prepareQueries(SQLite & db, SQLiteStmt & queryAttribute, SQLiteStmt & queryAttributes)
+{
+    queryAttribute.create(db, "select rowid, type, value, context from Attributes where parent = ? and name = ?");
+
+    // Note: `AttrCursor::maybeGetAttr()` relies on the names being sorted.
+    queryAttributes.create(db, "select name from Attributes where parent = ? order by name");
+}
+
 struct AttrDb
 {
     std::atomic_bool failed{false};
+
+    /**
+     * Whether this session has written to the database. The writes
+     * are done in a transaction on the main connection that is only
+     * committed at the end of the session, so they're not visible to
+     * the read connections.
+     */
+    std::atomic_bool written{false};
 
     const StoreDirConfig & cfg;
 
@@ -67,11 +83,72 @@ struct AttrDb
 
     std::unique_ptr<Sync<State>> _state;
 
+    /**
+     * A connection used for lookups, so that lookups from different
+     * threads don't contend on the main connection.
+     */
+    struct ReadConn
+    {
+        SQLite db;
+        SQLiteStmt queryAttribute;
+        SQLiteStmt queryAttributes;
+
+        ReadConn(const std::filesystem::path & dbPath)
+        {
+            db = SQLite(dbPath, {.mode = SQLiteOpenMode::NoCreate, .useWAL = true});
+            db.exec("pragma mmap_size = 1073741824");
+            prepareQueries(db, queryAttribute, queryAttributes);
+            /* Keep a read transaction open, so that queries don't
+               each have to start one (which involves locking). */
+            db.exec("begin");
+        }
+    };
+
+    /**
+     * The path of the database, if we use read connections. This is
+     * only done in WAL mode, since otherwise readers would block the
+     * main connection's commit.
+     */
+    std::optional<std::filesystem::path> readDbPath;
+
+    /**
+     * The read connections, one per thread that does lookups. We
+     * don't use a `Pool` here, since contention on its lock is
+     * significant with many threads. Instead, each thread finds its
+     * connection in a thread-local list (see `getReadConn()`), keyed
+     * on `id` since an `AttrDb` may be destroyed before the thread.
+     */
+    Sync<std::vector<std::unique_ptr<ReadConn>>> readConns;
+
+    static inline std::atomic<uint64_t> nextId{0};
+
+    const uint64_t id;
+
+    /**
+     * Set if a read connection failed, in which case we only use the
+     * main connection.
+     */
+    std::atomic_bool readersFailed{false};
+
+    ReadConn & getReadConn()
+    {
+        static thread_local std::vector<std::pair<uint64_t, ReadConn *>> threadConns;
+        for (auto & [connId, conn] : threadConns)
+            if (connId == id)
+                return *conn;
+        auto conn = std::make_unique<ReadConn>(*readDbPath);
+        auto p = conn.get();
+        readConns.lock()->push_back(std::move(conn));
+        threadConns.emplace_back(id, p);
+        return *p;
+    }
+
     SymbolTable & symbols;
 
     AttrDb(const StoreDirConfig & cfg, const Hash & fingerprint, SymbolTable & symbols)
         : cfg(cfg)
         , _state(std::make_unique<Sync<State>>())
+        , id(nextId++)
         , symbols(symbols)
     {
         auto state(_state->lock());
@@ -91,11 +168,7 @@ struct AttrDb
         state->insertAttributeWithContext.create(
             state->db, "insert or replace into Attributes(parent, name, type, value, context) values (?, ?, ?, ?, ?)");
 
-        state->queryAttribute.create(
-            state->db, "select rowid, type, value, context from Attributes where parent = ? and name = ?");
-
-        // Note: `AttrCursor::maybeGetAttr()` relies on the names being sorted.
-        state->queryAttributes.create(state->db, "select name from Attributes where parent = ? order by name");
+        prepareQueries(state->db, state->queryAttribute, state->queryAttributes);
 
         state->upsertAttribute.create(
             state->db,
@@ -109,11 +182,29 @@ struct AttrDb
         state->deleteMissingChildren.create(state->db, "delete from Attributes where parent = ? and type = 3");
 
         state->txn = std::make_unique<SQLiteTxn>(state->db);
+
+        if (settings.useSQLiteWAL) {
+            /* Start the main transaction's read snapshot now, before
+               any read connection takes its own snapshot. Otherwise
+               the main connection would only get a snapshot at its
+               first write, which could then succeed even though
+               another process has committed changes that the read
+               connections didn't see (e.g. replacing a row whose row
+               ID we're holding). With an earlier snapshot, such a
+               write fails with SQLITE_BUSY_SNAPSHOT, which disables
+               the cache for this session. */
+            state->db.exec("select 1 from Attributes limit 1");
+            readDbPath = dbPath;
+        }
     }
 
     ~AttrDb()
     {
         try {
+            /* Close the read connections (discarding their
+               transactions) before committing, so they don't keep
+               the WAL from being checkpointed. */
+            readConns.lock()->clear();
             auto state(_state->lock());
             if (!failed && state->txn->active)
                 state->txn->commit();
@@ -128,6 +219,7 @@ struct AttrDb
     {
         if (failed)
             return 0;
+        written = true;
         try {
             return fun();
         } catch (SQLiteError &) {
@@ -314,9 +406,30 @@ struct AttrDb
 
     std::optional<std::pair<AttrId, AttrValue>> getAttr(AttrKey key)
     {
-        auto state(_state->lock());
+        /* The read connections don't see the writes done by this
+           session. Since writes can also delete rows (whose row IDs
+           may then be reused), we stop using the read connections
+           once this session has written anything. In practice, a
+           session that finds everything in the cache (i.e. the case
+           where parallel lookups matter) doesn't write. */
+        if (readDbPath && !readersFailed && !written) {
+            try {
+                auto & conn = getReadConn();
+                return queryAttr(conn.queryAttribute, conn.queryAttributes, key);
+            } catch (Error &) {
+                ignoreExceptionExceptInterrupt();
+                readersFailed = true;
+            }
+        }
 
-        auto queryAttribute(state->queryAttribute.use().apply(key.first).apply(symbols[key.second]));
+        auto state(_state->lock());
+        return queryAttr(state->queryAttribute, state->queryAttributes, key);
+    }
+
+    std::optional<std::pair<AttrId, AttrValue>>
+    queryAttr(SQLiteStmt & queryAttributeStmt, SQLiteStmt & queryAttributesStmt, AttrKey key)
+    {
+        auto queryAttribute(queryAttributeStmt.use().apply(key.first).apply(symbols[key.second]));
         if (!queryAttribute.next())
             return {};
 
@@ -329,7 +442,7 @@ struct AttrDb
         case AttrType::FullAttrs: {
             // FIXME: expensive, should separate this out.
             std::vector<Symbol> attrs;
-            auto queryAttributes(state->queryAttributes.use().apply(rowId));
+            auto queryAttributes(queryAttributesStmt.use().apply(rowId));
             while (queryAttributes.next())
                 attrs.emplace_back(symbols.create(queryAttributes.getStr(0)));
             return {{rowId, attrs}};
