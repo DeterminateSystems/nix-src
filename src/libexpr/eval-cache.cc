@@ -183,8 +183,19 @@ struct AttrDb
 
         state->txn = std::make_unique<SQLiteTxn>(state->db);
 
-        if (settings.useSQLiteWAL)
+        if (settings.useSQLiteWAL) {
+            /* Start the main transaction's read snapshot now, before
+               any read connection takes its own snapshot. Otherwise
+               the main connection would only get a snapshot at its
+               first write, which could then succeed even though
+               another process has committed changes that the read
+               connections didn't see (e.g. replacing a row whose row
+               ID we're holding). With an earlier snapshot, such a
+               write fails with SQLITE_BUSY_SNAPSHOT, which disables
+               the cache for this session. */
+            state->db.exec("select 1 from Attributes limit 1");
             readDbPath = dbPath;
+        }
     }
 
     ~AttrDb()
