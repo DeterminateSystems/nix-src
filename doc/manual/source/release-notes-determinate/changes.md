@@ -283,33 +283,4 @@ This section lists the differences between upstream Nix 2.36 and Determinate Nix
 
 <!-- Determinate Nix version 3.26.0 -->
 
-* Don't name lambdas after dynamic attributes by @Lillecarl in [DeterminateSystems/nix-src#849](https://github.com/DeterminateSystems/nix-src/pull/849)
-
-* Sync with upstream 2.36.1 by @edolstra in [DeterminateSystems/nix-src#816](https://github.com/DeterminateSystems/nix-src/pull/816)
-
-* VerbatimURL::lastPathSegment(): Fix dangling string_view by @edolstra in [DeterminateSystems/nix-src#856](https://github.com/DeterminateSystems/nix-src/pull/856)
-
-* fix: fix wasmtime build errors by @Diax170 in [DeterminateSystems/nix-src#859](https://github.com/DeterminateSystems/nix-src/pull/859)
-
-* Docs: Don't call ML-DSA-44 and ML-DSA-65 CNSA algorithms by @edolstra in [DeterminateSystems/nix-src#864](https://github.com/DeterminateSystems/nix-src/pull/864)
-
-* nix config show: Drop superfluous newline by @edolstra in [DeterminateSystems/nix-src#865](https://github.com/DeterminateSystems/nix-src/pull/865)
-
-* Tarball cache: Use upstream's merkle::TarAdapter by @edolstra in [DeterminateSystems/nix-src#862](https://github.com/DeterminateSystems/nix-src/pull/862)
-
-* SymbolTable: Skip the lookup for strings that are already symbols by @edolstra in [DeterminateSystems/nix-src#867](https://github.com/DeterminateSystems/nix-src/pull/867)
-
-* eval-benchmark.py: Build revisions from the local repo by @edolstra in [DeterminateSystems/nix-src#868](https://github.com/DeterminateSystems/nix-src/pull/868)
-
-* eval-benchmark.py: Don't use the eval cache in the firefox test by @edolstra in [DeterminateSystems/nix-src#869](https://github.com/DeterminateSystems/nix-src/pull/869)
-
-* Fix debugger crash on a `with` of a non-attrset value by @edolstra in [DeterminateSystems/nix-src#870](https://github.com/DeterminateSystems/nix-src/pull/870)
-
-* nix search: Use flake schemas by @edolstra in [DeterminateSystems/nix-src#872](https://github.com/DeterminateSystems/nix-src/pull/872)
-
-* Eval cache: Reduce lookup contention by @edolstra in [DeterminateSystems/nix-src#873](https://github.com/DeterminateSystems/nix-src/pull/873)
-
-* Don't sort derivation attributes; walk attrsets in reverse in the parallel walker by @edolstra in [DeterminateSystems/nix-src#871](https://github.com/DeterminateSystems/nix-src/pull/871)
-
-
-* @Diax170 made their first contribution in [DeterminateSystems/nix-src#859](https://github.com/DeterminateSystems/nix-src/pull/859)
+* `nix search` uses flake schemas to determine what to list, so flakes with custom schemas can make anything searchable. It only supports flakes, not `--file` or `--expr`. [DeterminateSystems/nix-src#872](https://github.com/DeterminateSystems/nix-src/pull/872)
