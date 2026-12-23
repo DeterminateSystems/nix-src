@@ -1595,7 +1595,11 @@ static void derivationStrictInternal(
     StringSet outputs;
     outputs.insert("out");
 
-    for (auto & i : attrs->lexicographicOrder(state.symbols)) {
+    /* Note: the background walk started by
+       `prim_derivationStrictGeneric()` goes through the attributes in
+       reverse order, so that it doesn't contend with this loop. */
+    for (auto & a : *attrs) {
+        auto i = &a;
         if (i->name == state.s.ignoreNulls)
             continue;
         auto key = state.symbols[i->name];

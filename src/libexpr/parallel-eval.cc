@@ -1146,8 +1146,26 @@ void EvalState::forceValueDeepParallel(Value & vRoot, PosIdx pos, bool spawnThun
                     });
 
             } else {
-                for (auto & a : *v.attrs())
-                    recurse(state, *a.value, a.pos, false, depth + 1);
+                /* Walk the attributes in reverse order. Consumers
+                   such as `derivationStrict` force them in forward
+                   order, so a walk in the same direction would
+                   mostly be blocked on the very thunk that the
+                   consumer is forcing, rather than getting ahead of
+                   it. (This makes parallel eval of Firefox 15%
+                   faster.) */
+                auto & attrs = *v.attrs();
+                if (!attrs.isLayered())
+                    for (auto i = attrs.size(); i-- > 0;)
+                        recurse(state, *attrs[i].value, attrs[i].pos, false, depth + 1);
+                else {
+                    /* Layered bindings can only be iterated forwards. */
+                    std::vector<const Attr *> as;
+                    as.reserve(attrs.size());
+                    for (auto & a : attrs)
+                        as.push_back(&a);
+                    for (auto a : std::views::reverse(as))
+                        recurse(state, *a->value, a->pos, false, depth + 1);
+                }
             }
 
             break;
