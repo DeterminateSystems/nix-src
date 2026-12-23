@@ -1,6 +1,6 @@
 # Changes between Nix and Determinate Nix
 
-This section lists the differences between upstream Nix 2.35 and Determinate Nix 3.25.0.<!-- differences -->
+This section lists the differences between upstream Nix 2.36 and Determinate Nix 3.26.0.<!-- differences -->
 
 * In Determinate Nix, flakes are stable. You no longer need to enable the `flakes` experimental feature.
 
@@ -280,3 +280,7 @@ This section lists the differences between upstream Nix 2.35 and Determinate Nix
 <!-- Determinate Nix version 3.24.5 -->
 
 <!-- Determinate Nix version 3.25.0 -->
+
+<!-- Determinate Nix version 3.26.0 -->
+
+* `nix search` uses flake schemas to determine what to list, so flakes with custom schemas can make anything searchable. It only supports flakes, not `--file` or `--expr`. [DeterminateSystems/nix-src#872](https://github.com/DeterminateSystems/nix-src/pull/872)
