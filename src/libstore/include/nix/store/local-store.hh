@@ -6,12 +6,16 @@
 #include "nix/store/pathlocks.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/indirect-root-store.hh"
+#include "nix/store/active-builds.hh"
 #include "nix/util/sync.hh"
+#include "nix/util/os-filename.hh"
 
+#include <atomic>
 #include <chrono>
 #include <future>
+#include <list>
 #include <string>
-#include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/concurrent_flat_set_fwd.hpp>
 
 namespace nix {
 
@@ -27,8 +31,8 @@ const int nixSchemaVersion = 10;
 
 struct OptimiseStats
 {
-    unsigned long filesLinked = 0;
-    uint64_t bytesFreed = 0;
+    std::atomic<unsigned long> filesLinked = 0;
+    std::atomic<uint64_t> bytesFreed = 0;
 };
 
 struct LocalSettings;
@@ -179,7 +183,10 @@ public:
 
 MakeError(PathInUse, Error);
 
-class LocalStore : public virtual IndirectRootStore, public virtual GcStore
+class LocalStore : public virtual IndirectRootStore,
+                   public virtual GcStore,
+                   public virtual TrackActiveBuildsStore,
+                   public virtual QueryActiveBuildsStore
 {
     void anchor() override;
 
@@ -244,7 +251,6 @@ public:
     const std::filesystem::path reservedPath;
     const std::filesystem::path schemaPath;
     const std::filesystem::path tempRootsDir;
-    const std::filesystem::path fnTempRoots;
 
 private:
 
@@ -295,6 +301,9 @@ public:
 
     void addToStore(const ValidPathInfo & info, Source & source, RepairFlag repair, CheckSigsFlag checkSigs) override;
 
+    void
+    addMultipleToStore(PathsSource && pathsToCopy, Activity & act, RepairFlag repair, CheckSigsFlag checkSigs) override;
+
     StorePath addToStoreFromDump(
         Source & dump,
         std::string_view name,
@@ -302,18 +311,69 @@ public:
         ContentAddressMethod hashMethod,
         HashAlgorithm hashAlgo,
         const StorePathSet & references,
-        RepairFlag repair) override;
+        RepairFlag repair,
+        std::shared_ptr<const Provenance> provenance) override;
 
-    void addTempRoot(const StorePath & path) override;
+    // Designed to be used from RestrictedStore,
+    // allows filtering the references while scanning.
+    // Not an entirely separate function in order to reduce duplication
+    StorePath addToStoreFromDump(
+        Source & dump,
+        std::string_view name,
+        FileSerialisationMethod dumpMethod,
+        ContentAddressMethod hashMethod,
+        HashAlgorithm hashAlgo,
+        const StorePathSet & references,
+        RepairFlag repair,
+        bool filterReferences,
+        std::shared_ptr<const Provenance> provenance);
+
+    void addTempRoots(const StorePathSet & paths, bool skipIfSlow) override;
 
 private:
 
+    /**
+     * Restore the contents of `info` from `source` (a NAR) into the
+     * store, verifying the NAR hash/size and (if applicable) the
+     * content address, then canonicalise, optimise and optionally fsync
+     * the path.
+     *
+     * This does *not* acquire a lock on the path or register it as
+     * valid: the caller must already hold the path lock and is
+     * responsible for registering the path afterwards. Shared by
+     * `addToStore()` and `addMultipleToStore()`.
+     */
+    void doAddToStore(const ValidPathInfo & info, Source & source, RepairFlag repair);
+
+    /**
+     * The path of the marker file (`<realPath>.unpacked`) used to record
+     * that the NAR for the store path at `realPath` has been unpacked
+     * completely and successfully. See `addMultipleToStore()`.
+     */
+    static std::filesystem::path unpackedMarkerFor(const std::filesystem::path & realPath)
+    {
+        auto marker = realPath;
+        marker += ".unpacked";
+        return marker;
+    }
+
     void createTempRootsFile();
+
+    struct TempRootsFile
+    {
+        /**
+         * The path of the file, i.e. `<tempRootsDir>/<n>` (see
+         * createTempRootsFile()).
+         */
+        std::filesystem::path path;
+
+        AutoCloseFD fd;
+    };
 
     /**
      * The file to which we write our temporary roots.
      */
-    Sync<AutoCloseFD> _fdTempRoots;
+    Sync<TempRootsFile> _tempRootsFile;
 
     /**
      * The global GC lock.
@@ -337,7 +397,16 @@ public:
 
 private:
 
-    void findTempRoots(Roots & roots, bool censor);
+    /**
+     * Read the temporary roots files of all processes.
+     *
+     * @param deleteStale Whether to delete the temporary roots files
+     * of processes that have exited. This must only be done while
+     * holding the global GC lock, since otherwise concurrent
+     * deleters could race with each other and with
+     * createTempRootsFile().
+     */
+    void findTempRoots(Roots & roots, bool censor, bool deleteStale = false);
 
     AutoCloseFD openGCLock();
 
@@ -346,6 +415,8 @@ public:
     Roots findRoots(bool censor) override;
 
     void collectGarbage(const GCOptions & options, GCResults & results) override;
+
+    void deleteBuildTraces(const std::set<DrvOutput> & keys) override;
 
     /**
      * Called by `collectGarbage` to trace in reverse.
@@ -366,6 +437,11 @@ public:
      *
      * @param isKnownPath true if this is a known store path, false if it's
      *        garbage/unknown content found in the store directory
+     *
+     * @param[out] bytesFreed An estimation of how many bytes of disk space have been reclaimed.
+     *             It should be considered to be only a rough estimate.
+     *             Initialised to zero by this function so that the caller may not need to initialise
+     *             it.
      */
     virtual void deleteStorePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool isKnownPath);
 
@@ -441,7 +517,7 @@ public:
      * Register the store path 'output' as the output named 'outputName' of
      * derivation 'deriver'.
      */
-    void registerDrvOutput(const Realisation & info) override;
+    void registerDrvOutputUnchecked(const Realisation & info) override;
     void registerDrvOutput(const Realisation & info, CheckSigsFlag checkSigs) override;
     void cacheDrvOutputMapping(
         State & state, const uint64_t deriver, const std::string & outputName, const StorePath & output);
@@ -473,12 +549,7 @@ private:
 
     void openDB(State & state, bool create);
 
-    /**
-     * Perform or check if a database schema upgrade is needed.
-     * @param dryRun only check if an upgrade is needed.
-     * @return true if an upgrade is needed or was performed, false otherwise.
-     */
-    bool upgradeDBSchema(State & state, bool dryRun);
+    void upgradeDBSchema(State & state, bool isNew);
 
     void makeStoreWritable();
 
@@ -505,10 +576,10 @@ private:
 
     std::pair<std::filesystem::path, AutoCloseFD> createTempDirInStore();
 
-    typedef boost::unordered_flat_set<ino_t> InodeHash;
+    typedef boost::concurrent_flat_set<ino_t> InodeHash;
 
     InodeHash loadInodeHash();
-    Strings readDirectoryIgnoringInodes(const std::filesystem::path & path, const InodeHash & inodeHash);
+    std::list<OsFilename> readDirectoryIgnoringInodes(const std::filesystem::path & path, const InodeHash & inodeHash);
     void optimisePath_(
         Activity * act,
         OptimiseStats & stats,
@@ -522,10 +593,28 @@ private:
 
     void addBuildLog(const StorePath & drvPath, std::string_view log) override;
 
-    friend struct PathSubstitutionGoal;
+    friend class PathSubstitutionGoal;
     friend struct DerivationGoal;
     /* Only used for createTempDirInStore. */
     friend class DerivationBuilderImpl;
+
+private:
+
+    std::filesystem::path activeBuildsDir;
+
+    struct ActiveBuildFile
+    {
+        AutoCloseFD fd;
+        AutoDelete del;
+    };
+
+    Sync<std::unordered_map<uint64_t, ActiveBuildFile>> activeBuilds;
+
+    std::vector<ActiveBuildInfo> queryActiveBuilds() override;
+
+    BuildHandle buildStarted(const ActiveBuild & build) override;
+
+    void buildFinished(const BuildHandle & handle) override;
 };
 
 } // namespace nix

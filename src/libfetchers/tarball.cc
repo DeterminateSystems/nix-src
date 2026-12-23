@@ -8,7 +8,12 @@
 #include "nix/util/types.hh"
 #include "nix/store/store-api.hh"
 #include "nix/fetchers/git-utils.hh"
+#include "nix/fetchers/merkle-tar-adapter.hh"
+#include "nix/fetchers/tarball-cache.hh"
 #include "nix/fetchers/fetch-settings.hh"
+#include "nix/fetchers/provenance.hh"
+
+#include <nlohmann/json.hpp>
 
 namespace nix::fetchers {
 
@@ -83,6 +88,8 @@ DownloadFileResult downloadFile(
             },
             hashString(HashAlgorithm::SHA256, sink.s));
         info.narSize = sink.s.size();
+        if (experimentalFeatureSettings.isEnabled(Xp::Provenance))
+            info.provenance = std::make_shared<FetchurlProvenance>(request.uri.to_string());
         auto source = StringSource{sink.s};
         store.addToStore(info, source, NoRepair, NoCheckSigs);
         storePath = std::move(info.path);
@@ -104,8 +111,12 @@ DownloadFileResult downloadFile(
     };
 }
 
-static DownloadTarballResult downloadTarball_(
-    const Settings & settings, const std::string & urlS, const Headers & headers, const std::string & displayPrefix)
+static std::optional<DownloadTarballResult> downloadTarball_(
+    const Settings & settings,
+    const std::string & urlS,
+    const Headers & headers,
+    const std::string & displayPrefix,
+    bool fastOnly)
 {
     ParsedURL url = parseURL(urlS);
 
@@ -124,16 +135,20 @@ static DownloadTarballResult downloadTarball_(
             throw Error("tarball %s does not exist.", PathFmt(localPath));
         }
         if (is_directory(localPath)) {
-            if (exists(localPath / ".git")) {
+            if (auto repoURL = getLocalRepoURL(localPath)) {
                 throw Error(
-                    "tarball %s is a git repository, not a tarball. Please use `git+file` as the scheme.",
-                    PathFmt(localPath));
+                    "tarball %s is a repository, not a tarball. Please use `%s` as the scheme.",
+                    PathFmt(localPath),
+                    repoURL->scheme);
             }
             throw Error("tarball %s is a directory, not a file.", PathFmt(localPath));
         }
     }
 
-    Cache::Key cacheKey{"tarball", {{"url", urlS}}};
+    /* Use the canonical encoding of the URL as the cache key, since
+       the same URL can reach us in different encodings (e.g. `+`
+       vs. `%2B`). */
+    Cache::Key cacheKey{"tarball", {{"url", url.to_string()}}};
 
     auto cached = settings.getCache()->lookupExpired(cacheKey);
 
@@ -143,17 +158,20 @@ static DownloadTarballResult downloadTarball_(
             .treeHash = treeHash,
             .lastModified = (time_t) getIntAttr(infoAttrs, "lastModified"),
             .immutableUrl = maybeGetStrAttr(infoAttrs, "immutableUrl"),
-            .accessor = settings.getTarballCache()->getAccessor(treeHash, {}, displayPrefix),
+            .accessor = settings.getTarballCache()->getAccessor(treeHash, displayPrefix),
         };
     };
 
-    if (cached && !settings.getTarballCache()->hasObject(getRevAttr(cached->value, "treeHash")))
+    if (cached && !settings.getTarballCache()->hasTree(getRevAttr(cached->value, "treeHash")))
         cached.reset();
 
     if (cached && !cached->expired)
         /* We previously downloaded this tarball and it's younger than
            `tarballTtl`, so no need to check the server. */
         return attrsToResult(cached->value);
+
+    if (fastOnly)
+        return std::nullopt;
 
     auto _res = std::make_shared<Sync<FileTransferResult>>();
 
@@ -165,7 +183,8 @@ static DownloadTarballResult downloadTarball_(
 
     // TODO: fall back to cached value if download fails.
 
-    auto act = std::make_unique<Activity>(*logger, lvlInfo, actUnknown, fmt("unpacking '%s' into the Git cache", url));
+    auto act =
+        std::make_unique<Activity>(*logger, lvlInfo, actUnknown, fmt("unpacking '%s' into the tarball cache", url));
 
     AutoDelete cleanupTemp;
 
@@ -188,7 +207,8 @@ static DownloadTarballResult downloadTarball_(
     })
                                                                                     : TarArchive{*source};
     auto tarballCache = settings.getTarballCache();
-    auto parseSink = tarballCache->getFileSystemObjectSink();
+    auto writerPool = tarballCache->getFileSinkBuilder();
+    auto parseSink = merkle::makeTarSink(*writerPool);
     auto lastModified = unpackTarfileToSink(archive, *parseSink);
     auto tree = parseSink->flush();
 
@@ -204,15 +224,22 @@ static DownloadTarballResult downloadTarball_(
         infoAttrs = cached->value;
     } else {
         infoAttrs.insert_or_assign("etag", res->etag);
-        infoAttrs.insert_or_assign("treeHash", tarballCache->dereferenceSingletonDirectory(tree).gitRev());
+        infoAttrs.insert_or_assign("treeHash", tarballCache->dereferenceSingletonDirectory(tree.hash).gitRev());
         infoAttrs.insert_or_assign("lastModified", uint64_t(lastModified));
         if (res->immutableUrl)
             infoAttrs.insert_or_assign("immutableUrl", *res->immutableUrl);
     }
 
-    /* Insert a cache entry for every URL in the redirect chain. */
+    /* Insert a cache entry for every URL in the redirect chain. Curl
+       returns redirect targets verbatim, so canonicalise them. */
     for (auto & url : res->urls) {
-        cacheKey.second.insert_or_assign("url", url);
+        std::string canonicalUrl;
+        try {
+            canonicalUrl = parseURL(url).to_string();
+        } catch (BadURL &) {
+            canonicalUrl = url;
+        }
+        cacheKey.second.insert_or_assign("url", canonicalUrl);
         settings.getCache()->upsert(cacheKey, infoAttrs);
     }
 
@@ -230,7 +257,7 @@ ref<SourceAccessor> downloadTarball(Store & store, const Settings & settings, co
     attrs.insert_or_assign("type", "tarball");
     attrs.insert_or_assign("url", url);
 
-    auto input = Input::fromAttrs(settings, std::move(attrs));
+    auto input = Input::fromAttrs(std::move(attrs));
 
     return input.getAccessor(settings, store).first;
 }
@@ -254,8 +281,7 @@ struct CurlInputScheme : InputScheme
 
     static const StringSet specialParams;
 
-    std::optional<Input>
-    inputFromURL(const Settings & settings, const ParsedURL & _url, bool requireTree) const override
+    std::optional<Input> inputFromURL(const ParsedURL & _url, bool requireTree) const override
     {
         if (!isValidURL(_url, requireTree))
             return std::nullopt;
@@ -373,7 +399,7 @@ struct CurlInputScheme : InputScheme
         return allowedAttrsImpl();
     }
 
-    std::optional<Input> inputFromAttrs(const Settings & settings, const Attrs & attrs) const override
+    std::optional<Input> inputFromAttrs(const Attrs & attrs) const override
     {
         Input input{};
         input.attrs = attrs;
@@ -382,7 +408,7 @@ struct CurlInputScheme : InputScheme
         return input;
     }
 
-    ParsedURL toURL(const Input & input) const override
+    ParsedURL toURL(const Input & input, bool abbreviate) const override
     {
         auto url = parseURL(getStrAttr(input.attrs, "url"));
         // NAR hashes are preferred over file hashes since tar/zip
@@ -437,7 +463,7 @@ struct FileInputScheme : CurlInputScheme
 
         auto accessor = ref{store.getFSAccessor(file.storePath)};
 
-        accessor->setPathDisplay("«" + input.to_string() + "»");
+        accessor->setPathDisplay("«" + input.to_string(true) + "»");
 
         return {accessor, input};
     }
@@ -487,15 +513,19 @@ struct TarballInputScheme : CurlInputScheme
                                                : (requireTree || hasTarballExtension(url)));
     }
 
-    std::pair<ref<SourceAccessor>, Input>
-    getAccessor(const Settings & settings, Store & store, const Input & _input) const override
+    std::optional<std::pair<ref<SourceAccessor>, Input>>
+    getAccessor(const Settings & settings, Store & store, const Input & _input, bool fastOnly) const override
     {
         auto input(_input);
 
-        auto result = downloadTarball_(settings, getStrAttr(input.attrs, "url"), {}, "«" + input.to_string() + "»");
+        auto res =
+            downloadTarball_(settings, getStrAttr(input.attrs, "url"), {}, "«" + input.to_string(true) + "»", fastOnly);
+        if (!res)
+            return std::nullopt;
+        auto & result = *res;
 
         if (result.immutableUrl) {
-            auto immutableInput = Input::fromURL(settings, *result.immutableUrl);
+            auto immutableInput = Input::fromURL(*result.immutableUrl);
             // FIXME: would be nice to support arbitrary flakerefs
             // here, e.g. git flakes.
             if (immutableInput.getType() != "tarball")
@@ -510,15 +540,15 @@ struct TarballInputScheme : CurlInputScheme
             "narHash",
             settings.getTarballCache()->treeHashToNarHash(settings, result.treeHash).to_string(HashFormat::SRI, true));
 
-        return {result.accessor, input};
+        return {{result.accessor, input}};
     }
 
     std::optional<std::string> getFingerprint(Store & store, const Input & input) const override
     {
         if (auto narHash = input.getNarHash())
-            return narHash->to_string(HashFormat::SRI, true);
+            return "tarball:" + narHash->to_string(HashFormat::SRI, true);
         else if (auto rev = input.getRev())
-            return rev->gitRev();
+            return "tarball:" + rev->gitRev();
         else
             return std::nullopt;
     }

@@ -6,6 +6,8 @@
 #include "nix/util/signals.hh"
 #include "nix/util/terminal.hh"
 #include "nix/util/position.hh"
+#include "nix/util/sentry.hh"
+#include "nix/util/demangle.hh"
 
 #include <cinttypes>
 #include <iostream>
@@ -16,15 +18,16 @@ namespace nix {
 
 void BaseError::anchor() {}
 
+std::string BaseError::errorType() const
+{
+    return demangle(typeid(*this).name());
+}
+
 void Error::anchor() {}
 
 void UsageError::anchor() {}
 
 void UnimplementedError::anchor() {}
-
-void SystemError::anchor() {}
-
-void SysError::anchor() {}
 
 void BaseError::addTrace(std::shared_ptr<const Pos> && e, HintFmt hint, TracePrint print)
 {
@@ -58,8 +61,6 @@ bool BaseError::hasPos() const
 {
     return err.pos.get() && *err.pos.get();
 }
-
-std::optional<std::string> ErrorInfo::programName = std::nullopt;
 
 std::ostream & operator<<(std::ostream & os, const HintFmt & hf)
 {
@@ -109,7 +110,8 @@ void printCodeLines(std::ostream & out, const std::string & prefix, const Pos & 
 
             out << std::endl << fmt("%1%      |%2%" ANSI_RED "%3%" ANSI_NORMAL, prefix, spaces, arrows);
         }
-    }
+    } else
+        out << std::endl << fmt("%1% %|2$5d|| " ANSI_ITALIC "(empty file)" ANSI_NORMAL, prefix, (errPos.line));
 
     // next line of code.
     if (loc.nextLineOfCode.has_value()) {
@@ -154,9 +156,10 @@ static bool printPosMaybe(std::ostream & oss, std::string_view indent, const std
 {
     bool hasPos = pos && *pos;
     if (hasPos) {
-        oss << indent << ANSI_BLUE << "at " ANSI_WARNING << *pos << ANSI_NORMAL << ":";
+        auto loc = pos->getCodeLines();
+        oss << indent << ANSI_BLUE << "at " ANSI_WARNING << *pos << ANSI_NORMAL << (loc ? ":" : "");
 
-        if (auto loc = pos->getCodeLines()) {
+        if (loc) {
             printCodeLines(oss, "", *pos, *loc);
             oss << "\n";
         }
@@ -174,7 +177,7 @@ static void printTrace(std::ostream & output, const std::string_view & indent, s
         count++;
 }
 
-void printSkippedTracesMaybe(
+static void printSkippedTracesMaybe(
     std::ostream & output,
     const std::string_view & indent,
     size_t & count,
@@ -269,11 +272,7 @@ std::ostream & showErrorInfo(std::ostream & out, const ErrorInfo & einfo, bool s
         assert(false);
     }
 
-    // FIXME: show the program name as part of the trace?
-    if (einfo.programName && einfo.programName != ErrorInfo::programName)
-        prefix += fmt(" [%s]:" ANSI_NORMAL " ", einfo.programName.value_or(""));
-    else
-        prefix += ":" ANSI_NORMAL " ";
+    prefix += ":" ANSI_NORMAL " ";
 
     std::ostringstream oss;
 
@@ -430,7 +429,11 @@ std::ostream & showErrorInfo(std::ostream & out, const ErrorInfo & einfo, bool s
         oss << "Did you mean " << suggestions.trim() << "?" << std::endl;
     }
 
-    out << indent(prefix, std::string(filterANSIEscapes(prefix, true).size(), ' '), chomp(oss.str()));
+    if (einfo.noIndent) {
+        out << (prefix.ends_with(" ") ? prefix.substr(0, prefix.size() - 1) : prefix) << chomp(oss.str());
+    } else {
+        out << indent(prefix, std::string(filterANSIEscapes(prefix, true).size(), ' '), chomp(oss.str()));
+    }
 
     return out;
 }
@@ -445,17 +448,31 @@ static void writeErr(std::string_view buf)
 #ifdef _WIN32
         DWORD n;
         if (!WriteFile(fd, buf.data(), buf.size(), &n, NULL))
-            abort();
+            return;
 #else
         auto n = ::write(fd, buf.data(), buf.size());
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            abort();
+            return;
         }
 #endif
         buf = buf.substr(n);
     }
+}
+
+void rethrowExceptionCopy(std::exception_ptr ex)
+{
+    try {
+        std::rethrow_exception(ex);
+    } catch (BaseError & e) {
+        /* `throwClone` is the only way to copy a `BaseError` without
+           slicing it. Anything else propagates from here as it is. */
+        e.throwClone();
+    }
+    /* Not reached, since both of the above throw, but GCC cannot tell, and
+       warns that this `[[noreturn]]` function returns. */
+    unreachable();
 }
 
 void panic(std::string_view msg)
@@ -463,7 +480,17 @@ void panic(std::string_view msg)
     writeErr("\n\n" ANSI_RED "terminating due to unexpected unrecoverable internal error: " ANSI_NORMAL);
     writeErr(msg);
     writeErr("\n");
+    setSentryTag("panic_msg", std::string(msg).c_str());
     std::terminate();
+}
+
+void outOfMemory()
+{
+    /* Running out of memory is not a bug, so don't treat it as a
+       crash. Use `_exit()` since the process may not be in a state
+       where destructors and `atexit` handlers can run. */
+    writeErr("\n" ANSI_RED "error:" ANSI_NORMAL " ran out of memory\n");
+    _exit(outOfMemoryExitStatus);
 }
 
 void unreachable(std::source_location loc)
@@ -485,34 +512,37 @@ int handleExceptions(const std::string & programName, fun<void()> body)
 {
     ReceiveInterrupts receiveInterrupts; // FIXME: need better place for this
 
-    ErrorInfo::programName = baseNameOf(programName);
+    /* Note: this must happen after `printException()` below, so that
+       loggers that record the exception (like the OpenTelemetry
+       logger) can still do so. `flush()` must come after `stop()`,
+       which ends any open spans. */
+    Finally stopLogger([]() {
+        logger->stop();
+        logger->flush();
+    });
 
-    auto doLog = [&](BaseError & e) {
-        try {
-            logError(e.info());
-        } catch (...) {
-            printError(ANSI_RED "error:" ANSI_NORMAL " Exception while printing an exception.");
-        }
-    };
-
-    std::string error = ANSI_RED "error:" ANSI_NORMAL " ";
     try {
         body();
-    } catch (Exit & e) {
-        return e.status;
-    } catch (UsageError & e) {
-        doLog(e);
-        printError("Try '%1% --help' for more information.", programName);
-        return 1;
-    } catch (BaseError & e) {
-        doLog(e);
-        return e.info().status;
-    } catch (std::bad_alloc & e) {
-        printError(error + "out of memory");
-        return 1;
-    } catch (std::exception & e) {
-        printError(error + e.what());
-        return 1;
+    } catch (...) {
+        auto ex = std::current_exception();
+
+        /* Report the exception to the logger, which prints it and, in
+           the case of the OpenTelemetry logger, records it on the
+           root span. */
+        logger->printException(ex, programName);
+
+        /* Determine the exit status. */
+        try {
+            std::rethrow_exception(ex);
+        } catch (Exit & e) {
+            return e.status;
+        } catch (UsageError & e) {
+            return 1;
+        } catch (BaseError & e) {
+            return e.info().status;
+        } catch (...) {
+            return 1;
+        }
     }
 
     return 0;

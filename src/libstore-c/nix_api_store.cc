@@ -8,6 +8,7 @@
 
 #include "nix/store/path.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/build.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/store-reference.hh"
 #include "nix/store/build-result.hh"
@@ -178,7 +179,7 @@ nix_err nix_store_realise(
             .drvPath = nix::makeConstantStorePathRef(path->path), .outputs = nix::OutputsSpec::All{}}};
 
         const auto nixStore = store->ptr;
-        auto results = nixStore->buildPathsWithResults(paths, nix::bmNormal, nixStore);
+        auto results = nixStore->getBuilder(nixStore)->buildPathsWithResults(paths, nix::bmNormal);
 
         assert(results.size() == 1);
 
@@ -227,12 +228,6 @@ StorePath * nix_store_path_clone(const StorePath * p)
 
 } // extern "C"
 
-template<size_t S>
-static auto to_cpp_array(const uint8_t (&r)[S])
-{
-    return reinterpret_cast<const std::array<std::byte, S> &>(r);
-}
-
 extern "C" {
 
 nix_err
@@ -257,7 +252,7 @@ StorePath * nix_store_create_from_parts(
         context->last_err_code = NIX_OK;
     try {
         // Encode the 20 raw bytes to Nix32 (base32) format
-        auto hashStr = nix::BaseNix32::encode(std::span<const std::byte>{to_cpp_array(hash->bytes)});
+        auto hashStr = nix::BaseNix32::encode(std::as_bytes(std::span(hash->bytes)));
 
         // Construct the store path basename: <hash>-<name>
         std::string baseName;
@@ -284,9 +279,32 @@ nix_derivation * nix_derivation_from_json(nix_c_context * context, Store * store
     if (context)
         context->last_err_code = NIX_OK;
     try {
-        return new nix_derivation{nix::Derivation::parseJsonAndValidate(*store->ptr, nlohmann::json::parse(json))};
+        return new nix_derivation{nix::derivation::parseJsonAndValidate(*store->ptr, nlohmann::json::parse(json))};
     }
     NIXC_CATCH_ERRS_NULL
+}
+
+nix_err nix_derivation_make_outputs(
+    nix_c_context * context,
+    Store * store,
+    const char * json,
+    void (*callback)(void * userdata, const char * output_name, const char * path),
+    void * userdata)
+{
+    if (context)
+        context->last_err_code = NIX_OK;
+    try {
+        auto drv = nix::derivation::parseJsonAndValidate(*store->ptr, nlohmann::json::parse(json));
+
+        for (auto & output : drv.outputs) {
+            auto outPath = output.second.path(*store->ptr, drv.name, output.first);
+
+            if (callback && outPath) {
+                callback(userdata, output.first.c_str(), store->ptr->printStorePath(*outPath).c_str());
+            }
+        }
+    }
+    NIXC_CATCH_ERRS
 }
 
 nix_err nix_derivation_to_json(
@@ -308,7 +326,7 @@ StorePath * nix_add_derivation(nix_c_context * context, Store * store, nix_deriv
     if (context)
         context->last_err_code = NIX_OK;
     try {
-        /* Quite dubious that users would want this to silently suceed
+        /* Quite dubious that users would want this to silently succeed
            without actually writing the derivation if this setting is
            set, but it was that way already, so we are doing this for
            back-compat for now. */
@@ -340,6 +358,96 @@ nix_derivation * nix_store_drv_from_store_path(nix_c_context * context, Store * 
         return new nix_derivation{store->ptr->derivationFromPath(path->path)};
     }
     NIXC_CATCH_ERRS_NULL
+}
+
+nix_err nix_store_drv_from_path(
+    nix_c_context * context,
+    Store * store,
+    const StorePath * path,
+    void (*callback)(void * userdata, const nix_derivation * drv),
+    void * userdata)
+{
+    if (context)
+        context->last_err_code = NIX_OK;
+    try {
+        nix::Derivation drv = store->ptr->derivationFromPath(path->path);
+        if (callback) {
+            const nix_derivation tmp{drv, store};
+            callback(userdata, &tmp);
+        }
+    }
+    NIXC_CATCH_ERRS
+}
+
+nix_err nix_store_query_path_info(
+    nix_c_context * context,
+    Store * store,
+    const StorePath * store_path,
+    void * userdata,
+    nix_get_string_callback callback)
+{
+    if (context)
+        context->last_err_code = NIX_OK;
+    try {
+        auto info = store->ptr->queryPathInfo(store_path->path);
+        if (callback) {
+            auto result = info->toJSON(&store->ptr->config, true, nix::PathInfoJsonFormat::V1).dump();
+            callback(result.data(), result.size(), userdata);
+        }
+    }
+    NIXC_CATCH_ERRS
+}
+
+nix_err nix_store_build_paths(
+    nix_c_context * context,
+    Store * store,
+    const StorePath ** store_paths,
+    unsigned int num_store_paths,
+    void (*callback)(void * userdata, const char * path, const char * result),
+    void * userdata)
+{
+    if (context)
+        context->last_err_code = NIX_OK;
+    try {
+        std::vector<nix::DerivedPath> derived_paths;
+        for (size_t i = 0; i < num_store_paths; i++) {
+            const StorePath * store_path = store_paths[i];
+            derived_paths.push_back(nix::SingleDerivedPath::Opaque{store_path->path});
+        }
+
+        auto results = store->ptr->getBuilder()->buildPathsWithResults(derived_paths);
+        for (auto & result : results) {
+            if (callback)
+                callback(
+                    userdata, result.path.to_string(store->ptr->config).c_str(), nlohmann::json(result).dump().c_str());
+        }
+    }
+    NIXC_CATCH_ERRS
+}
+
+nix_err nix_derivation_get_outputs_and_optpaths(
+    nix_c_context * context,
+    const nix_derivation * drv,
+    const Store * store,
+    void (*callback)(void * userdata, const char * name, const StorePath * path),
+    void * userdata)
+{
+    if (context)
+        context->last_err_code = NIX_OK;
+    try {
+        auto value = outputsAndOptPaths(drv->drv, store->ptr->config);
+        if (callback) {
+            for (const auto & [name, result] : value) {
+                if (auto store_path = result.second) {
+                    const StorePath tmp_path{*store_path};
+                    callback(userdata, name.c_str(), &tmp_path);
+                } else {
+                    callback(userdata, name.c_str(), nullptr);
+                }
+            }
+        }
+    }
+    NIXC_CATCH_ERRS
 }
 
 StorePath * nix_store_query_path_from_hash_part(nix_c_context * context, Store * store, const char * hash)

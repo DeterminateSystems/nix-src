@@ -1,8 +1,8 @@
 #pragma once
 ///@file
 
-#include "nix/cmd/common-eval-args.hh"
 #include "nix/cmd/installable-value.hh"
+#include "nix/util/args.hh"
 
 namespace nix {
 
@@ -36,11 +36,14 @@ struct ExtraPathInfoFlake : ExtraPathInfoValue
 struct InstallableFlake : InstallableValue
 {
     FlakeRef flakeRef;
-    Strings attrPaths;
-    Strings prefixes;
+    std::string fragment;
+    AttrPath parsedFragment;
+    StringSet roles;
     ExtendedOutputsSpec extendedOutputsSpec;
     const flake::LockFlags & lockFlags;
     mutable std::shared_ptr<flake::LockedFlake> _lockedFlake;
+    bool useEvalCache = true;
+    std::optional<FlakeRef> defaultFlakeSchemas;
 
     InstallableFlake(
         SourceExprCommand * cmd,
@@ -48,30 +51,41 @@ struct InstallableFlake : InstallableValue
         FlakeRef && flakeRef,
         std::string_view fragment,
         ExtendedOutputsSpec extendedOutputsSpec,
-        Strings attrPaths,
-        Strings prefixes,
-        const flake::LockFlags & lockFlags);
+        StringSet roles,
+        const flake::LockFlags & lockFlags,
+        std::optional<FlakeRef> defaultFlakeSchemas);
 
     std::string what() const override
     {
-        return flakeRef.to_string() + "#" + *attrPaths.begin();
+        return flakeRef.to_string() + "#" + fragment;
     }
-
-    std::vector<std::string> getActualAttrPaths();
 
     DerivedPathsWithInfo toDerivedPaths() override;
 
-    std::pair<Value *, PosIdx> toValue(EvalState & state) override;
+    std::pair<Value *, PosIdx> toValue(EvalState & state, AutoCall autoCall) override;
 
     /**
      * Get a cursor to every attrpath in getActualAttrPaths() that
      * exists. However if none exists, throw an exception.
      */
-    std::vector<ref<eval_cache::AttrCursor>> getCursors(EvalState & state) override;
+    std::vector<ref<eval_cache::AttrCursor>>
+    getCursors(EvalState & state, AutoCall autoCall, bool useDefaultAttrPath) override;
+
+    void getCompletions(const std::string & flakeRefS, AddCompletions & completions);
 
     ref<flake::LockedFlake> getLockedFlake() const;
 
     FlakeRef nixpkgsFlakeRef() const;
+
+    std::shared_ptr<const Provenance> makeProvenance(std::string_view attrPath) const;
+
+    ref<eval_cache::EvalCache> openEvalCache() const;
+
+private:
+
+    mutable std::shared_ptr<eval_cache::EvalCache> _evalCache;
+
+    std::vector<AttrPath> getAttrPaths(bool useDefaultAttrPath, ref<eval_cache::AttrCursor> inventory);
 };
 
 /**
@@ -84,7 +98,7 @@ struct InstallableFlake : InstallableValue
  */
 static inline FlakeRef defaultNixpkgsFlakeRef()
 {
-    return FlakeRef::fromAttrs(fetchSettings, {{"type", "indirect"}, {"id", "nixpkgs"}});
+    return FlakeRef::fromAttrs({{"type", "indirect"}, {"id", "nixpkgs"}});
 }
 
 } // namespace nix

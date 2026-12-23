@@ -53,7 +53,7 @@ resolveString(Store & store, const std::string & toResolve, const std::vector<Bu
 
 UnresolvedApp InstallableValue::toApp(EvalState & state)
 {
-    auto cursor = getCursor(state);
+    auto cursor = getCursor(state, AutoCall::Yes);
     auto attrPath = cursor->getAttrPath();
 
     auto type = cursor->getAttr("type")->getString();
@@ -74,6 +74,7 @@ UnresolvedApp InstallableValue::toApp(EvalState & state)
                 std::visit(
                     overloaded{
                         [&](const NixStringContextElem::DrvDeep & d) -> DerivedPath {
+                            state.waitForPath(d.drvPath);
                             /* We want all outputs of the drv */
                             return DerivedPath::Built{
                                 .drvPath = makeConstantStorePathRef(d.drvPath),
@@ -81,6 +82,7 @@ UnresolvedApp InstallableValue::toApp(EvalState & state)
                             };
                         },
                         [&](const NixStringContextElem::Built & b) -> DerivedPath {
+                            state.waitForPath(*b.drvPath);
                             return DerivedPath::Built{
                                 .drvPath = b.drvPath,
                                 .outputs = OutputsSpec::Names{b.output},
@@ -88,18 +90,19 @@ UnresolvedApp InstallableValue::toApp(EvalState & state)
                         },
                         [&](const NixStringContextElem::Opaque & o) -> DerivedPath {
                             return DerivedPath::Opaque{
-                                .path = o.path,
+                                .path = state.devirtualize(o.path),
                             };
+                        },
+                        [&](const NixStringContextElem::Path & p) -> DerivedPath {
+                            throw Error("'program' attribute of an 'app' output cannot have no context");
                         },
                     },
                     c.raw));
         }
 
-        state.ensureLazyPathsCopied(context);
-
         return UnresolvedApp{App{
             .context = std::move(context2),
-            .program = program,
+            .program = state.devirtualize(program, context),
         }};
     }
 

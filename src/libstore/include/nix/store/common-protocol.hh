@@ -35,6 +35,7 @@ struct CommonProto
     struct ReadConn
     {
         Source & from;
+        bool shortStorePaths = false;
     };
 
     /**
@@ -44,6 +45,7 @@ struct CommonProto
     struct WriteConn
     {
         Sink & to;
+        bool shortStorePaths = false;
     };
 
     template<typename T>
@@ -118,6 +120,8 @@ using BuildResultStatus = std::variant<BuildResultSuccessStatus, BuildResultFail
 
 template<>
 DECLARE_COMMON_SERIALISER(BuildResultStatus);
+template<>
+DECLARE_COMMON_SERIALISER(Verbosity);
 
 #undef COMMA_
 

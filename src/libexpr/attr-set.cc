@@ -5,7 +5,7 @@
 
 namespace nix {
 
-Bindings Bindings::emptyBindings;
+const constinit Bindings Bindings::emptyBindings;
 
 /* Allocate a new array of attributes for an attribute set with a specific
    capacity. The space is implicitly reserved after the Bindings
@@ -13,12 +13,13 @@ Bindings Bindings::emptyBindings;
 Bindings * EvalMemory::allocBindings(size_t capacity)
 {
     if (capacity == 0)
-        return &Bindings::emptyBindings;
+        /* Swear that we are not going to modify this. */
+        return const_cast<Bindings *>(&Bindings::emptyBindings);
     if (capacity > std::numeric_limits<Bindings::size_type>::max())
         throw Error("attribute set of size %d is too big", capacity);
     stats.nrAttrsets++;
     stats.nrAttrsInAttrsets += capacity;
-    return new (allocBytes(sizeof(Bindings) + sizeof(Attr) * capacity)) Bindings();
+    return new (allocBytes<Attr, sizeof(Bindings)>(capacity)) Bindings();
 }
 
 Value & BindingsBuilder::alloc(Symbol name, PosIdx pos)
@@ -38,10 +39,14 @@ void Bindings::sort()
     std::sort(attrs, attrs + numAttrs);
 }
 
-Value & Value::mkAttrs(BindingsBuilder & bindings)
+Value::Value(BindingsBuilder & bindings)
+    : Value(bindings.finish())
+{
+}
+
+void Value::mkAttrs(BindingsBuilder & bindings)
 {
     mkAttrs(bindings.finish());
-    return *this;
 }
 
 } // namespace nix

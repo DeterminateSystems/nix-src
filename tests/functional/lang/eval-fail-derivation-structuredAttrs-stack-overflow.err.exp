@@ -6,15 +6,21 @@ error:
              |       ^
            51|       drvPath = strict.drvPath;
 
+       … while selecting an attribute
+         at «nix-internal»/derivation-internal.nix:50:17:
+           49|     value = commonAttrs // {
+           50|       outPath = strict.${outputName};
+             |                 ^
+           51|       drvPath = strict.drvPath;
+
        … while calling the 'derivationStrict' builtin
          at «nix-internal»/derivation-internal.nix:37:12:
            36|
-           37|   strict = derivationStrict drvAttrs;
+           37|   strict = drvFunc drvAttrs;
              |            ^
            38|
 
        … while evaluating derivation 'test'
-         whose name attribute is located at /pwd/lang/eval-fail-derivation-structuredAttrs-stack-overflow.nix:5:3
 
        … while evaluating attribute 'nested' of derivation 'test'
          at /pwd/lang/eval-fail-derivation-structuredAttrs-stack-overflow.nix:9:3:
@@ -30,7 +36,7 @@ error:
              |                                                                       ^
            13|     in
 
-       (9995 duplicate frames omitted)
+       (9994 duplicate frames omitted)
 
        … while evaluating attribute 'head'
          at /pwd/lang/eval-fail-derivation-structuredAttrs-stack-overflow.nix:12:66:

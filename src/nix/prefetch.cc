@@ -13,6 +13,9 @@
 #include "nix/util/environment-variables.hh"
 #include "nix/util/url.hh"
 #include "nix/store/path.hh"
+#include "nix/util/override-provenance-source-accessor.hh"
+#include "nix/fetchers/provenance.hh"
+#include "nix/util/system-error.hh"
 
 #include "man-pages.hh"
 
@@ -110,9 +113,9 @@ std::tuple<StorePath, Hash> prefetchFile(
             if (executable)
                 mode = 0700;
 
-            auto fd = openNewFileForWrite(tmpFile, mode, {.truncateExisting = false});
-            if (!fd)
-                throw SysError("creating temporary file %s", PathFmt(tmpFile));
+            auto fd = valueOr(
+                openNewFileForWrite(tmpFile, mode, {.truncateExisting = false}),
+                NIX_THROW_NATIVE_SYS_ERROR_HANDLER("creating temporary file %s", PathFmt(tmpFile)));
 
             FdSink sink(fd.get());
 
@@ -143,7 +146,15 @@ std::tuple<StorePath, Hash> prefetchFile(
 
         Activity act(*logger, lvlChatty, actUnknown, fmt("adding '%s' to the store", url.to_string()));
 
-        auto info = store->addToStoreSlow(name, makeFSSourceAccessor(tmpFile), method, hashAlgo, {}, expectedHash);
+        auto info = store->addToStoreSlow(
+            name,
+            {make_ref<OverrideProvenanceSourceAccessor>(
+                makeFSSourceAccessor(tmpFile),
+                unpack ? nullptr : std::make_shared<FetchurlProvenance>(url.to_string()))},
+            method,
+            hashAlgo,
+            {},
+            expectedHash);
         storePath = info.path;
         assert(info.ca);
         hash = info.ca->hash;
@@ -205,7 +216,7 @@ static int main_nix_prefetch_url(int argc, char ** argv)
         auto store = openStore();
         auto state = std::make_shared<EvalState>(myArgs.lookupPath, store, fetchSettings, evalSettings);
 
-        Bindings & autoArgs = *myArgs.getAutoArgs(*state);
+        const Bindings & autoArgs = *myArgs.getAutoArgs(*state);
 
         /* If -A is given, get the URL from the specified Nix
            expression. */
@@ -254,8 +265,6 @@ static int main_nix_prefetch_url(int argc, char ** argv)
 
         auto [storePath, hash] =
             prefetchFile(store, resolveMirrorUrl(*state, url), name, ha, expectedHash, unpack, executable);
-
-        logger->stop();
 
         if (!printPath)
             printInfo("path is '%s'", store->printStorePath(storePath));

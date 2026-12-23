@@ -3,6 +3,7 @@
 #include "nix/util/util.hh"
 #include "nix/util/file-system.hh"
 #include "nix/util/finally.hh"
+#include "nix/util/system-error.hh"
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <chrono>
@@ -71,6 +72,28 @@ CgroupStats getCgroupStats(const std::filesystem::path & cgroup)
                     stats.cpuSystem = std::chrono::microseconds(*n);
             }
         }
+    }
+
+    /* Compute the cgroup equivalent of RSS, i.e. anonymous memory plus page cache pages that are mapped into a
+       process. This counts each page only once, unlike summing the RSS of the processes in the cgroup. We don't use
+       memory.current because that includes all page cache charged to the cgroup (e.g. files read or written by the
+       build), which can dwarf the memory actually used by the processes. Note that pages charged to another
+       cgroup (e.g. shared libraries first loaded elsewhere) are not counted. */
+    auto memstatPath = cgroup / "memory.stat";
+
+    if (pathExists(memstatPath)) {
+        std::optional<uint64_t> anon, fileMapped;
+        for (auto & line : tokenizeString<std::vector<std::string>>(readFile(memstatPath), "\n")) {
+            std::string_view anonPrefix = "anon ";
+            if (hasPrefix(line, anonPrefix))
+                anon = string2Int<uint64_t>(line.substr(anonPrefix.size()));
+
+            std::string_view fileMappedPrefix = "file_mapped ";
+            if (hasPrefix(line, fileMappedPrefix))
+                fileMapped = string2Int<uint64_t>(line.substr(fileMappedPrefix.size()));
+        }
+        if (anon && fileMapped)
+            stats.memory = *anon + *fileMapped;
     }
 
     return stats;
@@ -168,10 +191,38 @@ CanonPath getCurrentCgroup()
     return CanonPath{ourCgroup};
 }
 
+static std::optional<CanonPath> rootCgroupOverride;
+
 CanonPath getRootCgroup()
 {
+    if (rootCgroupOverride)
+        return *rootCgroupOverride;
     static auto rootCgroup = getCurrentCgroup();
     return rootCgroup;
+}
+
+std::set<pid_t> getPidsInCgroup(const std::filesystem::path & cgroup)
+{
+    if (!pathExists(cgroup))
+        return {};
+
+    auto procsFile = cgroup / "cgroup.procs";
+
+    std::set<pid_t> result;
+
+    for (auto & pidStr : tokenizeString<std::vector<std::string>>(readFile(procsFile))) {
+        if (auto o = string2Int<pid_t>(pidStr))
+            result.insert(*o);
+        else
+            throw Error("invalid PID '%s'", pidStr);
+    }
+
+    return result;
+}
+
+void setRootCgroup(CanonPath cgroup)
+{
+    rootCgroupOverride = std::move(cgroup);
 }
 
 } // namespace nix::linux

@@ -1,6 +1,7 @@
 #include "nix/store/globals.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/executable-path.hh"
+#include "nix/util/library-versions.hh"
 #include "nix/main/shared.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/store-open.hh"
@@ -8,6 +9,8 @@
 #include "nix/main/loggers.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/util.hh"
+#include "nix/util/terminal.hh"
+#include "nix/util/system-error.hh"
 
 #include <algorithm>
 #include <iostream>
@@ -19,6 +22,7 @@
 #include <signal.h>
 
 #ifndef _WIN32
+#  include <fcntl.h>
 #  include <sys/resource.h>
 #endif
 #ifdef __APPLE__
@@ -37,8 +41,6 @@
 #include "nix/expr/config.hh"
 
 namespace nix {
-
-char ** savedArgv;
 
 static bool gcWarning = true;
 
@@ -196,6 +198,13 @@ void initNix(bool loadConfig)
     if (sigaction(SIGWINCH, &act, 0))
         throw SysError("handling SIGWINCH");
 
+    /* Same for SIGCONT and SIGTSTP, which are also handled by
+     * signalHandlerThread. */
+    if (sigaction(SIGCONT, &act, 0))
+        throw SysError("handling SIGCONT");
+    if (sigaction(SIGTSTP, &act, 0))
+        throw SysError("handling SIGTSTP");
+
     /* Disable SA_RESTART for interrupts, so that system calls on this thread
      * error with EINTR like they do on Linux.
      * Most signals on BSD systems default to SA_RESTART on, but Nix
@@ -209,8 +218,6 @@ void initNix(bool loadConfig)
         throw SysError("handling SIGHUP");
     if (sigaction(SIGPIPE, &act, 0))
         throw SysError("handling SIGPIPE");
-    if (sigaction(SIGQUIT, &act, 0))
-        throw SysError("handling SIGQUIT");
     if (sigaction(SIGTRAP, &act, 0))
         throw SysError("handling SIGTRAP");
 #endif
@@ -336,9 +343,14 @@ void parseCmdLine(
     LegacyArgs(programName, parseArg).parseCmdline(args);
 }
 
+std::string version()
+{
+    return fmt("(Determinate Nix %s) %s", determinateNixVersion, nixVersion);
+}
+
 void printVersion(const std::string & programName)
 {
-    std::cout << fmt("%1% (Nix) %2%", programName, nixVersion) << std::endl;
+    std::cout << fmt("%s %s", programName, version()) << std::endl;
     if (verbosity > lvlInfo) {
         Strings cfg;
 #if NIX_USE_BOEHMGC
@@ -354,13 +366,17 @@ void printVersion(const std::string & programName)
         std::cout << "Store directory: " << resolveStoreConfig(StoreReference{settings.storeUri.get()})->storeDir
                   << "\n";
         std::cout << "State directory: " << os_string_to_string(settings.nixStateDir.native()) << "\n";
+        Strings libs;
+        for (auto & [name, version] : getLinkedLibraryVersions())
+            libs.push_back(fmt("%s %s", name, version));
+        std::cout << "Linked libraries: " << concatStringsSep(", ", libs) << "\n";
     }
     throw Exit();
 }
 
 RunPager::RunPager()
 {
-    if (!isatty(STDOUT_FILENO))
+    if (!isOutputARealTerminal(StandardOutputStream::Stdout))
         return;
     char * pager = getenv("NIX_PAGER");
     if (!pager)
@@ -368,14 +384,19 @@ RunPager::RunPager()
     if (pager && ((std::string) pager == "" || (std::string) pager == "cat"))
         return;
 
+/* TODO re-enable on Windows, once a child can be given our pipe as its
+   stdin: `RunOptions` has no `standardIn`, and `spawnProgram` hardcodes a
+   null one. Printing unpaged beats failing the command. */
+#ifdef _WIN32
+    return;
+#else
     logger->stop();
 
     Pipe toPager;
     toPager.create();
 
-#ifdef _WIN32 // TODO re-enable on Windows, once we can start processes.
-    throw Error("Commit signature verification not implemented on Windows yet");
-#else
+    const auto & sh = shProgram();
+
     pid = startProcess([&]() {
         if (dup2(toPager.readSide.get(), STDIN_FILENO) == -1)
             throw SysError("dupping stdin");
@@ -383,7 +404,7 @@ RunPager::RunPager()
             setEnv("LESS", "FRSXMK");
         restoreProcessContext();
         if (pager)
-            execl("/bin/sh", "sh", "-c", pager, nullptr);
+            execl(sh.c_str(), "sh", "-c", pager, nullptr);
         execlp("pager", "pager", nullptr);
         execlp("less", "less", nullptr);
         execlp("more", "more", nullptr);
@@ -400,13 +421,14 @@ RunPager::RunPager()
 RunPager::~RunPager()
 {
     try {
-#ifndef _WIN32 // TODO re-enable on Windows, once we can start processes.
-        if (pid != -1) {
+        /* Never set on Windows, where we did not start a pager. */
+        if (pid) {
             std::cout.flush();
+#ifndef _WIN32 // `std_out` is a `HANDLE` there, which `dup2` does not take.
             dup2(std_out, STDOUT_FILENO);
+#endif
             pid.wait();
         }
-#endif
     } catch (...) {
         ignoreExceptionInDestructor();
     }
@@ -416,9 +438,9 @@ void printFreed(bool dryRun, const GCResults & results)
 {
     /* bytesFreed cannot be reliably computed without actually deleting store paths because of hardlinking. */
     if (dryRun)
-        std::cout << fmt("%d store paths would be deleted\n", results.paths.size());
+        notice("%d store paths would be deleted", results.paths.size());
     else
-        std::cout << fmt("%d store paths deleted, %s freed\n", results.paths.size(), renderSize(results.bytesFreed));
+        notice("%d store paths deleted, %s freed", results.paths.size(), renderSize(results.bytesFreed));
 }
 
 } // namespace nix

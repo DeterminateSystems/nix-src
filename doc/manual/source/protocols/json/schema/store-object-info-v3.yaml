@@ -6,19 +6,13 @@ description: |
 
   This schema describes the JSON representation of store object metadata as returned by commands like [`nix path-info --json`](@docroot@/command-ref/new-cli/nix3-path-info.md).
 
-  > **Warning**
-  >
-  > This JSON format is currently
-  > [**experimental**](@docroot@/development/experimental-features.md#xp-feature-nix-command)
-  > and subject to change.
-
   ### Field Categories
 
   Store object information can come in a few different variations.
 
   Firstly, "impure" fields, which contain non-intrinsic information about the store object, may or may not be included.
 
-  Second, binary cache stores have extra non-intrinsic infomation about the store objects they contain.
+  Second, binary cache stores have extra non-intrinsic information about the store objects they contain.
 
   Thirdly, [`nix path-info --json --closure-size`](@docroot@/command-ref/new-cli/nix3-path-info.html#opt-closure-size) can compute some extra information about not just the single store object in question, but the store object and its [closure](@docroot@/glossary.md#gloss-closure).
 
@@ -84,7 +78,8 @@ $defs:
         minimum: 0
         title: NAR Size
         description: |
-          Size of the [file system object](@docroot@/store/file-system-object.md) part of the store object when serialized as a [Nix Archive](@docroot@/store/file-system-object/content-address.md#serial-nix-archive).
+          The [*NAR size*](@docroot@/store/store-object.md#nar-size) of the store object:
+          the size of its [file system object](@docroot@/store/file-system-object.md) part when serialized as a [Nix Archive](@docroot@/store/file-system-object/content-address.md#serial-nix-archive).
 
       references:
         type: array
@@ -184,9 +179,19 @@ $defs:
         minimum: 0
         title: Closure Size
         description: |
-          The total size of this store object and every other object in its [closure](@docroot@/glossary.md#gloss-closure).
+          The [*closure NAR size*](@docroot@/store/store-object.md#closure-nar-size) of the store object:
+          the total size of this store object and every other object in its [closure](@docroot@/glossary.md#gloss-closure).
 
           > This field is not stored at all, but computed by traversing the other fields across all the store objects in a closure.
+
+      provenance:
+        oneOf:
+          - type: "null"
+          - "$ref": "./provenance-v1.yaml"
+        title: Provenance
+        description: |
+          [Provenance](@docroot@/protocols/json/provenance.md) information about the store object, or `null` if not available.
+
     additionalProperties: false
 
   narInfo:
@@ -270,4 +275,13 @@ $defs:
           > This is an impure "`.narinfo`" field that may not be included in certain contexts.
 
           > This field is not stored at all, but computed by traversing the other fields across all the store objects in a closure.
+
+      provenance:
+        oneOf:
+          - type: "null"
+          - "$ref": "./provenance-v1.yaml"
+        title: Provenance
+        description: |
+          [Provenance](@docroot@/protocols/json/provenance.md) information about the store object, or `null` if not available.
+
     additionalProperties: false

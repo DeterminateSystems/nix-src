@@ -7,7 +7,7 @@ project(
     'warning_level=1',
     'errorlogs=true', # Please print logs for tests that fail
   ],
-  meson_version : '>= 1.3',
+  meson_version : '>= 1.8',
   license : 'LGPL-2.1-or-later',
 )
 
@@ -53,9 +53,11 @@ suites = [
     'tests' : [
       'absolute-path-literals.sh',
       'add.sh',
+      'add-scanning.sh',
       'bash-profile.sh',
       'binary-cache-build-remote.sh',
       'binary-cache-compression.sh',
+      'binary-cache-upload-verify.sh',
       'binary-cache.sh',
       'build-cores.sh',
       'build-delete.sh',
@@ -70,6 +72,7 @@ suites = [
       'build-remote-trustless-should-pass-3.sh',
       'build-remote-with-mounted-ssh-ng.sh',
       'build.sh',
+      'ca-old-daemon.sh',
       'characterisation-test-infra.sh',
       'check-refs.sh',
       'check-reqs.sh',
@@ -85,7 +88,9 @@ suites = [
       'derivation-advanced-attributes.sh',
       'derivation-json.sh',
       'dump-db.sh',
+      'eval-deep-store-copy.sh',
       'eval-store.sh',
+      'eval-write-to.sh',
       'eval.sh',
       'experimental-features.sh',
       'export-graph.sh',
@@ -94,6 +99,7 @@ suites = [
       'extra-sandbox-profile.sh',
       'fetchClosure.sh',
       'fetchGit.sh',
+      'fetchGitRev.sh',
       'fetchGitRefs.sh',
       'fetchGitShallow.sh',
       'fetchGitSubmodules.sh',
@@ -102,6 +108,7 @@ suites = [
       'fetchPath.sh',
       'fetchTree-file.sh',
       'fetchurl.sh',
+      'file-size-limit.sh',
       'filter-source.sh',
       'fixed-slow-vs-bad.sh',
       'fixed.sh',
@@ -111,6 +118,8 @@ suites = [
       'gc-auto.sh',
       'gc-closure.sh',
       'gc-concurrent.sh',
+      'gc-mark-alive-unlocked.sh',
+      'gc-new-root-during-deletion.sh',
       'gc-non-blocking.sh',
       'gc-runtime.sh',
       'gc.sh',
@@ -127,6 +136,7 @@ suites = [
       'legacy-ssh-store.sh',
       'linux-sandbox.sh',
       'logging.sh',
+      'long-socket-path.sh',
       'make-content-addressed.sh',
       'misc.sh',
       'multiple-outputs-substitute-failure.sh',
@@ -144,28 +154,36 @@ suites = [
       'nix_path.sh',
       'no-url-literals.sh',
       'optimise-store.sh',
+      'otel.sh',
       'output-normalization.sh',
+      'parallel-eval.sh',
       'pass-as-file.sh',
       'path-from-hash-part.sh',
       'path-info.sh',
       'placeholders.sh',
       'post-hook.sh',
+      'ps.sh',
       'pure-eval.sh',
       'read-only-store.sh',
       'readfile-context.sh',
       'recursive.sh',
       'referrers.sh',
+      'register-validity.sh',
+      'remote-store-max-connections.sh',
       'remote-store.sh',
       'repair.sh',
       'repl.sh',
+      'restore-large-file.sh',
       'restricted.sh',
       'search.sh',
       'secure-drv-outputs.sh',
       'selfref-gc.sh',
+      'sentry.sh',
       'shell.sh',
       'short-path-literals.sh',
       'signing.sh',
       'simple.sh',
+      'ssh-master.sh',
       'ssh-relay.sh',
       'store-info.sh',
       'store-print-env.sh',
@@ -175,11 +193,15 @@ suites = [
       'supplementary-groups.sh',
       'symlinks.sh',
       'tarball.sh',
+      'nix-daemon-acceptor-trust.sh',
+      'nix-daemon-stdio-trust.sh',
       'test-infra.sh',
       'timeout.sh',
       'toString-path.sh',
       'user-envs-migration.sh',
       'user-envs.sh',
+      'verify-concurrent-add.sh',
+      'wasm.sh',
       'why-depends.sh',
     ],
     'workdir' : meson.current_source_dir(),
@@ -203,27 +225,8 @@ if nix_store.found()
 
 endif
 
-# Plugin tests require shared libraries support.
-nix_expr = dependency('nix-expr', required : false)
-if nix_expr.found() and get_option('default_library') != 'static'
-  add_languages('cpp')
-  subdir('plugins')
-  plugin_test_deps = [ libplugintest ]
-  if get_option('plugin-c-api') and not host_machine.system().startswith(
-    'windows',
-  )
-    plugin_test_deps += [ libplugintest_dlsym ]
-  endif
-  suites += {
-    'name' : 'plugins',
-    'deps' : plugin_test_deps,
-    'tests' : [
-      'plugins.sh',
-    ],
-    'workdir' : meson.current_source_dir(),
-  }
-endif
-
+subdir('suites')
+# TODO: Lay out the tests suites in a less flat manner.
 subdir('ca')
 subdir('dyn-drv')
 subdir('flakes')
@@ -257,6 +260,9 @@ foreach suite : suites
       meson.current_build_dir() / 'asan-log',
     )
 
+    overrides = suite.get('overrides', {}).get(script, {})
+    protocol = overrides.get('protocol', 'exitcode')
+
     test(
       name,
       bash,
@@ -277,7 +283,7 @@ foreach suite : suites
         'TEST_NAME' : name,
         'NIX_REMOTE' : '',
         'PS4' : '+(${BASH_SOURCE[0]-$0}:$LINENO) ',
-      },
+      } + suite.get('env', {}),
       # Some tests take 15+ seconds even on an otherwise idle machine;
       # on a loaded machine this can easily drive them to failure. Give
       # them more time than the default of 30 seconds.
@@ -285,6 +291,7 @@ foreach suite : suites
       # Used for target dependency/ordering tracking, not adding compiler flags or anything.
       depends : deps,
       workdir : workdir,
+      protocol : protocol,
     )
   endforeach
 endforeach

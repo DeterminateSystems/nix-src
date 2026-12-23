@@ -1,6 +1,8 @@
 #include "nix/store/pathlocks.hh"
 #include "nix/util/file-system-at.hh"
+#include "nix/util/logging.hh"
 #include "nix/util/signals.hh"
+#include "nix/util/system-error.hh"
 
 #include <cerrno>
 #include <cstdlib>
@@ -95,8 +97,9 @@ bool PathLocks::lockPaths(const std::set<std::filesystem::path> & paths, const s
             /* Acquire an exclusive lock. */
             if (!lockFile(fd.get(), ltWrite, false)) {
                 if (wait) {
+                    std::optional<Activity> act;
                     if (waitMsg != "")
-                        printError(waitMsg);
+                        act.emplace(*logger, lvlInfo, "WaitingForLock", Logger::Metadata{}, waitMsg);
                     lockFile(fd.get(), ltWrite, true);
                 } else {
                     /* Failed to lock this path; release all other
@@ -148,7 +151,9 @@ FdLock::FdLock(Descriptor desc, LockType lockType, bool wait, std::string_view w
 {
     if (wait) {
         if (!lockFile(desc, lockType, false)) {
-            printInfo("%s", waitMsg);
+            std::optional<Activity> act;
+            if (!waitMsg.empty())
+                act.emplace(*logger, lvlInfo, "WaitingForLock", Logger::Metadata{}, waitMsg);
             acquired = lockFile(desc, lockType, true);
         }
     } else

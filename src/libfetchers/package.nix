@@ -6,6 +6,7 @@
   nix-store,
   nlohmann_json,
   libgit2,
+  zstd,
 
   # Configuration Options
 
@@ -17,7 +18,7 @@ let
 in
 
 mkMesonLibrary (finalAttrs: {
-  pname = "nix-fetchers";
+  pname = "determinate-nix-fetchers";
   inherit version;
 
   workDir = ./.;
@@ -27,13 +28,16 @@ mkMesonLibrary (finalAttrs: {
     ../../.version
     ./.version
     ./meson.build
+    ./meson.options
     ./include/nix/fetchers/meson.build
+    ./builtin-flake-registry.json
     (fileset.fileFilter (file: file.hasExt "cc") ./.)
     (fileset.fileFilter (file: file.hasExt "hh") ./.)
   ];
 
   buildInputs = [
     libgit2
+    zstd
   ];
 
   propagatedBuildInputs = [

@@ -1,9 +1,13 @@
 #include "nix/store/local-store.hh"
 #include "nix/store/local-settings.hh"
 #include "nix/util/signals.hh"
+#include "nix/util/thread-pool.hh"
 #include "nix/store/posix-fs-canonicalise.hh"
 #include "nix/util/source-accessor.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/system-error.hh"
+
+#include <boost/unordered/concurrent_flat_set.hpp>
 
 #include <cstdlib>
 #include <cstring>
@@ -70,9 +74,10 @@ LocalStore::InodeHash LocalStore::loadInodeHash()
     return inodeHash;
 }
 
-Strings LocalStore::readDirectoryIgnoringInodes(const std::filesystem::path & path, const InodeHash & inodeHash)
+std::list<OsFilename>
+LocalStore::readDirectoryIgnoringInodes(const std::filesystem::path & path, const InodeHash & inodeHash)
 {
-    Strings names;
+    std::list<OsFilename> names;
 
     AutoCloseDir dir(opendir(path.string().c_str()));
     if (!dir)
@@ -90,7 +95,9 @@ Strings LocalStore::readDirectoryIgnoringInodes(const std::filesystem::path & pa
         std::string name = dirent->d_name;
         if (name == "." || name == "..")
             continue;
-        names.push_back(name);
+        /* Having just filtered out `.` and `..`, the `OsFilename` invariants
+           hold, so the return type can carry them to callers. */
+        names.push_back(OsFilename::fromPathAsserting(std::move(name)));
     }
     if (errno)
         throw SysError("reading directory %s", PathFmt(path));
@@ -103,7 +110,14 @@ void LocalStore::optimisePath_(
 {
     checkInterrupt();
 
-    auto st = lstat(path);
+    /* Missing valid paths are a problem, but they should not prevent
+       store optimisation from finishing, so warn and skip them. */
+    auto optSt = maybeLstat(path);
+    if (!optSt) {
+        warn("skipping missing path %s", PathFmt(path));
+        return;
+    }
+    auto & st = *optSt;
 
 #ifdef __APPLE__
     /* HFS/macOS has some undocumented security feature disabling hardlinking for
@@ -119,9 +133,9 @@ void LocalStore::optimisePath_(
 #endif
 
     if (S_ISDIR(st.st_mode)) {
-        Strings names = readDirectoryIgnoringInodes(path, inodeHash);
-        for (auto & i : names)
-            optimisePath_(act, stats, path / i, inodeHash, repair);
+        auto names = readDirectoryIgnoringInodes(path, inodeHash);
+        for (const auto & i : names)
+            optimisePath_(act, stats, path / i.path(), inodeHash, repair);
         return;
     }
 
@@ -299,24 +313,36 @@ void LocalStore::optimiseStore(OptimiseStats & stats)
 {
     Activity act(*logger, actOptimiseStore);
 
-    auto paths = queryAllValidPaths();
-    InodeHash inodeHash = loadInodeHash();
+    auto paths = [&]() {
+        Activity act(*logger, lvlTalkative, actUnknown, "querying valid paths");
+        return queryAllValidPaths();
+    }();
+
+    InodeHash inodeHash = [&]() {
+        Activity act(*logger, lvlTalkative, actUnknown, "reading .links directory");
+        return loadInodeHash();
+    }();
 
     act.progress(0, paths.size());
 
-    uint64_t done = 0;
+    std::atomic<uint64_t> done = 0;
+
+    ThreadPool pool;
 
     for (auto & i : paths) {
-        addTempRoot(i);
-        if (!isValidPath(i))
-            continue; /* path was GC'ed, probably */
-        {
-            Activity act(*logger, lvlTalkative, actUnknown, fmt("optimising path '%s'", printStorePath(i)));
-            optimisePath_(&act, stats, config->realStoreDir.get() / i.to_string(), inodeHash, NoRepair);
-        }
-        done++;
-        act.progress(done, paths.size());
+        pool.enqueue([&, i]() {
+            addTempRoot(i);
+            if (!isValidPath(i))
+                return; /* path was GC'ed, probably */
+            {
+                Activity act2(*logger, lvlTalkative, actUnknown, fmt("optimising path '%s'", printStorePath(i)));
+                optimisePath_(&act2, stats, config->realStoreDir.get() / i.to_string(), inodeHash, NoRepair);
+            }
+            act.progress(++done, paths.size());
+        });
     }
+
+    pool.process();
 }
 
 void LocalStore::optimiseStore()
@@ -325,7 +351,7 @@ void LocalStore::optimiseStore()
 
     optimiseStore(stats);
 
-    printInfo("%s freed by hard-linking %d files", renderSize(stats.bytesFreed), stats.filesLinked);
+    notice("%s freed by hard-linking %d files", renderSize(stats.bytesFreed.load()), stats.filesLinked.load());
 }
 
 void LocalStore::optimisePath(const std::filesystem::path & path, RepairFlag repair)

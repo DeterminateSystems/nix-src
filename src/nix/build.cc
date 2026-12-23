@@ -8,7 +8,7 @@
 
 namespace nix {
 
-/* This serialization code is diferent from the canonical (single)
+/* This serialization code is different from the canonical (single)
    derived path serialization because:
 
    - It looks up output paths where possible
@@ -152,7 +152,7 @@ struct CmdBuild : InstallablesCommand, MixOutLinkByDefault, MixDryRun, MixJSON, 
             Installable::build(getEvalStore(), store, Realise::Outputs, installables, repair ? bmRepair : buildMode);
 
         if (json)
-            logger->cout("%s", builtPathsWithResultToJSON(buildables, *store).dump());
+            logger->cout(builtPathsWithResultToJSON(buildables, *store).dump());
 
         auto builtPaths = toBuiltPaths(buildables);
 

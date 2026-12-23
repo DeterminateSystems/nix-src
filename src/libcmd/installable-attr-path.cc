@@ -21,29 +21,39 @@ InstallableAttrPath::InstallableAttrPath(
     ExtendedOutputsSpec extendedOutputsSpec)
     : InstallableValue(state)
     , cmd(cmd)
-    , v(allocRootValue(v))
+    , v(RootValue(v))
     , attrPath(attrPath)
     , extendedOutputsSpec(std::move(extendedOutputsSpec))
 {
 }
 
-std::pair<Value *, PosIdx> InstallableAttrPath::toValue(EvalState & state)
+std::pair<Value *, PosIdx> InstallableAttrPath::toValue(EvalState & state, AutoCall autoCall)
 {
-    auto [vRes, pos] = findAlongAttrPath(state, attrPath, *cmd.getAutoArgs(state), **v);
-    state.forceValue(*vRes, pos);
+    auto & autoArgs = *cmd.getAutoArgs(state);
+    auto [vRes, pos] = findAlongAttrPath(state, attrPath, autoArgs, **v);
+
+    if (autoCall == AutoCall::Yes) {
+        state.forceValue(*vRes, pos);
+        auto * vAuto = state.allocValue();
+        state.autoCallFunction(autoArgs, *vRes, *vAuto);
+        state.forceValue(*vAuto, pos);
+        return {vAuto, pos};
+    }
+
     return {vRes, pos};
 }
 
 DerivedPathsWithInfo InstallableAttrPath::toDerivedPaths()
 {
-    auto [v, pos] = toValue(*state);
+    auto [v, pos] = toValue(*state, AutoCall::No);
+    state->forceValue(*v, pos);
 
     if (std::optional derivedPathWithInfo =
             trySinglePathToDerivedPaths(*v, pos, fmt("while evaluating the attribute '%s'", attrPath))) {
         return {*derivedPathWithInfo};
     }
 
-    Bindings & autoArgs = *cmd.getAutoArgs(*state);
+    const Bindings & autoArgs = *cmd.getAutoArgs(*state);
 
     PackageInfos packageInfos;
     getDerivations(*state, *v, "", autoArgs, packageInfos, false);
@@ -78,7 +88,8 @@ DerivedPathsWithInfo InstallableAttrPath::toDerivedPaths()
     }
 
     DerivedPathsWithInfo res;
-    for (auto & [drvPath, outputs] : byDrvPath)
+    for (auto & [drvPath, outputs] : byDrvPath) {
+        state->waitForPath(drvPath);
         res.push_back({
             .path =
                 DerivedPath::Built{
@@ -91,6 +102,7 @@ DerivedPathsWithInfo InstallableAttrPath::toDerivedPaths()
                    so we can fill in this info. */
             }),
         });
+    }
 
     return res;
 }

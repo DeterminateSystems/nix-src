@@ -1,4 +1,5 @@
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <nlohmann/json.hpp>
 #include <assert.h>
 #include <boost/unordered/unordered_flat_set_fwd.hpp>
@@ -31,6 +32,7 @@
 #include "nix/util/ansicolor.hh"
 #include "nix/util/error.hh"
 #include "nix/util/fmt.hh"
+#include "nix/util/json-utils.hh"
 #include "nix/util/logging.hh"
 #include "nix/util/ref.hh"
 #include "nix/util/types.hh"
@@ -56,7 +58,7 @@ getFlakeRef(const fetchers::Settings & fetchSettings, const nlohmann::json & jso
                     attrs.insert_or_assign(k.first, k.second);
             }
         }
-        return FlakeRef::fromAttrs(fetchSettings, attrs);
+        return FlakeRef::fromAttrs(attrs);
     }
 
     throw Error("attribute '%s' missing in lock file", attr);
@@ -66,6 +68,7 @@ LockedNode::LockedNode(const fetchers::Settings & fetchSettings, const nlohmann:
     : lockedRef(getFlakeRef(fetchSettings, json, "locked", "info")) // FIXME: remove "info"
     , originalRef(getFlakeRef(fetchSettings, json, "original", nullptr))
     , isFlake(json.find("flake") != json.end() ? (bool) json["flake"] : true)
+    , buildTime(json.find("buildTime") != json.end() ? (bool) json["buildTime"] : false)
     , parentInputAttrPath(
           json.find("parent") != json.end() ? (std::optional<InputAttrPath>) json["parent"] : std::nullopt)
 {
@@ -187,14 +190,20 @@ std::pair<nlohmann::json, LockFile::KeyMap> LockFile::toJSON() const
     KeyMap nodeKeys;
     boost::unordered_flat_set<std::string> keys;
 
+    /* The next numeric suffix to try for a given base key. Suffixes start at 2, since the
+       unsuffixed key occupies the _1 slot. Used to amortise name deduplication by memoising
+       the lower bound of suffixes that definitely cannot be used. */
+    boost::unordered_flat_map<std::string, int> keySuffixes;
+
     auto dumpNode = [&](this auto & dumpNode, std::string key, ref<const Node> node) -> std::string {
         auto k = nodeKeys.find(node);
         if (k != nodeKeys.end())
             return k->second;
 
         if (!keys.insert(key).second) {
-            for (int n = 2;; ++n) {
-                auto k = fmt("%s_%d", key, n);
+            auto & suffix = keySuffixes.try_emplace(key, 2).first->second;
+            for (;;) {
+                auto k = fmt("%s_%d", key, suffix++);
                 if (keys.insert(k).second) {
                     key = k;
                     break;
@@ -224,13 +233,11 @@ std::pair<nlohmann::json, LockFile::KeyMap> LockFile::toJSON() const
         if (auto lockedNode = node.dynamic_pointer_cast<const LockedNode>()) {
             n["original"] = fetchers::attrsToJSON(lockedNode->originalRef.toAttrs());
             n["locked"] = fetchers::attrsToJSON(lockedNode->lockedRef.toAttrs());
-            /* For backward compatibility, omit the "__final"
-               attribute. We never allow non-final inputs in lock files
-               anyway. */
             assert(lockedNode->lockedRef.input.isFinal() || lockedNode->lockedRef.input.isRelative());
-            n["locked"].erase("__final");
             if (!lockedNode->isFlake)
                 n["flake"] = false;
+            if (lockedNode->buildTime)
+                n["buildTime"] = true;
             if (lockedNode->parentInputAttrPath)
                 n["parent"] = *lockedNode->parentInputAttrPath;
         }
@@ -347,7 +354,7 @@ std::map<InputAttrPath, Node::Edge> LockFile::getAllInputs() const
 
 static std::string describe(const FlakeRef & flakeRef)
 {
-    auto s = fmt("'%s'", flakeRef.to_string());
+    auto s = fmt("'%s'", flakeRef.to_string(true));
 
     if (auto lastModified = flakeRef.input.getLastModified())
         s += fmt(" (%s)", std::put_time(std::gmtime(&*lastModified), "%Y-%m-%d"));

@@ -4,8 +4,11 @@
 #include "nix/util/config-global.hh"
 #include "nix/util/finally.hh"
 #include "nix/util/callback.hh"
+#include "nix/util/processes.hh"
 #include "nix/util/signals.hh"
+#include "nix/util/logging.hh"
 #include "nix/util/util.hh"
+#include "nix/util/socket.hh"
 
 #include "nix/store/s3-url.hh"
 #include <optional>
@@ -22,6 +25,7 @@
 
 #include <curl/curl.h>
 
+#include <array>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -57,6 +61,23 @@ enum struct HttpStatus : long {
 constexpr bool operator==(long lhs, HttpStatus rhs) noexcept
 {
     return lhs == static_cast<long>(rhs);
+}
+
+const char * httpMethodName(HttpMethod method)
+{
+    switch (method) {
+    case HttpMethod::Get:
+        return "GET";
+    case HttpMethod::Put:
+        return "PUT";
+    case HttpMethod::Head:
+        return "HEAD";
+    case HttpMethod::Post:
+        return "POST";
+    case HttpMethod::Delete:
+        return "DELETE";
+    }
+    unreachable();
 }
 
 } // namespace
@@ -101,15 +122,33 @@ void FileTransferSettings::anchor() {}
 
 FileTransferSettings::FileTransferSettings()
 {
-    std::optional<AbsolutePath> sslOverride =
-        getEnvOs(OS_STR("NIX_SSL_CERT_FILE"))
-            .or_else([] { return getEnvOs(OS_STR("SSL_CERT_FILE")); })
-            .and_then([](OsString s) -> std::optional<OsString> {
-                return s.empty() ? std::nullopt : std::optional{std::move(s)};
-            })
-            .transform([](OsString s) { return AbsolutePath{std::filesystem::path{std::move(s)}}; });
-    if (sslOverride)
-        caFile = *sslOverride;
+    /* This runs during static initialization, where an escaping exception
+       cannot be reported: on Unix it reaches `std::terminate` before `main`,
+       and on Windows the loader absorbs it and the process dies having printed
+       nothing at all (see #16356). `AbsolutePath` rejects a non-absolute value
+       by throwing, and the value comes from the environment, so it can be
+       invalid. Warn and carry on rather than dying undiagnosably. */
+    try {
+        std::optional<AbsolutePath> sslOverride =
+            getEnvOs(OS_STR("NIX_SSL_CERT_FILE"))
+                .or_else([] { return getEnvOs(OS_STR("SSL_CERT_FILE")); })
+                .and_then([](OsString s) -> std::optional<OsString> {
+                    return s.empty() ? std::nullopt : std::optional{std::move(s)};
+                })
+                .transform([](OsString s) { return AbsolutePath{std::filesystem::path{std::move(s)}}; });
+        if (sslOverride)
+            caFile = *sslOverride;
+    } catch (Error & e) {
+        e.addTrace(
+            {},
+            "while applying the 'NIX_SSL_CERT_FILE' or 'SSL_CERT_FILE' environment variable; "
+            "ignoring it for now, but this may become an error again in the future");
+        logWarning(e.info());
+    } catch (...) {
+        /* Nothing at all may escape a static initializer, so this is a
+           backstop for anything that is not an `Error`. */
+        ignoreExceptionExceptInterrupt();
+    }
 }
 
 FileTransferSettings fileTransferSettings;
@@ -154,12 +193,43 @@ struct curlFileTransfer : public FileTransfer
     std::random_device rd;
     std::mt19937 mt19937;
 
+    /**
+     * When any transfer last sent or received data. Only accessed
+     * from the worker thread.
+     */
+    std::chrono::steady_clock::time_point lastProgress;
+
+    /**
+     * Destinations (see `TransferItem::destination`) that appear to
+     * be failing, because a request to them failed with a transient
+     * error without receiving a response (e.g. because the server
+     * isn't accepting connections or isn't responding).
+     * Requests that only timed out waiting for a connection don't
+     * count. A destination is removed as soon as we receive any data
+     * from it. See `TransferItem::canRequeueAfterWaiting()`. Only
+     * accessed from the worker thread.
+     */
+    std::set<std::string> failingDestinations;
+
     struct TransferItem : public std::enable_shared_from_this<TransferItem>, public FileTransfer::Item
     {
         curlFileTransfer & fileTransfer;
         FileTransferRequest request;
+
+        /**
+         * The scheme and authority of `request.uri`, used as the key
+         * in `failingDestinations`.
+         */
+        const std::string destination;
+
         FileTransferResult result;
         std::unique_ptr<Activity> _act;
+
+        /**
+         * Activity covering the current HTTP request. Recreated on
+         * every attempt, as a child of the transfer activity.
+         */
+        std::unique_ptr<Activity> attemptAct;
         Callback<FileTransferResult> callback;
         CURL * req = 0;
         // buffer to accompany the `req` above
@@ -171,6 +241,17 @@ struct curlFileTransfer : public FileTransfer
         /* Don't start this download until the specified time point
            has been reached. */
         std::chrono::steady_clock::time_point embargo;
+
+        /**
+         * When the current attempt was handed to curl.
+         */
+        std::chrono::steady_clock::time_point attemptStartTime;
+
+        /**
+         * When this transfer started waiting for a connection. Unset if the
+         * most recent attempt ended any other way. See `canRequeueAfterWaiting()`.
+         */
+        std::optional<std::chrono::steady_clock::time_point> waitingForConnectionSince;
 
         curlSList requestHeaders;
 
@@ -200,9 +281,20 @@ struct curlFileTransfer : public FileTransfer
         bool acceptRanges:1 = false;
 
         /**
+         * When retrying, whether to request a range.
+         */
+        bool requestRange:1 = false;
+
+        /**
          * Whether the response has a non-trivial (not "identity") Content-Encoding.
          */
         bool hasContentEncoding:1 = false;
+
+        /**
+         * Whether progress callback has been invoked and the progress needs to
+         * be updated.
+         */
+        bool needsProgressUpdate:1 = false;
 
         /**
          * Server-provided minimum retry delay, parsed from the `Retry-After`
@@ -211,9 +303,32 @@ struct curlFileTransfer : public FileTransfer
          */
         std::optional<uint32_t> retryAfterMs;
 
+        curl_off_t bytesReceived = 0;
+
+        /**
+         * When dataCallback is specified, this tracks the amount of bytes funneled to it.
+         */
         curl_off_t writtenToSink = 0;
 
+        /**
+         * Current expected download/upload size.
+         */
+        curl_off_t progressExpected = 0;
+
+        /**
+         * Completed download/upload size.
+         */
+        curl_off_t progressDone = 0;
+
+        /**
+         * When the transfer has been initiated.
+         */
         std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
+
+        /**
+         * Last time the act().progress(...) was invoked.
+         */
+        std::chrono::steady_clock::time_point lastProgressUpdate = {};
 
         inline static const std::set<long> successfulStatuses{
             static_cast<long>(HttpStatus::Ok),
@@ -238,7 +353,7 @@ struct curlFileTransfer : public FileTransfer
         {
             curlSList tmpSList = curlSList(::curl_slist_append(requestHeaders.get(), requireCString(header)));
             if (!tmpSList)
-                throw std::bad_alloc();
+                outOfMemory();
             requestHeaders.release();
             requestHeaders = std::move(tmpSList);
         }
@@ -249,6 +364,14 @@ struct curlFileTransfer : public FileTransfer
             Callback<FileTransferResult> && callback)
             : fileTransfer(fileTransfer)
             , request(request)
+            , destination([&]() -> std::string {
+                try {
+                    auto url = request.uri.parsed();
+                    return url.scheme + "://" + (url.authority ? url.authority->to_string() : "");
+                } catch (BadURL &) {
+                    return request.uri.to_string();
+                }
+            }())
             , callback(std::move(callback))
             , finalSink([this](std::string_view data) {
                 if (errorSink) {
@@ -261,6 +384,18 @@ struct curlFileTransfer : public FileTransfer
                     /* Only write data to the sink if this is a
                        successful response. */
                     if (successfulStatuses.count(httpStatus)) {
+
+                        auto prevReceived = bytesReceived;
+                        bytesReceived += data.size();
+
+                        /* Discard data that we've already received and sent to the sink in a previous try. */
+                        if (httpStatus != 206 && prevReceived < writtenToSink) {
+                            if (writtenToSink - prevReceived >= (curl_off_t) data.size()) {
+                                return;
+                            }
+                            data = data.substr(writtenToSink - prevReceived);
+                        }
+
                         writtenToSink += data.size();
                         PauseTransfer needsPause = this->request.dataCallback(data);
                         if (needsPause == PauseTransfer::Yes) {
@@ -275,14 +410,6 @@ struct curlFileTransfer : public FileTransfer
             })
         {
             result.urls.push_back(request.uri.to_string());
-
-            if (!request.expectedETag.empty())
-                appendHeaders("If-None-Match: " + request.expectedETag);
-            if (!request.mimeType.empty())
-                appendHeaders("Content-Type: " + request.mimeType);
-            for (auto it = request.headers.begin(); it != request.headers.end(); ++it) {
-                appendHeaders(fmt("%s: %s", it->first, it->second));
-            }
         }
 
         ~TransferItem()
@@ -292,12 +419,8 @@ struct curlFileTransfer : public FileTransfer
                     curl_multi_remove_handle(fileTransfer.curlm.get(), req);
                 curl_easy_cleanup(req);
             }
-            try {
-                if (!done && enqueued)
-                    failInterruptedOrCancelled();
-            } catch (...) {
-                ignoreExceptionInDestructor();
-            }
+            if (!done && enqueued)
+                failInterruptedOrCancelled();
         }
 
         void failEx(std::exception_ptr ex) noexcept
@@ -323,7 +446,7 @@ struct curlFileTransfer : public FileTransfer
             failEx(std::make_exception_ptr(std::forward<T>(e)));
         }
 
-        void failInterruptedOrCancelled()
+        void failInterruptedOrCancelled() noexcept
         {
             HintFmt fmt("%s of '%s' was interrupted", Uncolored(request.noun()), request.displayUri());
 
@@ -340,8 +463,20 @@ struct curlFileTransfer : public FileTransfer
 
         std::exception_ptr callbackException;
 
+        /**
+         * Record that we received data from the server.
+         */
+        void receivedData()
+        {
+            fileTransfer.lastProgress = std::chrono::steady_clock::now();
+            if (!fileTransfer.failingDestinations.empty())
+                fileTransfer.failingDestinations.erase(destination);
+        }
+
         size_t writeCallback(void * contents, size_t size, size_t nmemb) noexcept
         try {
+            receivedData();
+
             size_t realSize = size * nmemb;
             result.bodySize += realSize;
 
@@ -384,6 +519,8 @@ struct curlFileTransfer : public FileTransfer
 
         size_t headerCallback(void * contents, size_t size, size_t nmemb) noexcept
         try {
+            receivedData();
+
             size_t realSize = size * nmemb;
             std::string line((char *) contents, realSize);
             printMsg(lvlVomit, "got header for '%s': %s", request.displayUri(), trim(line));
@@ -397,6 +534,7 @@ struct curlFileTransfer : public FileTransfer
                 acceptRanges = false;
                 hasContentEncoding = false;
                 retryAfterMs = std::nullopt;
+                bytesReceived = 0;
                 appendCurrentUrl();
             } else {
 
@@ -406,17 +544,6 @@ struct curlFileTransfer : public FileTransfer
 
                     if (name == "etag") {
                         result.etag = trim(line.substr(i + 1));
-                        /* Hack to work around a GitHub bug: it sends
-                           ETags, but ignores If-None-Match. So if we get
-                           the expected ETag on a 200 response, then shut
-                           down the connection because we already have the
-                           data. */
-                        long httpStatus = 0;
-                        curl_easy_getinfo(req, CURLINFO_RESPONSE_CODE, &httpStatus);
-                        if (result.etag == request.expectedETag && httpStatus == HttpStatus::Ok) {
-                            debug("shutting down on 200 HTTP response with expected ETag");
-                            return 0;
-                        }
                     }
 
                     else if (name == "content-encoding") {
@@ -446,7 +573,7 @@ struct curlFileTransfer : public FileTransfer
                             time_t now = time(nullptr);
                             retryAfterMs = saturateMs(std::chrono::seconds{date > now ? date - now : 0});
                         } else {
-                            debug("ignoring unparseable Retry-After header: '%s'", value);
+                            debug("ignoring unparsable Retry-After header: '%s'", value);
                         }
                     }
                 }
@@ -476,7 +603,7 @@ struct curlFileTransfer : public FileTransfer
                     lvlTalkative,
                     actFileTransfer,
                     fmt("%s '%s'", request.verb(/*continuous=*/true), request.displayUri()),
-                    Logger::Fields{request.displayUri()},
+                    std::to_array<Logger::Field>({request.displayUri()}),
                     request.parentAct);
                 // Reset the start time to when we actually started the download.
                 startTime = std::chrono::steady_clock::now();
@@ -486,15 +613,18 @@ struct curlFileTransfer : public FileTransfer
 
         int progressCallback(curl_off_t dltotal, curl_off_t dlnow) noexcept
         try {
-            act().progress(dlnow, dltotal);
+            /* Only need to update progress when something changed. */
+            needsProgressUpdate |= (std::tie(dltotal, dlnow) != std::tie(progressExpected, progressDone));
+            progressExpected = dltotal;
+            progressDone = dlnow;
             return getInterrupted();
         } catch (nix::Interrupted &) {
             assert(getInterrupted());
             return 1;
         } catch (...) {
-            /* Something unexpected has happened like logger throwing an exception. */
-            callbackException = std::current_exception();
-            return 1;
+            /* Something really bad happened. Crash, nothing should ever throw anything other than
+               nix::Interrupted. */
+            unreachable();
         }
 
         static int progressCallbackWrapper(
@@ -517,6 +647,8 @@ struct curlFileTransfer : public FileTransfer
 
         size_t readCallback(char * buffer, size_t size, size_t nitems) noexcept
         try {
+            fileTransfer.lastProgress = std::chrono::steady_clock::now();
+
             auto data = request.data;
             return data->source->read(buffer, nitems * size);
         } catch (EndOfFile &) {
@@ -531,14 +663,20 @@ struct curlFileTransfer : public FileTransfer
             return ((TransferItem *) userp)->readCallback(buffer, size, nitems);
         }
 
-#if !defined(_WIN32)
-        static int cloexec_callback(void *, curl_socket_t curlfd, curlsocktype purpose)
-        {
-            unix::closeOnExec(curlfd);
+        int cloexecCallback(curl_socket_t curlfd, curlsocktype purpose) noexcept
+        try {
+            closeOnExec(fromSocket(curlfd));
             vomit("cloexec set for fd %i", curlfd);
             return CURL_SOCKOPT_OK;
+        } catch (...) {
+            callbackException = std::current_exception();
+            return CURL_SOCKOPT_ERROR;
         }
-#endif
+
+        static int cloexecCallbackWrapper(void * clientp, curl_socket_t curlfd, curlsocktype purpose) noexcept
+        {
+            return ((TransferItem *) clientp)->cloexecCallback(curlfd, purpose);
+        }
 
         size_t seekCallback(curl_off_t offset, int origin) noexcept
         try {
@@ -576,8 +714,11 @@ struct curlFileTransfer : public FileTransfer
         {
             /* Unpausing an already unpaused transfer is a no-op. */
             if (paused) {
-                curl_easy_pause(req, CURLPAUSE_CONT);
+                /* Clear the flag before unpausing: curl_easy_pause() can call
+                   writeCallback() before it returns, and that can pause the
+                   transfer again. */
                 paused = false;
+                curl_easy_pause(req, CURLPAUSE_CONT);
             }
         }
 
@@ -587,6 +728,38 @@ struct curlFileTransfer : public FileTransfer
                 req = curl_easy_init();
 
             curl_easy_reset(req);
+
+            attemptStartTime = std::chrono::steady_clock::now();
+            bytesReceived = 0;
+
+            /* Start an activity for this HTTP request. Note that
+               act() is called here (rather than lazily from a libcurl
+               callback) so that the activity exists before the
+               request headers are built. */
+            attemptAct = std::make_unique<Activity>(
+                *logger,
+                lvlDebug,
+                "FileTransferAttempt",
+                std::to_array<std::pair<std::string_view, Logger::Field>>({
+                    {"url.full", request.displayUri()},
+                    {"http.request.method", httpMethodName(request.method)},
+                    {"http.request.resend_count", (uint64_t) attempt},
+                }),
+                "",
+                act().id);
+
+            /* (Re)build the request headers, since the traceparent
+               header differs per attempt. */
+            requestHeaders = curlSList{};
+            if (!request.expectedETag.empty())
+                appendHeaders("If-None-Match: " + request.expectedETag);
+            if (!request.mimeType.empty())
+                appendHeaders("Content-Type: " + request.mimeType);
+            for (auto it = request.headers.begin(); it != request.headers.end(); ++it) {
+                appendHeaders(fmt("%s: %s", it->first, it->second));
+            }
+            for (auto & [name, value] : logger->getTraceContext(attemptAct->id))
+                appendHeaders(fmt("%s: %s", name, value));
 
             if (verbosity >= lvlVomit) {
                 curl_easy_setopt(req, CURLOPT_VERBOSE, 1);
@@ -599,7 +772,7 @@ struct curlFileTransfer : public FileTransfer
                Skip for uploads (Accept-Encoding is meaningless when sending data)
                and when resuming from an offset (byte ranges don't work with
                compressed content). */
-            if (writtenToSink == 0 && !request.data)
+            if (!requestRange && !request.data)
                 /* Empty string means to enable all supported (that libcurl has
                    been linked to support) encodings. */
                 curl_easy_setopt(req, CURLOPT_ACCEPT_ENCODING, "");
@@ -610,7 +783,7 @@ struct curlFileTransfer : public FileTransfer
             curl_easy_setopt(
                 req,
                 CURLOPT_USERAGENT,
-                ("curl/" LIBCURL_VERSION " Nix/" + nixVersion
+                ("curl/" LIBCURL_VERSION " Nix/" + nixVersion + " DeterminateNix/" + determinateNixVersion
                  + (fileTransfer.settings.userAgentSuffix != "" ? " " + fileTransfer.settings.userAgentSuffix.get()
                                                                 : ""))
                     .c_str());
@@ -674,9 +847,8 @@ struct curlFileTransfer : public FileTransfer
                 curl_easy_setopt(req, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
 #endif
 
-#if !defined(_WIN32)
-            curl_easy_setopt(req, CURLOPT_SOCKOPTFUNCTION, cloexec_callback);
-#endif
+            curl_easy_setopt(req, CURLOPT_SOCKOPTFUNCTION, cloexecCallbackWrapper);
+            curl_easy_setopt(req, CURLOPT_SOCKOPTDATA, this);
             curl_easy_setopt(req, CURLOPT_CONNECTTIMEOUT, fileTransfer.settings.connectTimeout.get());
 
             /* Enable TCP keepalive to detect dead connections and server closures.
@@ -695,7 +867,7 @@ struct curlFileTransfer : public FileTransfer
             curl_easy_setopt(req, CURLOPT_NETRC_FILE, fileTransfer.settings.netrcFile.get().string().c_str());
             curl_easy_setopt(req, CURLOPT_NETRC, CURL_NETRC_OPTIONAL);
 
-            if (writtenToSink)
+            if (requestRange)
                 curl_easy_setopt(req, CURLOPT_RESUME_FROM_LARGE, writtenToSink);
 
             /* Note that the underlying strings get copied by libcurl, so the path -> string conversion is ok:
@@ -743,6 +915,97 @@ struct curlFileTransfer : public FileTransfer
             result.bodySize = 0;
         }
 
+        /**
+         * Classify a failed transfer, which decides whether it is worth retrying.
+         */
+        static Error classifyError(CURLcode code, long httpStatus, std::string_view responseBody)
+        {
+            NIX_INCOMPLETE_SWITCH_BEGIN
+            switch (code) {
+            case CURLE_FILE_COULDNT_READ_FILE:
+                // The file is definitely not there
+                return NotFound;
+            // Don't bother retrying on certain cURL errors
+            case CURLE_FAILED_INIT:
+            case CURLE_URL_MALFORMAT:
+            case CURLE_NOT_BUILT_IN:
+            case CURLE_REMOTE_ACCESS_DENIED:
+            case CURLE_FUNCTION_NOT_FOUND:
+            case CURLE_ABORTED_BY_CALLBACK:
+            case CURLE_BAD_FUNCTION_ARGUMENT:
+            case CURLE_INTERFACE_FAILED:
+            case CURLE_UNKNOWN_OPTION:
+            case CURLE_SSL_CACERT_BADFILE:
+            case CURLE_TOO_MANY_REDIRECTS:
+            case CURLE_WRITE_ERROR:
+            case CURLE_UNSUPPORTED_PROTOCOL:
+            case CURLE_BAD_CONTENT_ENCODING:
+            case CURLE_OPERATION_TIMEDOUT:
+                return Misc;
+            default: // Shut up warnings
+                break;
+            }
+            NIX_INCOMPLETE_SWITCH_END
+
+            // S3 returns certain retryable errors as HTTP 400/500/503 with XML error codes.
+            // These take precedence over the generic HTTP status handling below.
+            // Only parse the response body on status codes where S3 XML errors can appear.
+            static constexpr std::array<std::string_view, 12> s3RetryableErrors{{
+                "IncompleteBody",       // HTTP 400 - network issue
+                "InternalError",        // HTTP 500 - S3 internal failure
+                "InternalFailure",      // HTTP 500 - alias for InternalError
+                "InternalServerError",  // HTTP 500 - alias for InternalError
+                "RequestExpired",       // HTTP 400 - clock skew / slow upload
+                "RequestTimeout",       // HTTP 400 - stale connection reuse
+                "RequestTimeTooSkewed", // HTTP 403 - clock drift
+                "RequestThrottled",     // HTTP 400 - throttling variant
+                "SlowDown",             // HTTP 503 - throttling
+                "ServiceUnavailable",   // HTTP 503 - temporary unavailability
+                "Throttling",           // HTTP 400 - throttling variant
+                "ThrottledException",   // HTTP 400 - throttling variant
+            }};
+            // S3 error responses have the form <Error><Code>...</Code>...</Error>.
+            // Require the <Error> root to avoid matching unrelated XML with a <Code> element.
+            static std::regex s3ErrorCodeRegex("<Error>[^]*<Code>([^<]+)</Code>");
+            std::match_results<std::string_view::const_iterator> s3Match;
+            bool isS3XmlStatus = httpStatus == 400 || httpStatus == 403 || httpStatus == 500 || httpStatus == 503;
+            auto s3ErrorCode =
+                (isS3XmlStatus
+                 && std::regex_search(responseBody.begin(), responseBody.end(), s3Match, s3ErrorCodeRegex))
+                    ? s3Match[1].str()
+                    : "";
+
+            if (std::find(s3RetryableErrors.begin(), s3RetryableErrors.end(), s3ErrorCode) != s3RetryableErrors.end()) {
+                debug("S3 error '%s', will retry", s3ErrorCode);
+                return Transient;
+            }
+
+            switch (httpStatus) {
+            case std::to_underlying(HttpStatus::Unauthorized):
+            case std::to_underlying(HttpStatus::ProxyAuthRequired):
+                return Unauthorized;
+            case std::to_underlying(HttpStatus::Forbidden):
+                // Note: the only reason we treat this differently from 401/407 is S3 returns 403 if a file
+                // doesn't exist and the bucket is unlistable.
+                return Forbidden;
+            case std::to_underlying(HttpStatus::NotFound):
+            case std::to_underlying(HttpStatus::Gone):
+                // The file is definitely not there
+                return NotFound;
+            case std::to_underlying(HttpStatus::RequestTimeout): // server timed out waiting for us
+            case std::to_underlying(HttpStatus::TooManyRequests):
+                return Transient;
+            case std::to_underlying(HttpStatus::NotImplemented):
+            case std::to_underlying(HttpStatus::HttpVersionNotSupported):
+            case std::to_underlying(HttpStatus::NetworkAuthRequired): // captive portal
+                return Misc;
+            default:
+                // Other 4xx are client errors and probably not worth retrying. Everything else, most 5xx
+                // (server) errors included, is transient, since we only stop retrying when it looks hopeless.
+                return httpStatus >= 400 && httpStatus < 500 ? Misc : Transient;
+            }
+        }
+
         void finish(CURLcode code)
         {
             auto finishTime = std::chrono::steady_clock::now();
@@ -765,18 +1028,52 @@ struct curlFileTransfer : public FileTransfer
                 httpStatus = std::to_underlying(HttpStatus::NotModified);
             }
 
+            bool succeeded = !callbackException && code == CURLE_OK && successfulStatuses.count(httpStatus);
+
+            /* If this attempt failed, classify the failure following
+               the OpenTelemetry HTTP conventions for `error.type`: the
+               HTTP status code if the server returned an error,
+               otherwise the transport error. */
+            std::optional<std::string> failureKind;
+            if (!succeeded && !callbackException) {
+                if (httpStatus >= 400)
+                    failureKind = std::to_string(httpStatus);
+                else if (code == CURLE_OPERATION_TIMEDOUT)
+                    failureKind = "timeout";
+                else if (code != CURLE_OK)
+                    failureKind = curl_easy_strerror(code);
+                else
+                    failureKind = std::to_string(httpStatus);
+            }
+
+            if (attemptAct) {
+                /* There is no status code for non-HTTP protocols. */
+                std::vector<std::pair<std::string_view, Logger::Field>> fields;
+                if (httpStatus)
+                    fields.emplace_back("http.response.status_code", (uint64_t) httpStatus);
+                fields.emplace_back("http.response.body.size", result.bodySize);
+                if (failureKind) {
+                    fields.emplace_back("error.type", *failureKind);
+                    fields.emplace_back(
+                        "error.message",
+                        errbuf[0]          ? std::string(errbuf)
+                        : code != CURLE_OK ? std::string(curl_easy_strerror(code))
+                                           : fmt("HTTP error %d", httpStatus));
+                }
+                attemptAct->result(Logger::Metadata(fields));
+                /* An exception thrown by one of our callbacks fails
+                   the transfer (see below), so it fails this attempt
+                   as well. */
+                if (callbackException)
+                    attemptAct->fail(callbackException);
+                attemptAct.reset();
+            }
+
             if (callbackException)
                 failEx(callbackException);
 
-            else if (code == CURLE_OK && successfulStatuses.count(httpStatus)) {
+            else if (succeeded) {
                 result.cached = (httpStatus == HttpStatus::NotModified);
-
-                // In 2021, GitHub responds to If-None-Match with 304,
-                // but omits ETag. We just use the If-None-Match etag
-                // since 304 implies they are the same.
-                if (httpStatus == HttpStatus::NotModified && result.etag == "")
-                    result.etag = request.expectedETag;
-
                 curl_off_t dlSize = 0;
                 curl_easy_getinfo(req, CURLINFO_SIZE_DOWNLOAD_T, &dlSize);
                 act().progress(dlSize, dlSize);
@@ -785,96 +1082,7 @@ struct curlFileTransfer : public FileTransfer
             }
 
             else {
-                // We treat most errors as transient, but won't retry when hopeless
-                Error err = Transient;
-
-                // S3 returns certain retryable errors as HTTP 400/500/503 with XML error codes.
-                // These take precedence over the generic HTTP status handling below.
-                // Only parse the response body on status codes where S3 XML errors can appear.
-                static constexpr std::array<std::string_view, 12> s3RetryableErrors{{
-                    "IncompleteBody",       // HTTP 400 - network issue
-                    "InternalError",        // HTTP 500 - S3 internal failure
-                    "InternalFailure",      // HTTP 500 - alias for InternalError
-                    "InternalServerError",  // HTTP 500 - alias for InternalError
-                    "RequestExpired",       // HTTP 400 - clock skew / slow upload
-                    "RequestTimeout",       // HTTP 400 - stale connection reuse
-                    "RequestTimeTooSkewed", // HTTP 403 - clock drift
-                    "RequestThrottled",     // HTTP 400 - throttling variant
-                    "SlowDown",             // HTTP 503 - throttling
-                    "ServiceUnavailable",   // HTTP 503 - temporary unavailability
-                    "Throttling",           // HTTP 400 - throttling variant
-                    "ThrottledException",   // HTTP 400 - throttling variant
-                }};
-                // S3 error responses have the form <Error><Code>...</Code>...</Error>.
-                // Require the <Error> root to avoid matching unrelated XML with a <Code> element.
-                static std::regex s3ErrorCodeRegex("<Error>[^]*<Code>([^<]+)</Code>");
-                std::smatch s3Match;
-                bool isS3XmlStatus = httpStatus == 400 || httpStatus == 403 || httpStatus == 500 || httpStatus == 503;
-                auto s3ErrorCode =
-                    (isS3XmlStatus && errorSink && std::regex_search(errorSink->s, s3Match, s3ErrorCodeRegex))
-                        ? s3Match[1].str()
-                        : "";
-
-                if (std::find(s3RetryableErrors.begin(), s3RetryableErrors.end(), s3ErrorCode)
-                    != s3RetryableErrors.end()) {
-                    debug("S3 error '%s', will retry", s3ErrorCode);
-                } else if (
-                    httpStatus == HttpStatus::NotFound || httpStatus == HttpStatus::Gone
-                    || code == CURLE_FILE_COULDNT_READ_FILE) {
-                    // The file is definitely not there
-                    err = NotFound;
-                } else if (httpStatus == HttpStatus::Unauthorized || httpStatus == HttpStatus::ProxyAuthRequired) {
-                    err = Unauthorized;
-                } else if (httpStatus == HttpStatus::Forbidden) {
-                    // Don't retry on authentication/authorization failures.
-                    // Note: the only reason we treat this differently from 401/407 is S3 returns 403 if a file doesn't
-                    // exist and the bucket is unlistable.
-                    err = Forbidden;
-                } else if (
-                    httpStatus >= 400 && httpStatus < 500 && httpStatus != HttpStatus::RequestTimeout
-                    && httpStatus != HttpStatus::TooManyRequests) {
-                    // Most 4xx errors are client errors and are probably not worth retrying:
-                    //   * 408 means the server timed out waiting for us, so we try again
-                    err = Misc;
-                } else if (
-                    httpStatus == HttpStatus::NotImplemented || httpStatus == HttpStatus::HttpVersionNotSupported
-                    || httpStatus == HttpStatus::NetworkAuthRequired) {
-                    // Let's treat most 5xx (server) errors as transient, except for a handful:
-                    //   * 501 not implemented
-                    //   * 505 http version not supported
-                    //   * 511 we're behind a captive portal
-                    err = Misc;
-                } else {
-// Don't bother retrying on certain cURL errors either
-
-// Allow selecting a subset of enum values
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wswitch-enum"
-                    switch (code) {
-                    case CURLE_FAILED_INIT:
-                    case CURLE_URL_MALFORMAT:
-                    case CURLE_NOT_BUILT_IN:
-                    case CURLE_REMOTE_ACCESS_DENIED:
-                    case CURLE_FILE_COULDNT_READ_FILE:
-                    case CURLE_FUNCTION_NOT_FOUND:
-                    case CURLE_ABORTED_BY_CALLBACK:
-                    case CURLE_BAD_FUNCTION_ARGUMENT:
-                    case CURLE_INTERFACE_FAILED:
-                    case CURLE_UNKNOWN_OPTION:
-                    case CURLE_SSL_CACERT_BADFILE:
-                    case CURLE_TOO_MANY_REDIRECTS:
-                    case CURLE_WRITE_ERROR:
-                    case CURLE_UNSUPPORTED_PROTOCOL:
-                    case CURLE_BAD_CONTENT_ENCODING:
-                        err = Misc;
-                        break;
-                    default: // Shut up warnings
-                        break;
-                    }
-#pragma GCC diagnostic pop
-                }
-
-                attempt++;
+                auto err = classifyError(code, httpStatus, errorSink ? std::string_view(errorSink->s) : "");
 
                 std::optional<std::string> response;
                 if (errorSink)
@@ -886,7 +1094,25 @@ struct curlFileTransfer : public FileTransfer
                     return;
                 }
 
-                auto exc = httpStatus != 0
+                bool hadConnection = !neverConnected();
+
+                /* A server that sent a response (e.g. HTTP 503) is
+                   reachable, so it isn't failing in this sense. */
+                if (hadConnection && httpStatus == 0 && err == Transient)
+                    fileTransfer.failingDestinations.insert(destination);
+
+                /* Curl's error message for this case ("Operation timed
+                   out after N milliseconds with 0 bytes received") is
+                   misleading. */
+                bool waitedForConnection = code == CURLE_OPERATION_TIMEDOUT && !hadConnection;
+
+                auto exc = waitedForConnection ? FileTransferError(
+                                                     err,
+                                                     std::move(response),
+                                                     "unable to %s '%s': timed out waiting for a connection",
+                                                     Uncolored(request.verb()),
+                                                     request.displayUri())
+                           : httpStatus != 0
                                ? FileTransferError(
                                      err,
                                      std::move(response),
@@ -905,8 +1131,78 @@ struct curlFileTransfer : public FileTransfer
                                      code,
                                      errbuf);
 
+                exc.kind = failureKind;
+
+                if (!waitedForConnection)
+                    waitingForConnectionSince.reset();
+                else {
+                    if (!waitingForConnectionSince)
+                        waitingForConnectionSince = attemptStartTime;
+                    if (canRequeueAfterWaiting(finishTime)) {
+                        debug(
+                            "%s of '%s' timed out waiting for a connection, requeuing",
+                            Uncolored(request.noun()),
+                            request.displayUri());
+                        requeue(std::move(exc));
+                        return;
+                    }
+                }
+
+                attempt++;
+
                 maybeRetry(err, httpStatus, std::move(exc));
             }
+        }
+
+        /**
+         * Whether this attempt, which timed out while waiting for a
+         * connection, can be requeued without counting it as an
+         * attempt.
+         *
+         * Curl keeps transfers in a queue when all `http-connections`
+         * are in use, or while waiting for a connection to the same
+         * server to be established (`CURLOPT_PIPEWAIT`), and the time
+         * spent there counts towards the connect timeout
+         * (https://curl.se/libcurl/c/CURLMOPT_MAX_TOTAL_CONNECTIONS.html).
+         * We can recognize such timeouts because the transfer was
+         * never assigned a connection.
+         *
+         * Waiting is fine as long as the server is healthy and the
+         * transfers holding the connections make progress, no matter
+         * how long it takes. However, if the server is failing (e.g.
+         * it's unreachable or not responding), we want to fail as
+         * quickly as if we hadn't waited, so we count the attempt.
+         *
+         * Also, curl's stall detection doesn't apply to paused
+         * transfers, so they can hold on to a connection indefinitely
+         * (e.g. if their consumer is waiting for a queued transfer).
+         * So we count the attempt if no transfer has made any
+         * progress for `stalled-download-timeout` while this transfer
+         * was waiting. If `stalled-download-timeout` is 0, we always
+         * count it, since otherwise such a deadlock would never be
+         * resolved.
+         */
+        bool canRequeueAfterWaiting(std::chrono::steady_clock::time_point now)
+        {
+            assert(waitingForConnectionSince);
+
+            if (fileTransfer.failingDestinations.contains(destination))
+                return false;
+
+            auto maxStall = fileTransfer.settings.stalledDownloadTimeout.get();
+            return maxStall != 0
+                   && now - std::max(*waitingForConnectionSince, fileTransfer.lastProgress)
+                          < std::chrono::seconds(maxStall);
+        }
+
+        /**
+         * Whether curl never assigned a connection to the current
+         * attempt. Note: this requires Curl >= 8.22.
+         */
+        bool neverConnected()
+        {
+            curl_off_t connId = 0;
+            return curl_easy_getinfo(req, CURLINFO_CONN_ID, &connId) == CURLE_OK && connId < 0;
         }
 
         /* If this is a transient error, then maybe retry the download
@@ -933,12 +1229,14 @@ struct curlFileTransfer : public FileTransfer
                     return false;
                 if (attempt >= effAttempts)
                     return false;
-                // If we've already streamed bytes to the callback, we can only
-                // resume via a Range request. That requires the server to accept
-                // byte ranges AND the response to be uncompressed (the Range
-                // applies to the encoded stream, but the sink saw decoded bytes).
+                // If we've already streamed bytes to the callback, we can
+                // resume via a Range request (if the server accepts byte
+                // ranges), or start over and discard the data we've already
+                // received. Neither works if the response is compressed (the
+                // Range applies to the encoded stream, but the sink saw
+                // decoded bytes).
                 if (request.dataCallback && writtenToSink != 0)
-                    return acceptRanges && !hasContentEncoding;
+                    return !hasContentEncoding;
                 return true;
             }();
 
@@ -958,6 +1256,8 @@ struct curlFileTransfer : public FileTransfer
                 fileTransfer.mt19937);
 
             if (writtenToSink) {
+                if (acceptRanges)
+                    requestRange = true;
                 warn(
                     "%s; retrying from offset %d in %d ms (attempt %d/%d)",
                     exc.message(),
@@ -969,8 +1269,18 @@ struct curlFileTransfer : public FileTransfer
                 warn("%s; retrying in %d ms (attempt %d/%d)", exc.message(), delay.count(), attempt, effAttempts);
             }
 
-            errorSink.reset();
             embargo = std::chrono::steady_clock::now() + delay;
+            requeue(std::move(exc));
+        }
+
+        /**
+         * Put this transfer back into the queue, to be restarted once
+         * its embargo has passed. If that's not possible, fail with
+         * `exc`.
+         */
+        void requeue(FileTransferError && exc)
+        {
+            errorSink.reset();
             try {
                 fileTransfer.enqueueItem(ref{shared_from_this()});
             } catch (const nix::Error & e) {
@@ -1060,8 +1370,13 @@ struct curlFileTransfer : public FileTransfer
 
     void workerThreadMain()
     {
+        /* NOTE(cole-h): the maxQueueSize needs to be >0 or else things will hang */
+        assert(maxQueueSize > 0);
+
 /* Cause this thread to be notified on SIGINT. */
-#ifndef _WIN32 // TODO need graceful async exit support on Windows?
+#if !defined(_WIN32) && !defined(IS_STATIC) // TODO need graceful async exit support on Windows?
+        // FIXME(RossComputerGuy): this causes issues on static builds.
+        // In particular, it causes a segfault to happen at the end of the program running.
         auto callback = createInterruptCallback([&]() { stopWorkerThread(); });
 #endif
 
@@ -1103,11 +1418,29 @@ struct curlFileTransfer : public FileTransfer
                 }
             }
 
+            const auto now = std::chrono::steady_clock::now();
+
+            /* Update progress information, with rate limiting. The items map is bounded in
+               size. */
+            for (const auto & [req, item] : items) {
+                if (!item->needsProgressUpdate)
+                    continue;
+
+                /* Limit progress frequency to 10Hz at most. Should be plenty enough to be responsive
+                   and not overwhelm the logger. */
+                static constexpr auto progressRateLimit = std::chrono::milliseconds(100);
+                if (now - item->lastProgressUpdate <= progressRateLimit)
+                    continue;
+
+                item->act().progress(item->progressDone, item->progressExpected);
+                item->lastProgressUpdate = now;
+                item->needsProgressUpdate = false;
+            }
+
             nextWakeup = std::chrono::steady_clock::time_point();
 
             std::vector<std::shared_ptr<TransferItem>> incoming;
             std::vector<std::weak_ptr<Item>> unpause;
-            auto now = std::chrono::steady_clock::now();
             bool haveWork;
 
             {
@@ -1218,16 +1551,35 @@ struct curlFileTransfer : public FileTransfer
         return ItemHandle(item.get_ptr());
     }
 
-    ItemHandle enqueueFileTransfer(const FileTransferRequest & request, Callback<FileTransferResult> callback) override
+    ItemHandle
+    enqueueFileTransfer(const FileTransferRequest & request, Callback<FileTransferResult> callback) noexcept override
     {
-        /* Handle s3:// URIs by converting to HTTPS and optionally adding auth */
-        if (request.uri.scheme() == "s3") {
-            auto modifiedRequest = request;
-            modifiedRequest.setupForS3();
-            return enqueueItem(make_ref<TransferItem>(*this, std::move(modifiedRequest), std::move(callback)));
+        /* Handle s3:// URIs by converting to HTTPS and optionally
+           adding auth. This throws if the URI is invalid (e.g. has no
+           scheme), so report that via the callback, since we're
+           noexcept. */
+        std::optional<FileTransferRequest> s3Request;
+        try {
+            if (request.uri.scheme() == "s3") {
+                s3Request = request;
+                s3Request->setupForS3();
+            }
+        } catch (const nix::BaseError &) {
+            callback.rethrow();
+            return ItemHandle(std::weak_ptr<Item>());
         }
 
-        return enqueueItem(make_ref<TransferItem>(*this, request, std::move(callback)));
+        const auto item = make_ref<TransferItem>(*this, s3Request ? *s3Request : request, std::move(callback));
+
+        try {
+            return enqueueItem(item);
+        } catch (const nix::BaseError &) {
+            // NOTE(cole-h): catches both nix::Error and nix::Interrupted -- enqueueItem calls
+            // writeFull which may throw nix::Interrupted, and the rest of enqueueItem may throw
+            // nix::Error
+            item->failEx(std::current_exception());
+            return ItemHandle(item.get_ptr());
+        }
     }
 
     void unpauseTransfer(std::weak_ptr<Item> item)
@@ -1271,6 +1623,17 @@ ref<FileTransfer> getFileTransfer()
 
     return ref<FileTransfer>(*fileTransfer);
 }
+
+/* The curl worker thread doesn't exist in a forked child, so discard
+   the singleton there. Note that it looks healthy otherwise, so
+   `getFileTransfer()` wouldn't replace it by itself. */
+static RegisterForkCallback resetFileTransfer([]() {
+    auto fileTransfer(_fileTransfer->lock());
+    /* Deliberately leak the previous object: destroying it would join
+       its worker thread, which doesn't exist in this process. */
+    new std::shared_ptr(std::move(*fileTransfer));
+    fileTransfer->reset();
+});
 
 ref<FileTransfer> makeFileTransfer(const FileTransferSettings & settings)
 {
@@ -1321,7 +1684,7 @@ void FileTransferRequest::setupForS3()
 #endif
 }
 
-std::future<FileTransferResult> FileTransfer::enqueueFileTransfer(const FileTransferRequest & request)
+std::future<FileTransferResult> FileTransfer::enqueueFileTransfer(const FileTransferRequest & request) noexcept
 {
     auto promise = std::make_shared<std::promise<FileTransferResult>>();
     enqueueFileTransfer(request, {[promise](std::future<FileTransferResult> fut) {
@@ -1467,21 +1830,22 @@ void FileTransfer::download(
 
 void FileTransferError::anchor() {}
 
+std::string FileTransferError::errorType() const
+{
+    return kind ? *kind : Error::errorType();
+}
+
 template<typename... Args>
-FileTransferError::FileTransferError(
-    FileTransfer::Error error, std::optional<std::string> response, const Args &... args)
-    : CloneableError(args...)
+FileTransferError::FileTransferError(FileTransfer::Error error, std::optional<std::string> response, Args &&... args)
+    : CloneableError(HintFmt(std::forward<Args>(args)...))
     , error(error)
     , response(response)
 {
-    const auto hf = HintFmt(args...);
     // FIXME: Due to https://github.com/NixOS/nix/issues/3841 we don't know how
     // to print different messages for different verbosity levels. For now
     // we add some heuristics for detecting when we want to show the response.
     if (response && (response->size() < 1024 || response->find("<html>") != std::string::npos))
-        err.msg = HintFmt("%1%\n\nresponse body:\n\n%2%", Uncolored(hf.str()), chomp(*response));
-    else
-        err.msg = hf;
+        err.msg = HintFmt("%1%\n\nresponse body:\n\n%2%", Uncolored(err.msg.str()), chomp(*response));
 }
 
 } // namespace nix

@@ -11,6 +11,8 @@
 #include <tuple>
 #include <utility>
 
+#include <boost/regex.hpp>
+
 #include "nix/flake/flakeref.hh"
 #include "nix/util/url.hh"
 #include "nix/util/url-parts.hh"
@@ -26,6 +28,7 @@
 #include "nix/store/outputs-spec.hh"
 #include "nix/util/ref.hh"
 #include "nix/util/types.hh"
+#include "nix/fetchers/fetch-settings.hh"
 
 namespace nix {
 class Store;
@@ -42,12 +45,12 @@ const static std::string subDirElemRegex = "(?:[a-zA-Z0-9_-]+[a-zA-Z0-9._-]*)";
 const static std::string subDirRegex = subDirElemRegex + "(?:/" + subDirElemRegex + ")*";
 #endif
 
-std::string FlakeRef::to_string() const
+std::string FlakeRef::to_string(bool abbreviate) const
 {
     StringMap extraQuery;
     if (subdir != "")
         extraQuery.insert_or_assign("dir", subdir);
-    return input.toURLString(extraQuery);
+    return input.toURLString(extraQuery, abbreviate);
 }
 
 fetchers::Attrs FlakeRef::toAttrs() const
@@ -72,44 +75,68 @@ FlakeRef::resolve(const fetchers::Settings & fetchSettings, Store & store, fetch
 }
 
 FlakeRef parseFlakeRef(
-    const fetchers::Settings & fetchSettings,
-    const std::string & url,
+    std::string_view url,
     const std::optional<std::filesystem::path> & baseDir,
     bool allowMissing,
     bool isFlake,
     bool preserveRelativePaths)
 {
-    auto [flakeRef, fragment] =
-        parseFlakeRefWithFragment(fetchSettings, url, baseDir, allowMissing, isFlake, preserveRelativePaths);
+    auto [flakeRef, fragment] = parseFlakeRefWithFragment(url, baseDir, allowMissing, isFlake, preserveRelativePaths);
     if (fragment != "")
         throw Error("unexpected fragment '%s' in flake reference '%s'", fragment, url);
     return flakeRef;
 }
 
-static std::pair<FlakeRef, std::string>
-fromParsedURL(const fetchers::Settings & fetchSettings, ParsedURL && parsedURL, bool isFlake)
+static std::pair<FlakeRef, std::string> fromParsedURL(ParsedURL && parsedURL, bool isFlake)
 {
-    auto dir = getOr(parsedURL.query, "dir", "");
-    parsedURL.query.erase("dir");
+    std::string dir;
+    if (auto i = parsedURL.query.extract("dir"))
+        dir = std::move(i.mapped());
 
     std::string fragment;
     std::swap(fragment, parsedURL.fragment);
 
-    return {FlakeRef(fetchers::Input::fromURL(fetchSettings, parsedURL, isFlake), dir), fragment};
+    auto input = fetchers::Input::fromURL(parsedURL, isFlake);
+
+    /* Backward compatibility hack: Nix < 2.20 retained the `dir`
+       query parameter in the `url` attribute of input types that have
+       one (i.e. `git`, `hg`, `tarball` and `file`), resulting in lock
+       file entries like
+
+         "original": {
+           "dir": "subdir",
+           "type": "git",
+           "url": "https://foo/bar?dir=subdir"
+         }
+
+       In compat mode, reproduce that behavior so that we write lock
+       files that Nix < 2.20 considers up to date. Input types that
+       don't have a `url` attribute (such as `github`) never included
+       the `dir` parameter in their attributes, so they're left
+       alone. Since flake reference parsing no longer takes fetcher
+       settings, this reads the global `fetchSettings`. */
+    if (fetchSettings.nix219Compat && dir != "") {
+        if (auto url = fetchers::maybeGetStrAttr(input.attrs, "url")) {
+            auto parsedUrlAttr = parseURL(*url, /*lenient=*/true);
+            parsedUrlAttr.query.insert_or_assign("dir", dir);
+            input.attrs.insert_or_assign("url", parsedUrlAttr.to_string());
+        }
+    }
+
+    return {FlakeRef(std::move(input), dir), fragment};
 }
 
 std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
-    const fetchers::Settings & fetchSettings,
-    const std::string & url,
+    std::string_view url,
     const std::optional<std::filesystem::path> & baseDir,
     bool allowMissing,
     bool isFlake,
     bool preserveRelativePaths)
 {
-    static std::regex pathFlakeRegex(R"(([^?#]*)(\?([^#]*))?(#(.*))?)", std::regex::ECMAScript);
+    static boost::regex pathFlakeRegex(R"(([^?#]*)(\?([^#]*))?(#(.*))?)", boost::regex::ECMAScript);
 
-    std::smatch match;
-    auto succeeds = std::regex_match(url, match, pathFlakeRegex);
+    boost::match_results<std::string_view::const_iterator> match;
+    auto succeeds = boost::regex_match(url.begin(), url.end(), match, pathFlakeRegex, boost::match_not_dot_newline);
     if (!succeeds)
         throw Error("invalid flakeref '%s'", url);
     std::filesystem::path path = match[1].str();
@@ -119,7 +146,7 @@ std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
     if (baseDir) {
         /* Check if 'url' is a path (either absolute or relative
            to 'baseDir'). If so, search upward to the root of the
-           repo (i.e. the directory containing .git). */
+           repo. */
 
         path = absPath(path, get(baseDir), true);
 
@@ -150,7 +177,7 @@ std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
                     if (pathExists(path / "flake.nix")) {
                         found = true;
                         break;
-                    } else if (pathExists(path / ".git"))
+                    } else if (fetchers::getLocalRepoURL(path))
                         throw Error(
                             "path %s is not part of a flake (neither it nor its parent directories contain a 'flake.nix' file)",
                             PathFmt(path));
@@ -172,14 +199,11 @@ std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
             std::string subdir;
 
             while (flakeRoot.parent_path() != flakeRoot) {
-                if (pathExists(flakeRoot / ".git")) {
-                    auto parsedURL = ParsedURL{
-                        .scheme = "git+file",
-                        .authority = ParsedURL::Authority{},
-                        .path = pathToUrlPath(flakeRoot),
-                        .query = query,
-                        .fragment = fragment,
-                    };
+                if (auto repoURL = fetchers::getLocalRepoURL(flakeRoot)) {
+                    auto parsedURL = std::move(*repoURL);
+                    auto schemeQuery = std::move(parsedURL.query);
+                    parsedURL.query = query;
+                    parsedURL.fragment = fragment;
 
                     if (subdir != "") {
                         if (parsedURL.query.count("dir"))
@@ -187,10 +211,10 @@ std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
                         parsedURL.query.insert_or_assign("dir", subdir);
                     }
 
-                    if (pathExists(flakeRoot / ".git" / "shallow"))
-                        parsedURL.query.insert_or_assign("shallow", "1");
+                    for (auto & [name, value] : schemeQuery)
+                        parsedURL.query.insert_or_assign(name, value);
 
-                    return fromParsedURL(fetchSettings, std::move(parsedURL), isFlake);
+                    return fromParsedURL(std::move(parsedURL), isFlake);
                 }
 
                 subdir = flakeRoot.filename().string() + (subdir.empty() ? "" : "/" + subdir);
@@ -204,7 +228,6 @@ std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
     }
 
     return fromParsedURL(
-        fetchSettings,
         {
             .scheme = "path",
             .authority = path.is_absolute() ? std::optional{ParsedURL::Authority{}} : std::nullopt,
@@ -219,52 +242,56 @@ std::pair<FlakeRef, std::string> parsePathFlakeRefWithFragment(
  * Check if `url` is a flake ID. This is an abbreviated syntax for
  * `flake:<flake-id>?ref=<ref>&rev=<rev>`.
  */
-static std::optional<std::pair<FlakeRef, std::string>>
-parseFlakeIdRef(const fetchers::Settings & fetchSettings, const std::string & url, bool isFlake)
+static std::optional<std::pair<FlakeRef, std::string>> parseFlakeIdRef(std::string_view url, bool isFlake)
 {
-    std::smatch match;
+    /* https://lists.isocpp.org/std-proposals/att-0008/Dxxxx_string_view_support_for_regex.pdf */
+    boost::match_results<std::string_view::const_iterator> match;
 
-    static std::regex flakeRegex(
+    static boost::regex flakeRegex(
         "((" + flakeIdRegexS + ")(?:/(?:" + refAndOrRevRegex + "))?)" + "(?:#(" + fragmentRegex + "))?",
-        std::regex::ECMAScript);
+        boost::regex::ECMAScript);
 
-    if (std::regex_match(url, match, flakeRegex)) {
+    if (boost::regex_match(url.begin(), url.end(), match, flakeRegex)) {
         auto parsedURL = ParsedURL{
             .scheme = "flake",
             .authority = std::nullopt,
             .path = splitString<std::vector<std::string>>(match[1].str(), "/"),
         };
 
-        return std::make_pair(
-            FlakeRef(fetchers::Input::fromURL(fetchSettings, parsedURL, isFlake), ""), percentDecode(match.str(6)));
+        return std::make_pair(FlakeRef(fetchers::Input::fromURL(parsedURL, isFlake), ""), percentDecode(match.str(6)));
     }
 
     return {};
 }
 
-std::optional<std::pair<FlakeRef, std::string>> parseURLFlakeRef(
-    const fetchers::Settings & fetchSettings,
-    const std::string & url,
-    const std::optional<std::filesystem::path> & baseDir,
-    bool isFlake)
+std::optional<std::pair<FlakeRef, std::string>>
+parseURLFlakeRef(std::string_view url, const std::optional<std::filesystem::path> & baseDir, bool isFlake)
 {
+    std::optional<ParsedURL> parsed;
     try {
-        auto parsed = parseURL(url, /*lenient=*/true);
-        if (baseDir && (parsed.scheme == "path" || parsed.scheme == "git+file")) {
-            /* Here we know that the path must not contain encoded '/' or NUL bytes. */
-            auto path = urlPathToPath(parsed.path);
-            if (!path.is_absolute())
-                parsed.path = pathToUrlPath(absPath(path, get(baseDir)));
-        }
-        return fromParsedURL(fetchSettings, std::move(parsed), isFlake);
+        parsed = parseURL(url, /*lenient=*/true);
     } catch (BadURL &) {
+        /* The string is not a URL, so try to interpret it as a path
+           instead (in the caller). Note that errors that occur while
+           *interpreting* a syntactically valid URL (such as an
+           unsupported query parameter) are not caught here; they
+           should be shown to the user rather than masked by a
+           confusing error about the flake ref not being a valid
+           path. */
         return std::nullopt;
     }
+
+    if (baseDir && (parsed->scheme == "path" || parsed->scheme == "git+file")) {
+        /* Here we know that the path must not contain encoded '/' or NUL bytes. */
+        auto path = urlPathToPath(parsed->path);
+        if (!path.is_absolute())
+            parsed->path = pathToUrlPath(absPath(path, get(baseDir)));
+    }
+    return fromParsedURL(std::move(*parsed), isFlake);
 }
 
 std::pair<FlakeRef, std::string> parseFlakeRefWithFragment(
-    const fetchers::Settings & fetchSettings,
-    const std::string & url,
+    std::string_view url,
     const std::optional<std::filesystem::path> & baseDir,
     bool allowMissing,
     bool isFlake,
@@ -272,22 +299,21 @@ std::pair<FlakeRef, std::string> parseFlakeRefWithFragment(
 {
     using namespace nix::fetchers;
 
-    if (auto res = parseFlakeIdRef(fetchSettings, url, isFlake)) {
+    if (auto res = parseFlakeIdRef(url, isFlake)) {
         return *res;
-    } else if (auto res = parseURLFlakeRef(fetchSettings, url, baseDir, isFlake)) {
+    } else if (auto res = parseURLFlakeRef(url, baseDir, isFlake)) {
         return *res;
     } else {
-        return parsePathFlakeRefWithFragment(fetchSettings, url, baseDir, allowMissing, isFlake, preserveRelativePaths);
+        return parsePathFlakeRefWithFragment(url, baseDir, allowMissing, isFlake, preserveRelativePaths);
     }
 }
 
-FlakeRef FlakeRef::fromAttrs(const fetchers::Settings & fetchSettings, const fetchers::Attrs & attrs)
+FlakeRef FlakeRef::fromAttrs(const fetchers::Attrs & attrs)
 {
     auto attrs2(attrs);
     attrs2.erase("dir");
     return FlakeRef(
-        fetchers::Input::fromAttrs(fetchSettings, std::move(attrs2)),
-        fetchers::maybeGetStrAttr(attrs, "dir").value_or(""));
+        fetchers::Input::fromAttrs(std::move(attrs2)), fetchers::maybeGetStrAttr(attrs, "dir").value_or(""));
 }
 
 std::pair<ref<SourceAccessor>, FlakeRef>
@@ -347,15 +373,10 @@ FlakeRef FlakeRef::canonicalize() const
 }
 
 std::tuple<FlakeRef, std::string, ExtendedOutputsSpec> parseFlakeRefWithFragmentAndExtendedOutputsSpec(
-    const fetchers::Settings & fetchSettings,
-    const std::string & url,
-    const std::optional<std::filesystem::path> & baseDir,
-    bool allowMissing,
-    bool isFlake)
+    std::string_view url, const std::optional<std::filesystem::path> & baseDir, bool allowMissing, bool isFlake)
 {
     auto [prefix, extendedOutputsSpec] = ExtendedOutputsSpec::parse(url);
-    auto [flakeRef, fragment] =
-        parseFlakeRefWithFragment(fetchSettings, std::string{prefix}, baseDir, allowMissing, isFlake);
+    auto [flakeRef, fragment] = parseFlakeRefWithFragment(std::string{prefix}, baseDir, allowMissing, isFlake);
     return {std::move(flakeRef), fragment, std::move(extendedOutputsSpec)};
 }
 

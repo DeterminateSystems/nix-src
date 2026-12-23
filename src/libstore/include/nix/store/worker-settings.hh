@@ -7,6 +7,11 @@
 
 namespace nix {
 
+template<>
+std::vector<StoreReference> BaseSetting<std::vector<StoreReference>>::parse(const std::string & str) const;
+template<>
+std::string BaseSetting<std::vector<StoreReference>>::to_string() const;
+
 struct MaxBuildJobsSetting : public BaseSetting<unsigned int>
 {
     MaxBuildJobsSetting(
@@ -132,6 +137,16 @@ public:
           > Change this setting only if you really know what you’re doing.
         )"};
 
+    Setting<uint32_t> buildHookKillTimeout{
+        this,
+        10000,
+        "build-hook-kill-timeout",
+        R"(
+          How long to wait in milliseconds for the build hook to exit before sending it `SIGKILL`.
+
+          The build hook is expected to exit by itself when its standard input is closed. It is not sent `SIGTERM`, so that it can finish what it was doing (e.g. exporting its telemetry).
+        )"};
+
     Setting<std::string> builders{
         this,
         "@" + (nixConfDir() / "machines").string(),
@@ -206,7 +221,7 @@ public:
           > Multiple builders specified on the command line:
           >
           > ```console
-          > --builders 'ssh://mac x86_64-darwin ; ssh://beastie x86_64-freebsd'
+          > --builders 'ssh://mac aarch64-darwin ; ssh://beastie x86_64-freebsd'
           > ```
 
           > **Example**
@@ -363,6 +378,25 @@ public:
               /nix/store/c5cxjywi66iwn9dcx5yvwjkvl559ay6p-bash-4.4-p23-info
               /nix/store/scz72lskj03ihkcn42ias5mlp4i4gr1k-bash-4.4-p23-man
               /nix/store/a724znygmd1cac856j3gfsyvih3lw07j-bash-4.4-p23`.
+        )"};
+
+    Setting<std::string> hostName{
+        this,
+        "",
+        "host-name",
+        R"(
+          The name of this host for recording build provenance. If unset, the Unix host name is used.
+        )"};
+
+    std::optional<std::string> getHostName();
+
+    JSONSetting<StringMap> buildProvenanceTags{
+        this,
+        {},
+        "build-provenance-tags",
+        R"(
+          Arbitrary name/value pairs that are recorded in the build provenance of store paths built by this machine.
+          This can be used to tag builds with metadata such as the CI job URL, build cluster name, etc.
         )"};
 };
 

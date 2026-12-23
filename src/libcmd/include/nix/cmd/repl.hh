@@ -9,7 +9,7 @@ namespace nix {
 struct AbstractNixRepl
 {
     ref<EvalState> state;
-    Bindings * autoArgs;
+    const Bindings * autoArgs;
 
     AbstractNixRepl(ref<EvalState> state)
         : state(state)
@@ -18,7 +18,8 @@ struct AbstractNixRepl
 
     virtual ~AbstractNixRepl() {}
 
-    typedef std::vector<std::pair<Value *, std::string>> AnnotatedValues;
+    typedef std::vector<std::pair<Value *, std::string>, traceable_allocator<std::pair<Value *, std::string>>>
+        AnnotatedValues;
 
     /**
      * Run a nix executable

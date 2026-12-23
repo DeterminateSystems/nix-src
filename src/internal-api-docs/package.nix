@@ -14,7 +14,7 @@ let
 in
 
 mkMesonDerivation (finalAttrs: {
-  pname = "nix-internal-api-docs";
+  pname = "determinate-nix-internal-api-docs";
   inherit version;
 
   workDir = ./.;
@@ -27,9 +27,11 @@ mkMesonDerivation (finalAttrs: {
       ../../.version
       ./meson.build
       ./doxygen.cfg.in
+      ./logo.png
       # Source is not compiled, but still must be available for Doxygen
       # to gather comments.
       (cpp ../.)
+      ../../CONTRIBUTING.md
     ];
 
   nativeBuildInputs = [

@@ -1,5 +1,7 @@
+#include "nix/store/build.hh"
 #include "nix/store/path.hh"
 #include "nix/store/store-api.hh"
+#include "nix/util/file-content-address.hh"
 #include "nix/util/serialise.hh"
 #include "nix/util/util.hh"
 #include "nix/store/path-with-outputs.hh"
@@ -20,7 +22,11 @@
 #include "nix/store/filetransfer.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/socket.hh"
+#include "nix/util/provenance.hh"
+#include "nix/util/system-error.hh"
+
 #include <variant>
+#include <utility>
 
 #ifndef _WIN32
 #  include <sys/socket.h>
@@ -89,10 +95,15 @@ void RemoteStore::initConnection(Connection & conn)
         StringSink saved;
         TeeSource tee(conn.from, saved);
         try {
-            // The DisableSetOptions feature isn't in the `latest` constant because it is shared with the daemon,
-            // which only adds the feature under certain conditions. Adding is easier than removing.
+            // The following features aren't in the `latest` constant because it is
+            // shared with the daemon, which only adds the features under certain conditions.
+            // Adding is easier than removing.
             auto localVersion = WorkerProto::latest;
             localVersion.features.insert(std::string{WorkerProto::featureDisableSetOptions});
+            localVersion.features.insert(std::string{WorkerProto::featureAddToStoreScanning});
+            localVersion.features.insert(std::string{WorkerProto::featureSubmitOutput});
+            if (!experimentalFeatureSettings.isEnabled(Xp::Provenance))
+                localVersion.features.erase(std::string(WorkerProto::featureProvenance));
 
             conn.protoVersion = WorkerProto::BasicClientConnection::handshake(conn.to, tee, localVersion);
             if (conn.protoVersion.number < WorkerProto::minimum.number)
@@ -108,6 +119,13 @@ void RemoteStore::initConnection(Connection & conn)
             throw Error("protocol mismatch, got '%s'", chomp(saved.s));
         }
 
+        if (conn.protoVersion.features.contains(WorkerProto::featureOpenTelemetry)) {
+            /* Send our trace context so that the daemon can parent
+               its spans under ours. */
+            conn.to << getTraceparent(logger->getTraceContext(0));
+            conn.to.flush();
+        }
+
         static_cast<WorkerProto::ClientHandshakeInfo &>(conn) = conn.postHandshake(*this);
 
         for (auto & feature : conn.protoVersion.features)
@@ -117,7 +135,8 @@ void RemoteStore::initConnection(Connection & conn)
         if (ex)
             std::rethrow_exception(ex);
     } catch (Error & e) {
-        throw Error("cannot open connection to remote store '%s': %s", config.getHumanReadableURI(), e.what());
+        throw Error(
+            "cannot open connection to remote store '%s': %s", config.getHumanReadableURI(), Uncolored(e.message()));
     }
 
     if (!conn.protoVersion.features.contains(WorkerProto::featureDisableSetOptions))
@@ -126,11 +145,12 @@ void RemoteStore::initConnection(Connection & conn)
 
 void RemoteStore::setOptions(Connection & conn)
 {
-    conn.to << WorkerProto::Op::SetOptions << settings.keepFailed << settings.getWorkerSettings().keepGoing
-            << settings.getWorkerSettings().tryFallback << verbosity << settings.getWorkerSettings().maxBuildJobs
-            << settings.getWorkerSettings().maxSilentTime << true << (settings.verboseBuild ? lvlError : lvlVomit)
-            << 0 // obsolete log type
-            << 0 /* obsolete print build trace */
+    conn.startOp(WorkerProto::Op::SetOptions);
+    conn.to << settings.keepFailed << settings.getWorkerSettings().keepGoing << settings.getWorkerSettings().tryFallback
+            << std::to_underlying(verbosity) << settings.getWorkerSettings().maxBuildJobs
+            << settings.getWorkerSettings().maxSilentTime << true
+            << std::to_underlying(settings.verboseBuild ? lvlError : lvlVomit) << 0 // obsolete log type
+            << 0                                                                    /* obsolete print build trace */
             << settings.getLocalSettings().buildCores << settings.getWorkerSettings().useSubstitutes;
 
     std::map<std::string, nix::Config::SettingInfo> overrides;
@@ -145,6 +165,7 @@ void RemoteStore::setOptions(Connection & conn)
     overrides.erase(settings.getWorkerSettings().useSubstitutes.name);
     overrides.erase(loggerSettings.showTrace.name);
     overrides.erase(experimentalFeatureSettings.experimentalFeatures.name);
+    overrides.erase(settings.useXDGBaseDirectories.name);
     overrides.erase("plugin-files");
     conn.to << overrides.size();
     for (auto & i : overrides)
@@ -181,7 +202,7 @@ void RemoteStore::setOptions()
 bool RemoteStore::isValidPathUncached(const StorePath & path)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::IsValidPath;
+    conn->startOp(WorkerProto::Op::IsValidPath);
     WorkerProto::write(*this, *conn, path);
     conn.processStderr();
     return readInt(conn->from);
@@ -196,7 +217,7 @@ StorePathSet RemoteStore::queryValidPaths(const StorePathSet & paths, Substitute
 StorePathSet RemoteStore::queryAllValidPaths()
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::QueryAllValidPaths;
+    conn->startOp(WorkerProto::Op::QueryAllValidPaths);
     conn.processStderr();
     return WorkerProto::Serialise<StorePathSet>::read(*this, *conn);
 }
@@ -204,7 +225,7 @@ StorePathSet RemoteStore::queryAllValidPaths()
 StorePathSet RemoteStore::querySubstitutablePaths(const StorePathSet & paths)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::QuerySubstitutablePaths;
+    conn->startOp(WorkerProto::Op::QuerySubstitutablePaths);
     WorkerProto::write(*this, *conn, paths);
     conn.processStderr();
     return WorkerProto::Serialise<StorePathSet>::read(*this, *conn);
@@ -217,7 +238,7 @@ void RemoteStore::querySubstitutablePathInfos(const StorePathCAMap & pathsMap, S
 
     auto conn(getConnection());
 
-    conn->to << WorkerProto::Op::QuerySubstitutablePathInfos;
+    conn->startOp(WorkerProto::Op::QuerySubstitutablePathInfos);
     if (conn->protoVersion.number < WorkerProto::Version::Number{1, 22}) {
         StorePathSet paths;
         for (auto & path : pathsMap)
@@ -253,10 +274,84 @@ void RemoteStore::queryPathInfoUncached(
     }
 }
 
+asio::awaitable<void> RemoteStore::queryPathInfos(
+    const std::set<StorePath> & paths,
+    fun<void(std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>>)> callback)
+{
+    /* Filter out paths that we already have cached. */
+    StorePathSet uncached;
+    {
+        std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> cached;
+        for (auto & path : paths) {
+            if (auto r = queryPathInfoFromClientCache(path))
+                cached.emplace_back(path, *r);
+            else
+                uncached.insert(path);
+        }
+        if (!cached.empty())
+            callback(std::move(cached));
+    }
+
+    if (uncached.empty())
+        co_return;
+
+    {
+        std::optional<ConnectionHandle> conn_(getConnection());
+        auto & conn = *conn_;
+
+        if (conn->protoVersion.features.contains(WorkerProto::featureQueryPathInfos)) {
+            auto cacheResult = [&](const StorePath & path, std::shared_ptr<const ValidPathInfo> info) {
+                if (pathInfoCache)
+                    pathInfoCache->lock()->upsert(path, PathInfoCacheValue{.value = info});
+            };
+
+            conn->startOp(WorkerProto::Op::QueryPathInfos);
+            WorkerProto::write(*this, *conn, uncached);
+            conn.processStderr();
+
+            /* Read the infos for the valid paths. Paths not reported
+               by the daemon are invalid. */
+            auto todo = uncached;
+            auto n = readNum<size_t>(conn->from);
+            std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> results;
+            for (size_t i = 0; i < n; i++) {
+                auto info =
+                    std::make_shared<const ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
+                if (!todo.erase(info->path))
+                    throw Error("daemon returned path info for unexpected path '%s'", printStorePath(info->path));
+                cacheResult(info->path, info);
+                results.emplace_back(info->path, info);
+            }
+
+            for (auto & path : todo) {
+                cacheResult(path, nullptr);
+                results.emplace_back(path, nullptr);
+            }
+
+            /* Release the connection before invoking the callback,
+               which may use this store again (e.g. computeFSClosure()
+               recursively calls queryPathInfos() from it). Holding
+               the connection would deadlock once the connection pool
+               is exhausted. */
+            conn_.reset();
+
+            callback(std::move(results));
+
+            co_return;
+        }
+
+        /* Release the connection to prevent the fallback below from
+           deadlocking on the connection pool. */
+    }
+
+    /* Fallback for daemons that don't support the batched operation. */
+    co_await Store::queryPathInfos(uncached, std::move(callback));
+}
+
 void RemoteStore::queryReferrers(const StorePath & path, StorePathSet & referrers)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::QueryReferrers;
+    conn->startOp(WorkerProto::Op::QueryReferrers);
     WorkerProto::write(*this, *conn, path);
     conn.processStderr();
     for (auto & i : WorkerProto::Serialise<StorePathSet>::read(*this, *conn))
@@ -266,7 +361,7 @@ void RemoteStore::queryReferrers(const StorePath & path, StorePathSet & referrer
 StorePathSet RemoteStore::queryValidDerivers(const StorePath & path)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::QueryValidDerivers;
+    conn->startOp(WorkerProto::Op::QueryValidDerivers);
     WorkerProto::write(*this, *conn, path);
     conn.processStderr();
     return WorkerProto::Serialise<StorePathSet>::read(*this, *conn);
@@ -278,7 +373,7 @@ StorePathSet RemoteStore::queryDerivationOutputs(const StorePath & path)
         return Store::queryDerivationOutputs(path);
     }
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::QueryDerivationOutputs;
+    conn->startOp(WorkerProto::Op::QueryDerivationOutputs);
     WorkerProto::write(*this, *conn, path);
     conn.processStderr();
     return WorkerProto::Serialise<StorePathSet>::read(*this, *conn);
@@ -290,7 +385,7 @@ RemoteStore::queryPartialDerivationOutputMap(const StorePath & path, Store * eva
     if (WorkerProto::Version::Number::fromWire(getProtocol()) >= WorkerProto::Version::Number{1, 22}) {
         if (!evalStore_) {
             auto conn(getConnection());
-            conn->to << WorkerProto::Op::QueryDerivationOutputMap;
+            conn->startOp(WorkerProto::Op::QueryDerivationOutputMap);
             WorkerProto::write(*this, *conn, path);
             conn.processStderr();
             return WorkerProto::Serialise<std::map<std::string, std::optional<StorePath>>>::read(*this, *conn);
@@ -322,7 +417,8 @@ RemoteStore::queryPartialDerivationOutputMap(const StorePath & path, Store * eva
 std::optional<StorePath> RemoteStore::queryPathFromHashPart(const std::string & hashPart)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::QueryPathFromHashPart << hashPart;
+    conn->startOp(WorkerProto::Op::QueryPathFromHashPart);
+    conn->to << hashPart;
     conn.processStderr();
     return WorkerProto::Serialise<std::optional<StorePath>>::read(*this, *conn);
 }
@@ -333,16 +429,21 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
     ContentAddressMethod caMethod,
     HashAlgorithm hashAlgo,
     const StorePathSet & references,
-    RepairFlag repair)
+    RepairFlag repair,
+    std::shared_ptr<const Provenance> provenance)
 {
     std::optional<ConnectionHandle> conn_(getConnection());
     auto & conn = *conn_;
 
     if (conn->protoVersion >= WorkerProto::Version{.number = {1, 25}}) {
 
-        conn->to << WorkerProto::Op::AddToStore << name << caMethod.renderWithAlgo(hashAlgo);
+        conn->startOp(WorkerProto::Op::AddToStore);
+
+        conn->to << name << caMethod.renderWithAlgo(hashAlgo);
         WorkerProto::write(*this, *conn, references);
         conn->to << repair;
+        if (conn->protoVersion.features.contains(WorkerProto::featureProvenance))
+            conn->to << (provenance ? provenance->to_json_str() : "");
 
         // The dump source may invoke the store, so we need to make some room.
         connections->incCapacity();
@@ -351,7 +452,10 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
             conn.withFramedSink([&](Sink & sink) { dump.drainInto(sink); });
         }
 
-        return make_ref<ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
+        auto res = make_ref<ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
+        /* The remote has already temprooted the path for us. */
+        conn->tempRootsPinned.upsert(res->path, {});
+        return res;
     } else {
         if (repair)
             throw Error("repairing is not supported when building through the Nix daemon protocol < 1.25");
@@ -364,7 +468,8 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
                     name,
                     printHashAlgo(hashAlgo));
             std::string s = dump.drain();
-            conn->to << WorkerProto::Op::AddTextToStore << name << s;
+            conn->startOp(WorkerProto::Op::AddTextToStore);
+            conn->to << name << s;
             WorkerProto::write(*this, *conn, references);
             conn.processStderr();
             break;
@@ -374,7 +479,8 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
         case ContentAddressMethod::Raw::Git:
         default: {
             auto fim = caMethod.getFileIngestionMethod();
-            conn->to << WorkerProto::Op::AddToStore << name
+            conn->startOp(WorkerProto::Op::AddToStore);
+            conn->to << name
                      << ((hashAlgo == HashAlgorithm::SHA256 && fim == FileIngestionMethod::NixArchive)
                              ? 0
                              : 1) /* backwards compatibility hack */
@@ -420,26 +526,12 @@ StorePath RemoteStore::addToStoreFromDump(
     ContentAddressMethod hashMethod,
     HashAlgorithm hashAlgo,
     const StorePathSet & references,
-    RepairFlag repair)
+    RepairFlag repair,
+    std::shared_ptr<const Provenance> provenance)
 {
-    FileSerialisationMethod fsm;
-    switch (hashMethod.getFileIngestionMethod()) {
-    case FileIngestionMethod::Flat:
-        fsm = FileSerialisationMethod::Flat;
-        break;
-    case FileIngestionMethod::NixArchive:
-        fsm = FileSerialisationMethod::NixArchive;
-        break;
-    case FileIngestionMethod::Git:
-        // Use NAR; Git is not a serialization method
-        fsm = FileSerialisationMethod::NixArchive;
-        break;
-    default:
-        assert(false);
-    }
-    if (fsm != dumpMethod)
+    if (hashMethod.getFileSerialisationMethod() != dumpMethod)
         unsupported("RemoteStore::addToStoreFromDump doesn't support this `dumpMethod` `hashMethod` combination");
-    auto storePath = addCAToStore(dump, name, hashMethod, hashAlgo, references, repair)->path;
+    auto storePath = addCAToStore(dump, name, hashMethod, hashAlgo, references, repair, provenance)->path;
     invalidatePathInfoCacheFor(storePath);
     return storePath;
 }
@@ -448,14 +540,17 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
 {
     auto conn(getConnection());
 
-    conn->to << WorkerProto::Op::AddToStoreNar;
+    conn->startOp(WorkerProto::Op::AddToStoreNar);
     WorkerProto::write(*this, *conn, info.path);
     WorkerProto::write(*this, *conn, info.deriver);
     conn->to << info.narHash.to_string(HashFormat::Base16, false);
     WorkerProto::write(*this, *conn, info.references);
     conn->to << info.registrationTime << info.narSize << info.ultimate;
     WorkerProto::write(*this, *conn, info.sigs);
-    conn->to << renderContentAddress(info.ca) << repair << !checkSigs;
+    conn->to << renderContentAddress(info.ca);
+    if (conn->protoVersion.features.contains(WorkerProto::featureProvenance))
+        conn->to << (info.provenance ? info.provenance->to_json_str() : "");
+    conn->to << repair << !checkSigs;
 
     if (conn->protoVersion >= WorkerProto::Version{.number = {1, 23}}) {
         conn.withFramedSink([&](Sink & sink) { copyNAR(source, sink); });
@@ -465,6 +560,9 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
         copyNAR(source, conn->to);
         conn.processStderr(0, nullptr);
     }
+
+    /* If the calls above succeeded, the remote has registered the path as a temproot for us. */
+    conn->tempRootsPinned.upsert(info.path, {});
 }
 
 void RemoteStore::addMultipleToStore(
@@ -483,6 +581,7 @@ void RemoteStore::addMultipleToStore(
         bytesExpected += pathInfo.narSize;
     }
     act.setExpected(actCopyPath, bytesExpected);
+    std::vector<StorePath> processedPaths;
 
     auto source = sinkToSource([&](Sink & sink) {
         size_t nrTotal = pathsToCopy.size();
@@ -497,24 +596,73 @@ void RemoteStore::addMultipleToStore(
                 *this,
                 WorkerProto::WriteConn{
                     .to = sink,
-                    .version = {.number = {.major = 1, .minor = 16}},
+                    .version = conn->protoVersion.features.contains(WorkerProto::featureVersionedAddToStoreMultiple)
+                                   ? conn->protoVersion
+                                   : WorkerProto::Version{.number = {.major = 1, .minor = 16}},
                 },
                 pathInfo);
             pathSource->drainInto(sink);
+            processedPaths.push_back(pathInfo.path);
             pathsToCopy.pop_back();
         }
     });
 
-    conn->to << WorkerProto::Op::AddMultipleToStore << repair << !checkSigs;
+    conn->startOp(WorkerProto::Op::AddMultipleToStore);
+
+    conn->to << repair << !checkSigs;
     conn.withFramedSink([&](Sink & sink) { source->drainInto(sink); });
+    /* The remote has pinned the paths for us if the call above succeeded. */
+    for (const auto & path : processedPaths)
+        conn->tempRootsPinned.upsert(path, {});
 }
 
-void RemoteStore::registerDrvOutput(const Realisation & info)
+void RemoteStore::registerDrvOutputUnchecked(const Realisation & info)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::RegisterDrvOutput;
+    conn->startOp(WorkerProto::Op::RegisterDrvOutput);
     WorkerProto::write(*this, *conn, info);
     conn.processStderr();
+}
+
+void RemoteStore::submitOutput(const SingleDerivedPath & path, const OutputName & output)
+{
+    auto conn(getConnection());
+    if (!conn->protoVersion.features.contains(WorkerProto::featureSubmitOutput))
+        throw Error(
+            "the daemon does not support SubmitOutput, perhaps this is not in a derivation with the `builder-rpc-v0` feature?");
+
+    conn->startOp(WorkerProto::Op::SubmitOutput);
+    WorkerProto::Serialise<SingleDerivedPath>::write(*this, *conn, path);
+    conn->to << output;
+    conn.processStderr();
+    readInt(conn->from);
+}
+
+ref<const ValidPathInfo> RemoteStore::addToStoreScanning(
+    Source & dump,
+    std::string_view name,
+    FileSerialisationMethod dumpMethod,
+    ContentAddressMethod hashMethod,
+    HashAlgorithm hashAlgo)
+{
+    if (hashMethod.getFileSerialisationMethod() != dumpMethod)
+        unsupported("RemoteStore::addToStoreScanning doesn't support this `dumpMethod` `hashMethod` combination");
+
+    auto conn(getConnection());
+    if (!conn->protoVersion.features.contains(WorkerProto::featureAddToStoreScanning))
+        throw Error("the daemon does not support AddToStoreScanning, perhaps this is not in a recursive-nix builder?");
+
+    conn->startOp(WorkerProto::Op::AddToStoreScanning);
+    conn->to << name << hashMethod.renderWithAlgo(hashAlgo);
+
+    // The dump source may invoke the store, so we need to make some room.
+    connections->incCapacity();
+    {
+        Finally cleanup([&]() { connections->decCapacity(); });
+        conn.withFramedSink([&](Sink & sink) { dump.drainInto(sink); });
+    }
+
+    return make_ref<ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
 }
 
 void RemoteStore::queryRealisationUncached(
@@ -530,7 +678,7 @@ void RemoteStore::queryRealisationUncached(
             return callback(nullptr);
         }
 
-        conn->to << WorkerProto::Op::QueryRealisation;
+        conn->startOp(WorkerProto::Op::QueryRealisation);
         WorkerProto::write(*this, *conn, id);
         conn.processStderr();
 
@@ -545,60 +693,95 @@ void RemoteStore::queryRealisationUncached(
     }
 }
 
-void RemoteStore::copyDrvsFromEvalStore(const std::vector<DerivedPath> & paths, std::shared_ptr<Store> evalStore)
+struct RemoteBuilder : Builder
 {
-    if (evalStore && evalStore.get() != this) {
+    ref<RemoteStore> store;
+    std::shared_ptr<Store> evalStore;
+
+    RemoteBuilder(ref<RemoteStore> store, std::shared_ptr<Store> evalStore)
+        : store(store)
+        , evalStore(std::move(evalStore))
+    {
+    }
+
+private:
+
+    void copyDrvsFromEvalStore(const std::vector<DerivedPath> & paths);
+
+public:
+
+    void buildPaths(const std::vector<DerivedPath> & drvPaths, BuildMode buildMode) override;
+
+    std::vector<KeyedBuildResult>
+    buildPathsWithResults(const std::vector<DerivedPath> & paths, BuildMode buildMode) override;
+
+    BuildResult buildDerivation(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode) override;
+
+    void ensurePath(const StorePath & path) override;
+
+    /**
+     * The default instance would schedule the work on the client side, but
+     * for consistency with `buildPaths` and `buildDerivation` it should happen
+     * on the remote side.
+     *
+     * We make this fail for now so we can add implement this properly later
+     * without it being a breaking change.
+     */
+    void repairPath(const StorePath & path) override;
+};
+
+void RemoteBuilder::copyDrvsFromEvalStore(const std::vector<DerivedPath> & paths)
+{
+    if (evalStore && evalStore.get() != &*store) {
         /* The remote doesn't have a way to access evalStore, so copy
            the .drvs. */
-        RealisedPath::Set drvPaths2;
+        RealisedPath::Set drvPaths;
         for (const auto & i : paths) {
             std::visit(
                 overloaded{
                     [&](const DerivedPath::Opaque & bp) {
                         // Do nothing, path is hopefully there already
                     },
-                    [&](const DerivedPath::Built & bp) { drvPaths2.insert(bp.drvPath->getBaseStorePath()); },
+                    [&](const DerivedPath::Built & bp) { drvPaths.insert(bp.drvPath->getBaseStorePath()); },
                 },
                 i.raw());
         }
-        copyClosure(*evalStore, *this, drvPaths2);
+        copyClosure(*evalStore, *store, drvPaths);
     }
 }
 
-void RemoteStore::buildPaths(
-    const std::vector<DerivedPath> & drvPaths, BuildMode buildMode, std::shared_ptr<Store> evalStore)
+void RemoteBuilder::buildPaths(const std::vector<DerivedPath> & drvPaths, BuildMode buildMode)
 {
-    copyDrvsFromEvalStore(drvPaths, evalStore);
-
-    auto conn(getConnection());
-    conn->to << WorkerProto::Op::BuildPaths;
-    WorkerProto::write(*this, *conn, drvPaths);
+    copyDrvsFromEvalStore(drvPaths);
+    auto conn(store->getConnection());
+    conn->startOp(WorkerProto::Op::BuildPaths);
+    WorkerProto::write(*store, *conn, drvPaths);
     conn->to << buildMode;
     conn.processStderr();
     readInt(conn->from);
 }
 
-std::vector<KeyedBuildResult> RemoteStore::buildPathsWithResults(
-    const std::vector<DerivedPath> & paths, BuildMode buildMode, std::shared_ptr<Store> evalStore)
+std::vector<KeyedBuildResult>
+RemoteBuilder::buildPathsWithResults(const std::vector<DerivedPath> & paths, BuildMode buildMode)
 {
-    copyDrvsFromEvalStore(paths, evalStore);
+    copyDrvsFromEvalStore(paths);
 
-    std::optional<ConnectionHandle> conn_(getConnection());
+    std::optional<RemoteStore::ConnectionHandle> conn_(store->getConnection());
     auto & conn = *conn_;
 
     if (conn->protoVersion >= WorkerProto::Version{.number = {1, 34}}) {
-        conn->to << WorkerProto::Op::BuildPathsWithResults;
-        WorkerProto::write(*this, *conn, paths);
+        conn->startOp(WorkerProto::Op::BuildPathsWithResults);
+        WorkerProto::write(*store, *conn, paths);
         conn->to << buildMode;
         conn.processStderr();
-        return WorkerProto::Serialise<std::vector<KeyedBuildResult>>::read(*this, *conn);
+        return WorkerProto::Serialise<std::vector<KeyedBuildResult>>::read(*store, *conn);
     } else {
         // Avoid deadlock.
         conn_.reset();
 
         // Note: this throws an exception if a build/substitution
         // fails, but meh.
-        buildPaths(paths, buildMode, evalStore);
+        buildPaths(paths, buildMode);
 
         std::vector<KeyedBuildResult> results;
 
@@ -620,14 +803,14 @@ std::vector<KeyedBuildResult> RemoteStore::buildPathsWithResults(
                         };
 
                         OutputPathMap outputs;
-                        auto drvPath = resolveDerivedPath(*evalStore, *bfd.drvPath);
-                        auto built = resolveDerivedPath(*this, bfd, &*evalStore);
+                        auto drvPath = resolveDerivedPath(*store, *bfd.drvPath);
+                        auto built = resolveDerivedPath(*store, bfd);
                         for (auto & [output, outputPath] : built) {
                             auto outputId = DrvOutput{drvPath, output};
                             if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations)) {
-                                auto realisation = queryRealisation(outputId);
+                                auto realisation = store->queryRealisation(outputId);
                                 if (!realisation)
-                                    throw MissingRealisation(*this, outputId);
+                                    throw MissingRealisation(*store, outputId);
                                 success.builtOutputs.emplace(output, *realisation);
                             } else {
                                 success.builtOutputs.emplace(
@@ -651,33 +834,84 @@ std::vector<KeyedBuildResult> RemoteStore::buildPathsWithResults(
     }
 }
 
-BuildResult RemoteStore::buildDerivation(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode)
+BuildResult RemoteBuilder::buildDerivation(const StorePath & drvPath, const BasicDerivation & drv, BuildMode buildMode)
 {
-    auto conn(getConnection());
-    conn->putBuildDerivationRequest(*this, &conn.daemonException, drvPath, drv, buildMode);
+    auto conn(store->getConnection());
+    conn->putBuildDerivationRequest(*store, &conn.daemonException, drvPath, drv, buildMode);
     conn.processStderr();
-    return WorkerProto::Serialise<BuildResult>::read(*this, *conn);
+    return WorkerProto::Serialise<BuildResult>::read(*store, *conn);
 }
 
-void RemoteStore::ensurePath(const StorePath & path)
+void RemoteBuilder::ensurePath(const StorePath & path)
 {
-    auto conn(getConnection());
-    conn->to << WorkerProto::Op::EnsurePath;
-    WorkerProto::write(*this, *conn, path);
+    auto conn(store->getConnection());
+    conn->startOp(WorkerProto::Op::EnsurePath);
+    WorkerProto::write(*store, *conn, path);
     conn.processStderr();
     readInt(conn->from);
 }
 
+void RemoteBuilder::repairPath(const StorePath & path)
+{
+    throw Unsupported("operation 'repairPath' is not supported by store '%s'", store->config.getHumanReadableURI());
+}
+
+ref<Builder> RemoteStore::getBuilder(std::shared_ptr<Store> evalStore)
+{
+    return make_ref<RemoteBuilder>(
+        ref<RemoteStore>(std::dynamic_pointer_cast<RemoteStore>(shared_from_this())), std::move(evalStore));
+}
+
+void RemoteStore::addTempRoots(const StorePathSet & paths, bool skipIfSlow)
+{
+    if (paths.empty())
+        return;
+
+    auto conn(getConnection());
+
+    /* Temp roots persist for the duration of the connection, so skip
+       the paths that have already been pinned on it. */
+    StorePathSet todo;
+    for (auto & path : paths)
+        if (!conn->tempRootsPinned.get(path))
+            todo.insert(path);
+    if (todo.empty())
+        return;
+
+    if (conn->protoVersion.features.contains(WorkerProto::featureAddTempRoots)) {
+        conn->startOp(WorkerProto::Op::AddTempRoots);
+        WorkerProto::write(*this, *conn, todo);
+        conn.processStderr();
+        readInt(conn->from);
+    } else {
+        if (skipIfSlow)
+            return;
+        /* Fallback for daemons that don't support the batched
+           operation. Note that this is very slow for large sets of
+           paths on high-latency links, due to a network round-trip per
+           path. */
+        for (auto & path : todo)
+            conn->addTempRoot(*this, &conn.daemonException, path);
+    }
+
+    for (auto & path : todo)
+        conn->tempRootsPinned.upsert(path, {});
+}
+
 void RemoteStore::addTempRoot(const StorePath & path)
 {
+    /* Unlike the best-effort-implemented addTempRoots, addTempRoot is always supported. */
     auto conn(getConnection());
+    if (conn->tempRootsPinned.get(path))
+        return;
     conn->addTempRoot(*this, &conn.daemonException, path);
+    conn->tempRootsPinned.upsert(path, {});
 }
 
 Roots RemoteStore::findRoots(bool censor)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::FindRoots;
+    conn->startOp(WorkerProto::Op::FindRoots);
     conn.processStderr();
     size_t count = readNum<size_t>(conn->from);
     Roots result;
@@ -696,7 +930,7 @@ void RemoteStore::collectGarbage(const GCOptions & options, GCResults & results)
         conn->protoVersion.features.contains(WorkerProto::featureDeleteDeadSpecificReferrers);
 
     if (supportsDeleteSpecificReferrers) {
-        conn->to << WorkerProto::Op::CollectGarbage;
+        conn->startOp(WorkerProto::Op::CollectGarbage);
         WorkerProto::write(*this, *conn, options.action);
         WorkerProto::write(*this, *conn, options.pathsToDelete);
     } else {
@@ -713,7 +947,7 @@ void RemoteStore::collectGarbage(const GCOptions & options, GCResults & results)
                 [](const GCOptions::WholeStore & _) { return StorePathSet{}; },
             },
             options.pathsToDelete);
-        conn->to << WorkerProto::Op::CollectGarbage;
+        conn->startOp(WorkerProto::Op::CollectGarbage);
         WorkerProto::write(*this, *conn, options.action);
         WorkerProto::write(*this, *conn, paths);
     }
@@ -729,13 +963,13 @@ void RemoteStore::collectGarbage(const GCOptions & options, GCResults & results)
     results.bytesFreed = readLongLong(conn->from);
     readLongLong(conn->from); // obsolete
 
-    pathInfoCache->lock()->clear();
+    clearPathInfoCache();
 }
 
 void RemoteStore::optimiseStore()
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::OptimiseStore;
+    conn->startOp(WorkerProto::Op::OptimiseStore);
     conn.processStderr();
     readInt(conn->from);
 }
@@ -743,7 +977,8 @@ void RemoteStore::optimiseStore()
 bool RemoteStore::verifyStore(bool checkContents, RepairFlag repair)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::VerifyStore << checkContents << repair;
+    conn->startOp(WorkerProto::Op::VerifyStore);
+    conn->to << checkContents << repair;
     conn.processStderr();
     return readInt(conn->from);
 }
@@ -751,7 +986,7 @@ bool RemoteStore::verifyStore(bool checkContents, RepairFlag repair)
 void RemoteStore::addSignatures(const StorePath & storePath, const std::set<Signature> & sigs)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::AddSignatures;
+    conn->startOp(WorkerProto::Op::AddSignatures);
     WorkerProto::write(*this, *conn, storePath);
     WorkerProto::write(*this, *conn, sigs);
     conn.processStderr();
@@ -766,7 +1001,7 @@ MissingPaths RemoteStore::queryMissing(const std::vector<DerivedPath> & targets)
             // Don't hold the connection handle in the fallback case
             // to prevent a deadlock.
             goto fallback;
-        conn->to << WorkerProto::Op::QueryMissing;
+        conn->startOp(WorkerProto::Op::QueryMissing);
         WorkerProto::write(*this, *conn, targets);
         conn.processStderr();
         MissingPaths res;
@@ -784,10 +1019,21 @@ fallback:
 void RemoteStore::addBuildLog(const StorePath & drvPath, std::string_view log)
 {
     auto conn(getConnection());
-    conn->to << WorkerProto::Op::AddBuildLog << drvPath.to_string();
+    conn->startOp(WorkerProto::Op::AddBuildLog);
+    conn->to << drvPath.to_string();
     StringSource source(log);
     conn.withFramedSink([&](Sink & sink) { source.drainInto(sink); });
     readInt(conn->from);
+}
+
+std::vector<ActiveBuildInfo> RemoteStore::queryActiveBuilds()
+{
+    auto conn(getConnection());
+    if (!conn->protoVersion.features.count(WorkerProto::featureQueryActiveBuilds))
+        throw Error("remote store does not support querying active builds");
+    conn->startOp(WorkerProto::Op::QueryActiveBuilds);
+    conn.processStderr();
+    return nlohmann::json::parse(readString(conn->from)).get<std::vector<ActiveBuildInfo>>();
 }
 
 std::optional<std::string> RemoteStore::getVersion()

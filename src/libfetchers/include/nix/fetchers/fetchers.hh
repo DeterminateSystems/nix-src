@@ -50,22 +50,22 @@ public:
      *
      * The URL indicate which sort of fetcher, and provides information to that fetcher.
      */
-    static Input fromURL(const Settings & settings, const std::string & url, bool requireTree = true);
+    static Input fromURL(const std::string & url, bool requireTree = true);
 
-    static Input fromURL(const Settings & settings, const ParsedURL & url, bool requireTree = true);
+    static Input fromURL(const ParsedURL & url, bool requireTree = true);
 
     /**
      * Create an `Input` from a an `Attrs`.
      *
      * The URL indicate which sort of fetcher, and provides information to that fetcher.
      */
-    static Input fromAttrs(const Settings & settings, Attrs && attrs);
+    static Input fromAttrs(Attrs && attrs);
 
-    ParsedURL toURL() const;
+    ParsedURL toURL(bool abbreviate = false) const;
 
-    std::string toURLString(const StringMap & extraQuery = {}) const;
+    std::string toURLString(const StringMap & extraQuery = {}, bool abbreviate = false) const;
 
-    std::string to_string() const;
+    std::string to_string(bool abbreviate = false) const;
 
     Attrs toAttrs() const;
 
@@ -100,7 +100,7 @@ public:
      */
     bool isFinal() const;
 
-    bool operator==(const Input & other) const noexcept;
+    bool operator==(const Input & other) const;
 
     bool operator<(const Input & other) const
     {
@@ -113,7 +113,7 @@ public:
      * Fetch the entire input into the Nix store, returning the
      * location in the Nix store and the locked input.
      */
-    std::pair<StorePath, Input> fetchToStore(const Settings & settings, Store & store) const;
+    std::tuple<StorePath, ref<SourceAccessor>, Input> fetchToStore(const Settings & settings, Store & store) const;
 
     /**
      * Check the locking attributes in `result` against
@@ -189,10 +189,9 @@ struct InputScheme
 {
     virtual ~InputScheme() {}
 
-    virtual std::optional<Input>
-    inputFromURL(const Settings & settings, const ParsedURL & url, bool requireTree) const = 0;
+    virtual std::optional<Input> inputFromURL(const ParsedURL & url, bool requireTree) const = 0;
 
-    virtual std::optional<Input> inputFromAttrs(const Settings & settings, const Attrs & attrs) const = 0;
+    virtual std::optional<Input> inputFromAttrs(const Attrs & attrs) const = 0;
 
     /**
      * What is the name of the scheme?
@@ -225,7 +224,7 @@ struct InputScheme
      */
     virtual const std::map<std::string, AttributeInfo> & allowedAttrs() const = 0;
 
-    virtual ParsedURL toURL(const Input & input) const;
+    virtual ParsedURL toURL(const Input & input, bool abbreviate = false) const;
 
     virtual Input applyOverrides(const Input & input, std::optional<std::string> ref, std::optional<Hash> rev) const;
 
@@ -240,8 +239,19 @@ struct InputScheme
         std::string_view contents,
         std::optional<std::string> commitMsg) const;
 
+    virtual std::optional<std::pair<ref<SourceAccessor>, Input>>
+    getAccessor(const Settings & settings, Store & store, const Input & input, bool fastOnly) const
+    {
+        if (fastOnly)
+            return std::nullopt;
+        return getAccessor(settings, store, input);
+    }
+
     virtual std::pair<ref<SourceAccessor>, Input>
-    getAccessor(const Settings & settings, Store & store, const Input & input) const = 0;
+    getAccessor(const Settings & settings, Store & store, const Input & input) const
+    {
+        return getAccessor(settings, store, input, false).value();
+    }
 
     /**
      * Is this `InputScheme` part of an experimental feature?
@@ -268,6 +278,15 @@ struct InputScheme
         return std::nullopt;
     }
 
+    /**
+     * A URL for `path` if it is the root of a repository of this
+     * scheme, e.g. a directory containing `.git`.
+     */
+    virtual std::optional<ParsedURL> localRepoURL(const std::filesystem::path & path) const
+    {
+        return std::nullopt;
+    }
+
     virtual std::optional<std::string>
     getAccessToken(const fetchers::Settings & settings, const std::string & host, const std::string & url) const
     {
@@ -284,6 +303,13 @@ using InputSchemeMap = std::map<std::string_view, std::shared_ptr<InputScheme>>;
  */
 const InputSchemeMap & getAllInputSchemes();
 
+/**
+ * Schemes are tried in name order, so a directory that holds more
+ * than one repository (e.g. `.git` and `.hg`) always resolves the
+ * same way.
+ */
+std::optional<ParsedURL> getLocalRepoURL(const std::filesystem::path & path);
+
 struct PublicKey
 {
     std::string type = "ssh-ed25519";
@@ -296,4 +322,4 @@ std::string publicKeys_to_string(const std::vector<PublicKey> &);
 
 } // namespace nix::fetchers
 
-JSON_IMPL(fetchers::PublicKey)
+JSON_IMPL(nix::fetchers::PublicKey)

@@ -1,4 +1,6 @@
 #include "nix/store/ssh.hh"
+
+#include "store-config-private.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/os-string.hh"
@@ -6,7 +8,59 @@
 #include "nix/util/exec.hh"
 #include "nix/util/base-n.hh"
 
+#include <array>
+#include <map>
+#include <vector>
+
 namespace nix {
+
+#ifndef _WIN32
+
+namespace {
+
+/**
+ * Resources of an `SSHMaster` that must be cleaned up on exit.
+ */
+struct MasterResources
+{
+    /**
+     * The PID of the `ssh -M` process, or -1 if it's not running.
+     */
+    pid_t pid = -1;
+
+    std::filesystem::path tmpDir;
+};
+
+/**
+ * The resources of the `SSHMaster`s that haven't been destroyed yet.
+ * quickExit() kills their master processes and deletes their
+ * temporary directories, since an `SSHMaster` may never be destroyed
+ * (e.g. if a reference to the store that owns it is leaked), and its
+ * `ssh -M -N` process would otherwise keep running after we exit.
+ */
+Sync<std::map<const SSHMaster *, MasterResources>> & liveMasters()
+{
+    /* Leaked, so that it's never destroyed by static destructors. */
+    static auto & masters = []() -> auto & {
+        auto & masters = *new Sync<std::map<const SSHMaster *, MasterResources>>;
+        atQuickExit([&masters]() {
+            for (auto & [_, res] : *masters.lock()) {
+                if (res.pid != -1)
+                    ::kill(res.pid, SIGKILL);
+                /* Note: not using deletePath(), since that throws
+                   if we're exiting because of an interrupt. */
+                std::error_code ec;
+                std::filesystem::remove_all(res.tmpDir, ec);
+            }
+        });
+        return masters;
+    }();
+    return masters;
+}
+
+} // namespace
+
+#endif
 
 static std::string parsePublicHostKey(std::string_view host, std::string_view sshPublicHostKey)
 {
@@ -54,6 +108,12 @@ static void checkValidAuthority(const ParsedURL::Authority & authority)
     }
 }
 
+const std::filesystem::path & sshProgram()
+{
+    static const std::filesystem::path program = SSH_PROGRAM;
+    return program;
+}
+
 OsStrings getNixSshOpts()
 {
     std::string sshOpts = getEnv("NIX_SSHOPTS").value_or("");
@@ -87,23 +147,45 @@ SSHMaster::SSHMaster(
     , useMaster(useMaster && !fakeSSH)
     , compress(compress)
     , logFD(logFD)
-    , tmpDir(make_ref<AutoDelete>(createTempDir("", "nix", 0700)))
+    , tmpDir(
+          this->useMaster || !this->sshPublicHostKey.empty()
+              ? std::make_shared<AutoDelete>(createTempDir("", "nix", 0700))
+              : nullptr)
+    , knownHostsFile([&]() -> std::optional<std::filesystem::path> {
+        if (this->sshPublicHostKey.empty())
+            return std::nullopt;
+        auto fileName = tmpDir->path() / "host-key";
+        writeFile(fileName, this->authority.host + " " + this->sshPublicHostKey + "\n");
+        return fileName;
+    }())
 {
     checkValidAuthority(authority);
+
+#ifndef _WIN32
+    if (tmpDir)
+        liveMasters().lock()->emplace(this, MasterResources{.tmpDir = tmpDir->path()});
+#endif
 }
 
-void SSHMaster::addCommonSSHOpts(OsStrings & args)
+SSHMaster::~SSHMaster()
+{
+    /* Our members clean up the master process and the temporary
+       directory. */
+#ifndef _WIN32
+    if (tmpDir)
+        liveMasters().lock()->erase(this);
+#endif
+}
+
+void SSHMaster::addCommonSSHOpts(OsStrings & args, std::optional<std::filesystem::path> socketPath)
 {
     auto sshArgs = getNixSshOpts();
     args.insert(args.end(), sshArgs.begin(), sshArgs.end());
 
     if (keyFile)
         args.insert(args.end(), {OS_STR("-i"), keyFile->native()});
-    if (!sshPublicHostKey.empty()) {
-        std::filesystem::path fileName = tmpDir->path() / "host-key";
-        writeFile(fileName, authority.host + " " + sshPublicHostKey + "\n");
-        args.insert(args.end(), {OS_STR("-oUserKnownHostsFile=") + fileName.native()});
-    }
+    if (knownHostsFile)
+        args.insert(args.end(), {OS_STR("-oUserKnownHostsFile=") + knownHostsFile->native()});
     if (compress)
         args.push_back(OS_STR("-C"));
 
@@ -116,100 +198,107 @@ void SSHMaster::addCommonSSHOpts(OsStrings & args)
     // the remote session won't be garbled if the local command is slow.
     args.push_back(OS_STR("-oPermitLocalCommand=yes"));
     args.push_back(OS_STR("-oLocalCommand=echo started"));
+    args.insert(args.end(), {OS_STR("-S"), socketPath ? socketPath->native() : OS_STR("none")});
 }
 
-bool SSHMaster::isMasterRunning()
+bool SSHMaster::isMasterRunning(std::filesystem::path socketPath)
 {
-    OsStrings args = {OS_STR("-O"), OS_STR("check"), string_to_os_string(hostnameAndUser)};
-    addCommonSSHOpts(args);
+    assert(useMaster);
 
-    auto res = runProgram(RunOptions{.program = "ssh", .args = std::move(args), .mergeStderrToStdout = true});
+    OsStrings args = {OS_STR("-O"), OS_STR("check"), string_to_os_string(hostnameAndUser)};
+    addCommonSSHOpts(args, socketPath);
+
+    auto res = runProgram(
+        RunOptions{
+            .spawnOptions = {.program = sshProgram(), .args = std::move(args)},
+            .mergeStderrToStdout = true,
+        });
     return res.first == 0;
 }
 
-Strings createSSHEnv()
+static OsStringMap createSSHEnv()
 {
-    // Copy the environment and set SHELL=/bin/sh
-    StringMap env = getEnv();
+    // Copy the environment and set SHELL to the configured sh
+    OsStringMap env = getEnvOs();
 
     // SSH will invoke the "user" shell for -oLocalCommand, but that means
     // $SHELL. To keep things simple and avoid potential issues with other
-    // shells, we set it to /bin/sh.
+    // shells, we set it to the configured POSIX shell.
     // Technically, we don't need that, and we could reinvoke ourselves to print
     // "started". Self-reinvocation is tricky with library consumers, but mostly
     // solved; refer to the development history of nixExePath in libstore/globals.cc.
-    env.insert_or_assign("SHELL", "/bin/sh");
+    env.insert_or_assign(OS_STR("SHELL"), shProgram().native());
 
-    Strings r;
-    for (auto & [k, v] : env) {
-        r.push_back(k + "=" + v);
-    }
-
-    return r;
+    return env;
 }
 
 std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && command, OsStrings && extraSshArgs)
 {
-#ifdef _WIN32 // TODO re-enable on Windows, once we can start processes.
-    throw UnimplementedError("cannot yet SSH on windows because spawning processes is not yet implemented");
-#else
-    std::filesystem::path socketPath = startMaster();
+    auto socketPath = startMaster();
 
     Pipe in, out;
     in.create();
     out.create();
 
     auto conn = std::make_unique<Connection>();
-    ProcessOptions options;
-    options.dieWithParent = false;
 
     std::unique_ptr<Logger::Suspension> loggerSuspension;
     if (!fakeSSH && !useMaster) {
         loggerSuspension = std::make_unique<Logger::Suspension>(logger->suspend());
     }
 
-    conn->sshPid = startProcess(
-        [&]() {
-            restoreProcessContext();
+    OsStrings args;
+    std::filesystem::path program;
 
-            close(in.writeSide.get());
-            close(out.readSide.get());
-
-            if (dup2(in.readSide.get(), STDIN_FILENO) == -1)
-                throw SysError("duping over stdin");
-            if (dup2(out.writeSide.get(), STDOUT_FILENO) == -1)
-                throw SysError("duping over stdout");
-            if (logFD != -1 && dup2(logFD, STDERR_FILENO) == -1)
-                throw SysError("duping over stderr");
-
-            OsStrings args;
-
-            if (!fakeSSH) {
-                args = {"ssh", hostnameAndUser.c_str(), "-x"};
-                addCommonSSHOpts(args);
-                if (!socketPath.empty())
-                    args.insert(args.end(), {"-S", socketPath.string()});
-                if (verbosity >= lvlChatty)
-                    args.push_back("-v");
-                args.splice(args.end(), std::move(extraSshArgs));
-                args.push_back("--");
+    if (!fakeSSH) {
+        program = sshProgram();
+        args = {string_to_os_string(hostnameAndUser), OS_STR("-x")};
+        addCommonSSHOpts(args, socketPath);
+        if (verbosity >= lvlChatty)
+            args.push_back(OS_STR("-v"));
+        args.splice(args.end(), std::move(extraSshArgs));
+        // Override LocalCommand to no-op on command SSHs; master
+        // already consumed "started". On fallback, "echo started"
+        // would leak into the nix protocol stream. #441
+        if (useMaster) {
+            for (auto & arg : args) {
+                if (arg.starts_with(OS_STR("-oLocalCommand="))) {
+                    arg = OS_STR("-oLocalCommand=true");
+                }
             }
+        }
+        args.push_back(OS_STR("--"));
+    } else {
+        program = command.front();
+        command.pop_front();
+    }
 
-            args.splice(args.end(), std::move(command));
-            auto env = createSSHEnv();
-            nix::execvpe(args.begin()->c_str(), stringsToCharPtrs(args).data(), stringsToCharPtrs(env).data());
+    args.splice(args.end(), std::move(command));
 
-            // could not exec ssh/bash
-            throw SysError("unable to execute '%s'", args.front());
+    std::vector<FdRedirection> fdr = {
+        {.from = in.readSide.get(), .to = FdRedirection::stdInput},
+        {.from = out.writeSide.get(), .to = FdRedirection::stdOut},
+    };
+
+    if (logFD != INVALID_DESCRIPTOR)
+        fdr.push_back({.from = logFD, .to = FdRedirection::stdError});
+
+    conn->sshPid = spawnProgram(
+        {
+            .program = std::move(program),
+            .lookupPath = true,
+            .args = std::move(args),
+            .environment = createSSHEnv(),
+            .dieWithParent = false,
         },
-        options);
+        fdr);
 
-    in.readSide = INVALID_DESCRIPTOR;
-    out.writeSide = INVALID_DESCRIPTOR;
+    in.readSide.close();
+    out.writeSide.close();
 
-    // Wait for the SSH connection to be established,
-    // So that we don't overwrite the password prompt with our progress bar.
-    if (!fakeSSH && !useMaster && !isMasterRunning()) {
+    // Skip readLine when useMaster: SSH connects via master socket, or
+    // falls back to direct connection where LocalCommand is now a no-op.
+    if (!fakeSSH && !useMaster && !(socketPath && isMasterRunning(*socketPath))) {
         std::string reply;
         try {
             reply = readLine(out.readSide.get());
@@ -225,56 +314,83 @@ std::unique_ptr<SSHMaster::Connection> SSHMaster::startCommand(OsStrings && comm
     conn->out = std::move(out.readSide);
     conn->in = std::move(in.writeSide);
 
-    return conn;
+    /* Without real SSH, the child *is* the remote program (e.g.
+       `nix-daemon --stdio`), rather than an `ssh` client that we can
+       kill without affecting the remote side. So on teardown, give
+       it a chance to exit by itself after it sees EOF on its stdin,
+       e.g. to export its telemetry, instead of killing it right
+       away. */
+#ifndef _WIN32
+    if (fakeSSH) {
+        conn->sshPid.setKillSignal(0);
+        conn->sshPid.setKillTimeout(std::chrono::seconds(10));
+    }
 #endif
+
+    return conn;
 }
 
-#ifndef _WIN32 // TODO re-enable on Windows, once we can start processes.
-
-std::filesystem::path SSHMaster::startMaster()
+std::optional<std::filesystem::path> SSHMaster::startMaster()
 {
     if (!useMaster)
-        return {};
+        return std::nullopt;
 
     auto state(state_.lock());
 
-    if (state->sshMaster != INVALID_DESCRIPTOR)
+#ifndef _WIN32
+    // Check if the master is still alive before returning the cached socket.
+    if (state->sshMaster != INVALID_DESCRIPTOR) {
+        /* Hold the registry lock while checking, since isAlive()
+           reaps the master if it has exited, after which its PID may
+           be reused. */
+        auto masters(liveMasters().lock());
+        if (state->sshMaster.isAlive())
+            return state->socketPath;
+        masters->at(this).pid = -1;
+    }
+#else
+    if (state->sshMaster)
         return state->socketPath;
+#endif
 
+    assert(tmpDir);
     state->socketPath = tmpDir->path() / "ssh.sock";
 
     Pipe out;
     out.create();
 
-    ProcessOptions options;
-    options.dieWithParent = false;
-
     auto suspension = logger->suspend();
 
-    if (isMasterRunning())
+    if (isMasterRunning(state->socketPath))
         return state->socketPath;
 
-    state->sshMaster = startProcess(
-        [&]() {
-            restoreProcessContext();
+    OsStrings args = {
+        string_to_os_string(hostnameAndUser),
+        OS_STR("-M"),
+        OS_STR("-N"),
+        OS_STR("-oControlPersist=no"),
+    };
+    if (verbosity >= lvlChatty)
+        args.push_back(OS_STR("-v"));
+    addCommonSSHOpts(args, state->socketPath);
 
-            close(out.readSide.get());
-
-            if (dup2(out.writeSide.get(), STDOUT_FILENO) == -1)
-                throw SysError("duping over stdout");
-
-            OsStrings args = {"ssh", hostnameAndUser.c_str(), "-M", "-N", "-S", state->socketPath.string()};
-            if (verbosity >= lvlChatty)
-                args.push_back("-v");
-            addCommonSSHOpts(args);
-            auto env = createSSHEnv();
-            nix::execvpe(args.begin()->c_str(), stringsToCharPtrs(args).data(), stringsToCharPtrs(env).data());
-
-            throw SysError("unable to execute '%s'", args.front());
+    state->sshMaster = spawnProgram(
+        {
+            .program = sshProgram(),
+            .lookupPath = true,
+            .args = std::move(args),
+            .environment = createSSHEnv(),
+            .dieWithParent = false,
         },
-        options);
+        std::to_array<FdRedirection>({
+            {.from = out.writeSide.get(), .to = FdRedirection::stdOut},
+        }));
 
-    out.writeSide = INVALID_DESCRIPTOR;
+#ifndef _WIN32
+    liveMasters().lock()->at(this).pid = state->sshMaster;
+#endif
+
+    out.writeSide.close();
 
     std::string reply;
     try {
@@ -289,8 +405,6 @@ std::filesystem::path SSHMaster::startMaster()
 
     return state->socketPath;
 }
-
-#endif
 
 void SSHMaster::Connection::trySetBufferSize(size_t size)
 {

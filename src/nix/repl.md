@@ -36,7 +36,7 @@ R""(
   Loading Installable ''...
   Added 1 variables.
 
-  # nix repl --extra-experimental-features 'flakes' nixpkgs
+  # nix repl nixpkgs
   Loading Installable 'flake:nixpkgs#'...
   Added 5 variables.
 
@@ -75,7 +75,7 @@ This command provides an interactive environment for evaluating Nix
 expressions. (REPL stands for 'read–eval–print loop'.)
 
 On startup, it loads the Nix expressions named *files* and adds them
-into the lexical scope. You can load addition files using the `:l
+into the lexical scope. You can load additional files using the `:l
 <filename>` command, or reload all files using `:r`.
 
 )""

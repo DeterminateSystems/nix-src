@@ -9,19 +9,56 @@
 namespace nix {
 
 class Store;
-template<typename Input>
-struct DerivationOptions;
-struct DerivationOutput;
 
-typedef std::map<std::string, DerivationOutput> DerivationOutputs;
+namespace derivation {
+template<typename Input>
+struct Options;
+struct Output;
+} // namespace derivation
 
 struct StructuredAttrs
 {
     static constexpr std::string_view envVarName{"__json"};
 
-    nlohmann::json::object_t structuredAttrs;
+    /**
+     * The structured attributes. This is always a JSON object; use
+     * `object()` to access it as a map. It's stored as a
+     * `nlohmann::json` rather than an `object_t` so that it can be
+     * serialised without copying.
+     */
+    nlohmann::json structuredAttrs = nlohmann::json::object();
 
-    bool operator==(const StructuredAttrs &) const = default;
+    /**
+     * The encoding we parsed, kept verbatim because it was not the
+     * canonical one `unparse` would produce. Derivations in the wild
+     * predate us caring about this, and their encoding is part of their
+     * identity, so we must be able to reproduce it exactly.
+     */
+    std::optional<std::string> verbatim;
+
+    /**
+     * Compares encodings, not just values, since that is what must
+     * round-trip. Dumping is only needed when exactly one side has a
+     * verbatim encoding to compare against.
+     */
+    bool operator==(const StructuredAttrs & other) const;
+
+    const nlohmann::json::object_t & object() const
+    {
+        return structuredAttrs.get_ref<const nlohmann::json::object_t &>();
+    }
+
+    nlohmann::json::object_t & object()
+    {
+        return structuredAttrs.get_ref<nlohmann::json::object_t &>();
+    }
+
+    /**
+     * Construct from a JSON value, which must be an object.
+     *
+     * @throws Error if `json` is not an object.
+     */
+    static StructuredAttrs fromJSON(nlohmann::json json);
 
     /**
      * Unconditionally parse from a JSON string. Used by `tryExtract`.
@@ -48,9 +85,9 @@ struct StructuredAttrs
 
     nlohmann::json::object_t prepareStructuredAttrs(
         Store & store,
-        const DerivationOptions<StorePath> & drvOptions,
+        const derivation::Options<StorePath> & drvOptions,
         const StorePathSet & inputPaths,
-        const DerivationOutputs & outputs) const;
+        const std::map<std::string, derivation::Output> & outputs) const;
 
     /**
      * As a convenience to bash scripts, write a shell file that

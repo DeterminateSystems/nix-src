@@ -1,3 +1,4 @@
+#include "nix/util/mounted-source-accessor.hh"
 #include "nix/util/users.hh"
 #include "nix/expr/eval-cache.hh"
 #include "nix/store/sqlite.hh"
@@ -45,9 +46,25 @@ create table if not exists Attributes (
 );
 )sql";
 
+static void prepareQueries(SQLite & db, SQLiteStmt & queryAttribute, SQLiteStmt & queryAttributes)
+{
+    queryAttribute.create(db, "select rowid, type, value, context from Attributes where parent = ? and name = ?");
+
+    // Note: `AttrCursor::maybeGetAttr()` relies on the names being sorted.
+    queryAttributes.create(db, "select name from Attributes where parent = ? order by name");
+}
+
 struct AttrDb
 {
     std::atomic_bool failed{false};
+
+    /**
+     * Whether this session has written to the database. The writes
+     * are done in a transaction on the main connection that is only
+     * committed at the end of the session, so they're not visible to
+     * the read connections.
+     */
+    std::atomic_bool written{false};
 
     const StoreDirConfig & cfg;
 
@@ -58,16 +75,80 @@ struct AttrDb
         SQLiteStmt insertAttributeWithContext;
         SQLiteStmt queryAttribute;
         SQLiteStmt queryAttributes;
+        SQLiteStmt upsertAttribute;
+        SQLiteStmt insertAttributeIfNotExists;
+        SQLiteStmt deleteMissingChildren;
         std::unique_ptr<SQLiteTxn> txn;
     };
 
     std::unique_ptr<Sync<State>> _state;
+
+    /**
+     * A connection used for lookups, so that lookups from different
+     * threads don't contend on the main connection.
+     */
+    struct ReadConn
+    {
+        SQLite db;
+        SQLiteStmt queryAttribute;
+        SQLiteStmt queryAttributes;
+
+        ReadConn(const std::filesystem::path & dbPath)
+        {
+            db = SQLite(dbPath, {.mode = SQLiteOpenMode::NoCreate, .useWAL = true});
+            db.exec("pragma mmap_size = 1073741824");
+            prepareQueries(db, queryAttribute, queryAttributes);
+            /* Keep a read transaction open, so that queries don't
+               each have to start one (which involves locking). */
+            db.exec("begin");
+        }
+    };
+
+    /**
+     * The path of the database, if we use read connections. This is
+     * only done in WAL mode, since otherwise readers would block the
+     * main connection's commit.
+     */
+    std::optional<std::filesystem::path> readDbPath;
+
+    /**
+     * The read connections, one per thread that does lookups. We
+     * don't use a `Pool` here, since contention on its lock is
+     * significant with many threads. Instead, each thread finds its
+     * connection in a thread-local list (see `getReadConn()`), keyed
+     * on `id` since an `AttrDb` may be destroyed before the thread.
+     */
+    Sync<std::vector<std::unique_ptr<ReadConn>>> readConns;
+
+    static inline std::atomic<uint64_t> nextId{0};
+
+    const uint64_t id;
+
+    /**
+     * Set if a read connection failed, in which case we only use the
+     * main connection.
+     */
+    std::atomic_bool readersFailed{false};
+
+    ReadConn & getReadConn()
+    {
+        static thread_local std::vector<std::pair<uint64_t, ReadConn *>> threadConns;
+        for (auto & [connId, conn] : threadConns)
+            if (connId == id)
+                return *conn;
+        auto conn = std::make_unique<ReadConn>(*readDbPath);
+        auto p = conn.get();
+        readConns.lock()->push_back(std::move(conn));
+        threadConns.emplace_back(id, p);
+        return *p;
+    }
 
     SymbolTable & symbols;
 
     AttrDb(const StoreDirConfig & cfg, const Hash & fingerprint, SymbolTable & symbols)
         : cfg(cfg)
         , _state(std::make_unique<Sync<State>>())
+        , id(nextId++)
         , symbols(symbols)
     {
         auto state(_state->lock());
@@ -87,17 +168,43 @@ struct AttrDb
         state->insertAttributeWithContext.create(
             state->db, "insert or replace into Attributes(parent, name, type, value, context) values (?, ?, ?, ?, ?)");
 
-        state->queryAttribute.create(
-            state->db, "select rowid, type, value, context from Attributes where parent = ? and name = ?");
+        prepareQueries(state->db, state->queryAttribute, state->queryAttributes);
 
-        state->queryAttributes.create(state->db, "select name from Attributes where parent = ?");
+        state->upsertAttribute.create(
+            state->db,
+            "insert into Attributes(parent, name, type, value) values (?, ?, ?, ?) "
+            "on conflict(parent, name) do update set type = excluded.type, value = excluded.value "
+            "returning rowid");
+
+        state->insertAttributeIfNotExists.create(
+            state->db, "insert or ignore into Attributes(parent, name, type, value) values (?, ?, ?, ?)");
+
+        state->deleteMissingChildren.create(state->db, "delete from Attributes where parent = ? and type = 3");
 
         state->txn = std::make_unique<SQLiteTxn>(state->db);
+
+        if (settings.useSQLiteWAL) {
+            /* Start the main transaction's read snapshot now, before
+               any read connection takes its own snapshot. Otherwise
+               the main connection would only get a snapshot at its
+               first write, which could then succeed even though
+               another process has committed changes that the read
+               connections didn't see (e.g. replacing a row whose row
+               ID we're holding). With an earlier snapshot, such a
+               write fails with SQLITE_BUSY_SNAPSHOT, which disables
+               the cache for this session. */
+            state->db.exec("select 1 from Attributes limit 1");
+            readDbPath = dbPath;
+        }
     }
 
     ~AttrDb()
     {
         try {
+            /* Close the read connections (discarding their
+               transactions) before committing, so they don't keep
+               the WAL from being checkpointed. */
+            readConns.lock()->clear();
             auto state(_state->lock());
             if (!failed && state->txn->active)
                 state->txn->commit();
@@ -112,6 +219,7 @@ struct AttrDb
     {
         if (failed)
             return 0;
+        written = true;
         try {
             return fun();
         } catch (SQLiteError &) {
@@ -126,18 +234,20 @@ struct AttrDb
         return doSQLite([&]() {
             auto state(_state->lock());
 
-            state->insertAttribute.use()
-                .apply(key.first)
-                .apply(symbols[key.second])
-                .apply(AttrType::FullAttrs)
-                .apply(0, false)
-                .exec();
-
-            AttrId rowId = state->db.getLastInsertedRowId();
+            // Seal the attribute names: we now know the complete set.
+            auto upsertAttribute(state->upsertAttribute.use()
+                                     .apply(key.first)
+                                     .apply(symbols[key.second])
+                                     .apply(AttrType::FullAttrs)
+                                     .apply(0, false));
+            upsertAttribute.next();
+            auto rowId = (AttrId) upsertAttribute.getInt(0);
             assert(rowId);
+            state->deleteMissingChildren.use().apply(rowId).exec();
 
+            // Insert children as placeholders, but don't replace existing entries
             for (auto & attr : attrs)
-                state->insertAttribute.use()
+                state->insertAttributeIfNotExists.use()
                     .apply(rowId)
                     .apply(symbols[attr])
                     .apply(AttrType::Placeholder)
@@ -296,9 +406,30 @@ struct AttrDb
 
     std::optional<std::pair<AttrId, AttrValue>> getAttr(AttrKey key)
     {
-        auto state(_state->lock());
+        /* The read connections don't see the writes done by this
+           session. Since writes can also delete rows (whose row IDs
+           may then be reused), we stop using the read connections
+           once this session has written anything. In practice, a
+           session that finds everything in the cache (i.e. the case
+           where parallel lookups matter) doesn't write. */
+        if (readDbPath && !readersFailed && !written) {
+            try {
+                auto & conn = getReadConn();
+                return queryAttr(conn.queryAttribute, conn.queryAttributes, key);
+            } catch (Error &) {
+                ignoreExceptionExceptInterrupt();
+                readersFailed = true;
+            }
+        }
 
-        auto queryAttribute(state->queryAttribute.use().apply(key.first).apply(symbols[key.second]));
+        auto state(_state->lock());
+        return queryAttr(state->queryAttribute, state->queryAttributes, key);
+    }
+
+    std::optional<std::pair<AttrId, AttrValue>>
+    queryAttr(SQLiteStmt & queryAttributeStmt, SQLiteStmt & queryAttributesStmt, AttrKey key)
+    {
+        auto queryAttribute(queryAttributeStmt.use().apply(key.first).apply(symbols[key.second]));
         if (!queryAttribute.next())
             return {};
 
@@ -311,7 +442,7 @@ struct AttrDb
         case AttrType::FullAttrs: {
             // FIXME: expensive, should separate this out.
             std::vector<Symbol> attrs;
-            auto queryAttributes(state->queryAttributes.use().apply(rowId));
+            auto queryAttributes(queryAttributesStmt.use().apply(rowId));
             while (queryAttributes.next())
                 attrs.emplace_back(symbols.create(queryAttributes.getStr(0)));
             return {{rowId, attrs}};
@@ -351,21 +482,49 @@ static std::shared_ptr<AttrDb> makeAttrDb(const StoreDirConfig & cfg, const Hash
     }
 }
 
+/**
+ * An expression that evaluates to the root value of an `EvalCache` by
+ * calling its root loader. See `EvalCache::rootLoaderExpr`.
+ */
+struct ExprRootLoader : Expr
+{
+    EvalCache::RootLoader rootLoader;
+
+    ExprRootLoader(EvalCache::RootLoader rootLoader)
+        : rootLoader(std::move(rootLoader))
+    {
+    }
+
+    void eval(EvalState & state, Env & env, Value & v) override;
+
+    void show(const SymbolTable & symbols, std::ostream & str) const override
+    {
+        str << "<root value>";
+    }
+};
+
+void ExprRootLoader::eval(EvalState & state, Env & env, Value & v)
+{
+    debug("getting root value");
+    auto res = rootLoader();
+    state.forceValue(*res, noPos);
+    v = *res;
+}
+
 EvalCache::EvalCache(
     std::optional<std::reference_wrapper<const Hash>> useCache, EvalState & state, RootLoader rootLoader)
     : db(useCache ? makeAttrDb(*state.store, *useCache, state.symbols) : nullptr)
     , state(state)
-    , rootLoader(rootLoader)
+    , rootLoaderExpr(std::make_unique<ExprRootLoader>(std::move(rootLoader)))
+    , rootValue(state.allocValue())
 {
+    (*rootValue)->mkThunk(&state.baseEnv, rootLoaderExpr.get());
 }
 
 Value * EvalCache::getRootValue()
 {
-    if (!value) {
-        debug("getting root value");
-        value = allocRootValue(rootLoader());
-    }
-    return *value;
+    state.forceValue(**rootValue, noPos);
+    return *rootValue;
 }
 
 ref<AttrCursor> EvalCache::getRoot()
@@ -380,7 +539,7 @@ AttrCursor::AttrCursor(
     , cachedValue(std::move(cachedValue))
 {
     if (value)
-        _value = allocRootValue(value);
+        *_value.lock() = RootValue(value);
 }
 
 AttrKey AttrCursor::getKey()
@@ -396,18 +555,35 @@ AttrKey AttrCursor::getKey()
 
 Value & AttrCursor::getValue()
 {
-    if (!_value) {
-        if (parent) {
-            auto & vParent = parent->first->getValue();
-            root->state.forceAttrs(vParent, noPos, "while searching for an attribute");
-            auto attr = vParent.attrs()->get(parent->second);
-            if (!attr)
-                throw Error("attribute '%s' is unexpectedly missing", getAttrPathStr());
-            _value = allocRootValue(attr->value);
-        } else
-            _value = allocRootValue(root->getRootValue());
+    {
+        auto value(_value.lock());
+        if (*value)
+            return ***value;
     }
-    return **_value;
+
+    /* Note: the lock must not be held while the value is being
+       evaluated: the evaluation may suspend the current fiber, and
+       another fiber on the same thread blocking on the lock would
+       then deadlock the fiber scheduler (fibers are pinned to their
+       thread, see `Executor::Worker`). Concurrent calls may therefore
+       both force the parent, which the thunk machinery deduplicates
+       (by suspending the fiber rather than blocking the thread), and
+       both look up the attribute, which is idempotent. */
+    Value * v;
+    if (parent) {
+        auto & vParent = parent->first->getValue();
+        root->state.forceAttrs(vParent, noPos, "while searching for an attribute");
+        auto attr = vParent.attrs()->get(parent->second);
+        if (!attr)
+            throw Error("attribute '%s' is unexpectedly missing", getAttrPathStr());
+        v = attr->value;
+    } else
+        v = root->getRootValue();
+
+    auto value(_value.lock());
+    if (!*value)
+        *value = RootValue(v);
+    return ***value;
 }
 
 void AttrCursor::fetchCachedValue()
@@ -418,21 +594,31 @@ void AttrCursor::fetchCachedValue()
         throw CachedEvalError(parent->first, parent->second);
 }
 
-AttrPath AttrCursor::getAttrPath() const
+AttrPath AttrCursor::getAttrPathRaw() const
 {
     if (parent) {
-        auto attrPath = parent->first->getAttrPath();
+        auto attrPath = parent->first->getAttrPathRaw();
         attrPath.push_back(parent->second);
         return attrPath;
     } else
         return {};
 }
 
-AttrPath AttrCursor::getAttrPath(Symbol name) const
+AttrPath AttrCursor::getAttrPath() const
 {
-    auto attrPath = getAttrPath();
+    return root->cleanupAttrPath(getAttrPathRaw());
+}
+
+AttrPath AttrCursor::getAttrPathRaw(Symbol name) const
+{
+    auto attrPath = getAttrPathRaw();
     attrPath.push_back(name);
     return attrPath;
+}
+
+AttrPath AttrCursor::getAttrPath(Symbol name) const
+{
+    return root->cleanupAttrPath(getAttrPathRaw(name));
 }
 
 std::string AttrCursor::getAttrPathStr() const
@@ -461,9 +647,13 @@ Value & AttrCursor::forceValue()
     }
 
     if (root->db && (!cachedValue || std::get_if<placeholder_t>(&cachedValue->second))) {
-        if (v.type() == nString)
-            cachedValue = {root->db->setString(getKey(), v.string_view(), v.context()), string_t{v.string_view(), {}}};
-        else if (v.type() == nPath) {
+        if (v.type() == nString) {
+            NixStringContext context;
+            copyContext(v, context);
+            cachedValue = {
+                root->db->setString(getKey(), v.string_view(), v.context()),
+                string_t{v.string_view(), std::move(context)}};
+        } else if (v.type() == nPath) {
             auto path = v.path().path;
             cachedValue = {root->db->setString(getKey(), path.abs()), string_t{path.abs(), {}}};
         } else if (v.type() == nBool)
@@ -496,9 +686,15 @@ std::shared_ptr<AttrCursor> AttrCursor::maybeGetAttr(Symbol name)
 
         if (cachedValue) {
             if (auto attrs = std::get_if<std::vector<Symbol>>(&cachedValue->second)) {
-                for (auto & attr : *attrs)
-                    if (attr == name)
-                        return std::make_shared<AttrCursor>(root, std::make_pair(ref(shared_from_this()), attr));
+                /* The attribute names are sorted (see `getAttrs()` and
+                   `AttrDb::getAttr()`), so do a binary search. */
+                auto & symbols = root->state.symbols;
+                std::string_view nameS = symbols[name];
+                auto i = std::lower_bound(attrs->begin(), attrs->end(), nameS, [&](Symbol a, std::string_view b) {
+                    return std::string_view(symbols[a]) < b;
+                });
+                if (i != attrs->end() && *i == name)
+                    return std::make_shared<AttrCursor>(root, std::make_pair(ref(shared_from_this()), *i));
                 return nullptr;
             } else if (std::get_if<placeholder_t>(&cachedValue->second)) {
                 auto attr = root->db->getAttr({cachedValue->first, name});
@@ -592,12 +788,19 @@ std::string AttrCursor::getString()
         }
     }
 
-    auto & v = forceValue();
+    const Value & v = forceValue();
+    const ValueType type = v.type();
 
-    if (v.type() != nString && v.type() != nPath)
-        root->state.error<TypeError>("'%s' is not a string but %s", getAttrPathStr(), showType(v)).debugThrow();
+    if (type == nString)
+        return std::string(v.string_view());
 
-    return v.type() == nString ? std::string(v.string_view()) : v.path().to_string();
+    if (type == nPath) {
+        const SourcePath sourcePath = v.path();
+        /* See the comment in libexpr/value-to-xml.cc about separate roots. */
+        return sourcePath.accessor == root->state.rootFS ? sourcePath.path.abs() : sourcePath.to_string();
+    }
+
+    root->state.error<TypeError>("'%s' is not a string but %s", getAttrPathStr(), showType(v)).debugThrow();
 }
 
 string_t AttrCursor::getStringWithContext()
@@ -608,19 +811,22 @@ string_t AttrCursor::getStringWithContext()
             if (auto s = std::get_if<string_t>(&cachedValue->second)) {
                 bool valid = true;
                 for (auto & c : s->second) {
-                    const StorePath & path = std::visit(
+                    const StorePath * path = std::visit(
                         overloaded{
-                            [&](const NixStringContextElem::DrvDeep & d) -> const StorePath & { return d.drvPath; },
-                            [&](const NixStringContextElem::Built & b) -> const StorePath & {
-                                return b.drvPath->getBaseStorePath();
+                            [&](const NixStringContextElem::DrvDeep & d) -> const StorePath * { return &d.drvPath; },
+                            [&](const NixStringContextElem::Built & b) -> const StorePath * {
+                                return &b.drvPath->getBaseStorePath();
                             },
-                            [&](const NixStringContextElem::Opaque & o) -> const StorePath & { return o.path; },
+                            [&](const NixStringContextElem::Opaque & o) -> const StorePath * { return &o.path; },
+                            [&](const NixStringContextElem::Path & p) -> const StorePath * { return nullptr; },
                         },
                         c.raw);
-                    root->state.store->addTempRoot(path);
-                    if (!root->state.store->isValidPath(path)) {
-                        valid = false;
-                        break;
+                    if (path) {
+                        root->state.store->addTempRoot(*path);
+                        if (!root->state.store->isValidPath(*path)) {
+                            valid = false;
+                            break;
+                        }
                     }
                 }
                 if (valid) {
@@ -632,16 +838,41 @@ string_t AttrCursor::getStringWithContext()
         }
     }
 
-    auto & v = forceValue();
+    const Value & v = forceValue();
+    const ValueType type = v.type();
 
-    if (v.type() == nString) {
+    if (type == nString) {
         NixStringContext context;
         copyContext(v, context);
         return {std::string{v.string_view()}, std::move(context)};
-    } else if (v.type() == nPath)
-        return {v.path().to_string(), {}};
-    else
-        root->state.error<TypeError>("'%s' is not a string but %s", getAttrPathStr(), showType(v)).debugThrow();
+    }
+
+    if (type == nPath) {
+        const SourcePath sourcePath = v.path();
+        const EvalState & state = root->state;
+
+        if (sourcePath.accessor == state.rootFS) {
+            if (!state.store->isInStore(sourcePath.path.abs()))
+                return {sourcePath.path.abs(), NixStringContext{}};
+
+            /* Admittedly, a bit of a hack. Since flakes used to be eagerly copied to the store, the caller could
+               rely on the fact that anything from flake trees was already in the store and didn't need to care about
+               context.
+               At the time of writing this hack, InstallableValue::toApp is the only caller and it uses
+               string context to figure out what "lazy" paths to fetch to the store. Paths by themselves don't have
+               context, but we can guess by looking up the "mount". */
+            auto [sp, _] = state.store->toStorePath(sourcePath.path.abs());
+            NixStringContext context;
+            if (state.storeFS->getMount(CanonPath(state.store->printStorePath(sp))))
+                context.insert(NixStringContextElem::Opaque{std::move(sp)});
+            return {sourcePath.path.abs(), context};
+        }
+
+        /* Only corepkgsFS paths will end up here for now. */
+        return {sourcePath.to_string(), {}};
+    }
+
+    root->state.error<TypeError>("'%s' is not a string but %s", getAttrPathStr(), showType(v)).debugThrow();
 }
 
 bool AttrCursor::getBool()
@@ -766,8 +997,10 @@ StorePath AttrCursor::forceDerivation()
         root->state.store->addTempRoot(drvPath);
         if (!root->state.store->isValidPath(drvPath)) {
             /* The eval cache contains 'drvPath', but the actual path has
-               been garbage-collected. So force it to be regenerated. */
+               been garbage-collected. So force it to be regenerated.
+               FIXME: we don't need to do this if the output paths are already valid or can be substituted. */
             aDrvPath->forceValue();
+            root->state.waitForPath(drvPath);
             if (!root->state.store->isValidPath(drvPath))
                 throw Error(
                     "don't know how to recreate store derivation '%s'!", root->state.store->printStorePath(drvPath));

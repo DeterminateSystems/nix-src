@@ -3,6 +3,7 @@
 
 #include "nix/util/args.hh"
 #include "nix/util/repair-flag.hh"
+#include "nix/util/terminal.hh"
 
 namespace nix {
 
@@ -43,7 +44,7 @@ struct MixDryRun : virtual Args
  */
 struct MixPrintJSON : virtual Args
 {
-    bool outputPretty = isatty(STDOUT_FILENO);
+    bool outputPretty = isTTY(getStandardOutput());
 
     MixPrintJSON()
     {
@@ -76,7 +77,6 @@ struct MixPrintJSON : virtual Args
      * Print an `nlohmann::json` to stdout
      *
      * - respecting `--pretty` / `--no-pretty`.
-     * - suspending the progress bar
      *
      * This is a template to avoid accidental coercions from `string` to `json` in the caller,
      * to avoid mistakenly passing an already serialized JSON to this function.

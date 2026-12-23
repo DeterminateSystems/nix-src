@@ -29,6 +29,8 @@ cat <<EOF >"$TEST_HOME/flake.nix"
         outputChecks.out = {
           disallowedReferences = [ "out" ];
           disallowedRequisites = [ "out" ];
+          # The environment is larger than this, so building it fails if the checks are kept.
+          maxSize = 1;
         };
       };
     };
@@ -155,7 +157,9 @@ EOF
 )" -ef "$BASH_INTERACTIVE_EXECUTABLE" ]]
 
 # Test whether `nix develop` works with `__structuredAttrs`
-[[ -z "$(nix develop --no-write-lock-file .#hello-structured </dev/null)" ]]
+# Assign first: in `[[ -z "$(...)" ]]` a failing `nix develop` prints nothing and passes.
+output="$(nix develop --no-write-lock-file .#hello-structured </dev/null)"
+[[ -z "$output" ]]
 
 clearStore
 
@@ -189,3 +193,20 @@ sed -i "$TEST_HOME/flake.nix" -e 's/devShells/devShells2/' # remove devShells
 [[ $(nix develop . -L --command sh -c "echo \$x") == "bar" ]]
 sed -i "$TEST_HOME/flake.nix" -e 's/devShell/devShell2/' # remove devShell
 [[ $(nix develop . -L --command sh -c "echo \$x") == "xyzzy" ]]
+
+# Check that legacyPackages is used, but only when specifying an explicit package.
+cat <<EOF >"$TEST_HOME/flake.nix"
+{
+  inputs.nixpkgs.url = "$TEST_HOME/nixpkgs";
+  outputs = {self, nixpkgs}: {
+    legacyPackages.$system.default = (import ./config.nix).mkDerivation {
+      name = "hello";
+      buildCommand = "set -x; mkdir \$out";
+      x = "foo";
+    };
+  };
+}
+EOF
+
+(! nix develop . -L --command sh -c "echo \$x")
+[[ $(nix develop .#default -L --command sh -c "echo \$x") == "foo" ]]

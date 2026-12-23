@@ -12,7 +12,7 @@ MakeError(AttrPathNotFound, Error);
 MakeError(NoPositionInfo, Error);
 
 std::pair<Value *, PosIdx>
-findAlongAttrPath(EvalState & state, const std::string & attrPath, Bindings & autoArgs, Value & vIn);
+findAlongAttrPath(EvalState & state, const std::string & attrPath, const Bindings & autoArgs, Value & vIn);
 
 /**
  * Heuristic to find the filename and lineno or a nix value.
@@ -24,6 +24,8 @@ struct AttrPath : std::vector<Symbol>
     using std::vector<Symbol>::vector;
 
     static AttrPath parse(EvalState & state, std::string_view s);
+
+    static AttrPath fromStrings(EvalState & state, const std::vector<std::string> & attrNames);
 
     std::string to_string(EvalState & state) const;
 
