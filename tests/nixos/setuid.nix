@@ -10,6 +10,14 @@
 let
   pkgs = config.nodes.machine.nixpkgs.pkgs;
 
+  # A prebuilt static 32-bit busybox.
+  # This lets the test make 32-bit syscalls without a build of the i686-linux stdenv.
+  busybox32 = pkgs.fetchurl {
+    url = "https://busybox.net/downloads/binaries/1.35.0-i686-linux-musl/busybox";
+    hash = "sha256-lLCkkjHcWE8W8YKgxp7A63o4eIK3go+Q9tocXirgSGg=";
+    executable = true;
+  };
+
 in
 {
   name = "setuid";
@@ -27,7 +35,7 @@ in
       nix.nixPath = [ "nixpkgs=${lib.cleanSource pkgs.path}" ];
       virtualisation.additionalPaths = [
         pkgs.stdenvNoCC
-        pkgs.pkgsi686Linux.stdenvNoCC
+        busybox32
       ];
     };
 
@@ -76,11 +84,24 @@ in
       machine.succeed("rm /tmp/id")
 
       # The checks should also work on 32-bit binaries.
-      machine.fail(r"""
-      nix-build --no-sandbox -E '(with import <nixpkgs> { system = "i686-linux"; }; runCommand "foo" {} "
+      # First make sure that the 32-bit chmod works at all.
+      machine.succeed(r"""
+      nix-build --no-sandbox -E '(with import <nixpkgs> {}; runCommand "foo" {} "
         mkdir -p $out
         cp ${pkgs.coreutils}/bin/id /tmp/id
-        chmod 2755 /tmp/id
+        ${busybox32} chmod 0666 /tmp/id
+      ")'
+      """.strip())
+
+      machine.succeed('[[ $(stat -c %a /tmp/id) = 666 ]]')
+
+      machine.succeed("rm /tmp/id")
+
+      machine.fail(r"""
+      nix-build --no-sandbox -E '(with import <nixpkgs> {}; runCommand "foo" {} "
+        mkdir -p $out
+        cp ${pkgs.coreutils}/bin/id /tmp/id
+        ${busybox32} chmod 2755 /tmp/id
       ")'
       """.strip())
 
