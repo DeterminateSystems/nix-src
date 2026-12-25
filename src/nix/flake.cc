@@ -954,6 +954,10 @@ struct CmdFlakeShow : FlakeCommand, MixJSON, MixFlakeSchemas
 
         auto inv = flake_schemas::getFlakeInventory(*state, *getEvalStore(), *flake, cache, options);
 
+        /* `--drv-paths` does not wait for each .drv file. Make sure that
+           all of them are in the store before we print their paths. */
+        state->waitForAllPaths();
+
         if (json) {
             auto res = nlohmann::json{{"version", 2}, {"inventory", std::move(inv)}};
             printJSON(res);

@@ -1,8 +1,10 @@
 #include "nix/store/async-path-writer.hh"
 #include "nix/store/globals.hh"
+#include "nix/store/worker-protocol.hh"
 #include "nix/util/archive.hh"
 #include "nix/util/provenance.hh"
 
+#include <atomic>
 #include <thread>
 #include <future>
 
@@ -38,6 +40,18 @@ struct AsyncPathWriterImpl : AsyncPathWriter
     };
 
     Sync<State> state_;
+
+    /* The number of queued items that are not written yet. The wait
+       functions read it without the mutex, because the C API calls
+       `waitForAllPaths()` on each value force. */
+    std::atomic<uint64_t> pending{0};
+
+    /* True while `state_->error` holds an error. */
+    std::atomic<bool> hasError{false};
+
+    /* True after a write failed one time. It does not reset, because a
+       future for a failed path rethrows its error on each `get()`. */
+    std::atomic<bool> anyFailed{false};
 
     std::thread workerThread;
 
@@ -80,6 +94,13 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                     state->written = batchEnd;
                     if (error && !state->error)
                         state->error = error;
+                    /* Set the error flags first, so that a thread that
+                       sees `pending` at zero also sees them. */
+                    if (error) {
+                        hasError.store(true, std::memory_order_release);
+                        anyFailed.store(true, std::memory_order_release);
+                    }
+                    pending.fetch_sub(items.size(), std::memory_order_release);
                 }
                 writtenCV.notify_all();
             }
@@ -136,6 +157,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 .promise = std::move(promise),
             });
         state->queued++;
+        pending.fetch_add(1, std::memory_order_release);
         wakeupCV.notify_all();
 
         return storePath;
@@ -143,6 +165,9 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
     void waitForPath(const StorePath & path) override
     {
+        if (pending.load(std::memory_order_acquire) == 0 && !anyFailed.load(std::memory_order_acquire))
+            return;
+
         auto future = ({
             auto state = state_.lock();
             auto i = state->futures.find(path);
@@ -155,43 +180,23 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
     void waitForAllPaths() override
     {
+        if (pending.load(std::memory_order_acquire) == 0 && !hasError.load(std::memory_order_acquire))
+            return;
+
         /* Wait for the items queued before this call, but not for
            items queued concurrently by other threads, so that we
            can't be starved. */
         auto state(state_.lock());
         auto target = state->queued;
         state.wait(writtenCV, [&] { return state->written >= target; });
-        if (auto error = std::exchange(state->error, nullptr))
+        if (auto error = std::exchange(state->error, nullptr)) {
+            hasError.store(false, std::memory_order_release);
             std::rethrow_exception(error);
+        }
     }
 
     void writePaths(const std::vector<Item> & items)
     {
-// FIXME: addMultipleToStore() shouldn't require a NAR hash.
-#if 0
-        Store::PathsSource sources;
-        RepairFlag repair = NoRepair;
-
-        for (auto & item : items) {
-            ValidPathInfo info{item.storePath, Hash(HashAlgorithm::SHA256)};
-            info.references = item.references;
-            info.ca = ContentAddress {
-                .method = ContentAddressMethod::Raw::Text,
-                .hash = item.hash,
-            };
-            if (item.repair) repair = item.repair;
-            auto source = sinkToSource([&](Sink & sink)
-            {
-                dumpString(item.contents, sink);
-            });
-            sources.push_back({std::move(info), std::move(source)});
-        }
-
-        Activity act(*logger, lvlDebug, actUnknown, fmt("adding %d paths to the store", items.size()));
-
-        store->addMultipleToStore(std::move(sources), act, repair);
-#endif
-
         /* Filter out the paths that the store already has. Add temp
            roots first so that a path found to be valid cannot be
            garbage-collected before we return. */
@@ -223,21 +228,57 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 std::rethrow_exception(ex);
         }
 
+        /* Send the remaining paths in spans that a daemon adds with one
+           call, see `WorkerProto::addMultipleBatchBytes`. Items are in
+           the order they were queued, so references come before the
+           paths that use them. */
+        bool zeroNarHash = store->acceptsZeroNarHash();
+        Store::PathsSource sources;
+        uint64_t sourcesBytes = 0;
+        RepairFlag repair = NoRepair;
+
+        auto flush = [&]() {
+            if (sources.empty())
+                return;
+            Activity act(*logger, lvlDebug, actUnknown, fmt("adding %d paths to the store", sources.size()));
+            store->addMultipleToStore(std::move(sources), act, repair);
+            sources.clear();
+            sourcesBytes = 0;
+            repair = NoRepair;
+        };
+
         for (auto & item : items) {
             if (!item.repair && valid.contains(item.storePath))
                 continue;
-            StringSource source(item.contents);
-            auto storePath = store->addToStoreFromDump(
-                source,
-                item.storePath.name(),
-                FileSerialisationMethod::Flat,
-                ContentAddressMethod::Raw::Text,
-                HashAlgorithm::SHA256,
-                item.references,
-                item.repair,
-                item.provenance);
-            assert(storePath == item.storePath);
+
+            StringSink nar;
+            dumpString(item.contents, nar);
+
+            if (sources.size() >= WorkerProto::addMultipleBatchPaths
+                || sourcesBytes + nar.s.size() > WorkerProto::addMultipleBatchBytes)
+                flush();
+
+            if (item.repair)
+                repair = item.repair;
+
+            /* With a zero NAR hash, the store computes the NAR hash. */
+            ValidPathInfo info{
+                item.storePath,
+                UnkeyedValidPathInfo(
+                    *store, zeroNarHash ? Hash(HashAlgorithm::SHA256) : hashString(HashAlgorithm::SHA256, nar.s))};
+            info.narSize = nar.s.size();
+            info.references = item.references;
+            info.ca = ContentAddress{
+                .method = ContentAddressMethod::Raw::Text,
+                .hash = item.hash,
+            };
+            info.provenance = item.provenance;
+
+            sourcesBytes += nar.s.size();
+            sources.emplace_back(std::move(info), std::make_unique<StringSource>(std::move(nar.s)));
         }
+
+        flush();
     }
 
     void anchor() override;

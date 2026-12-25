@@ -988,7 +988,7 @@ bool AttrCursor::isDerivation()
     return aType && aType->getString() == "derivation";
 }
 
-StorePath AttrCursor::forceDerivation()
+StorePath AttrCursor::forceDerivation(bool wait)
 {
     auto aDrvPath = getAttr(root->state.s.drvPath);
     auto drvPath = root->state.store->parseStorePath(aDrvPath->getString());
@@ -1000,6 +1000,8 @@ StorePath AttrCursor::forceDerivation()
                been garbage-collected. So force it to be regenerated.
                FIXME: we don't need to do this if the output paths are already valid or can be substituted. */
             aDrvPath->forceValue();
+            if (!wait)
+                return drvPath;
             root->state.waitForPath(drvPath);
             if (!root->state.store->isValidPath(drvPath))
                 throw Error(

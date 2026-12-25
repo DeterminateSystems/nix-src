@@ -426,7 +426,7 @@ nlohmann::json getFlakeInventory(
                         drvObj.emplace("name", drv->getAttr(state.s.name)->getString());
 
                     if (options.showDrvPaths) {
-                        auto drvPath = drv->forceDerivation();
+                        auto drvPath = drv->forceDerivation(false);
                         drvObj.emplace("path", state.store->printStorePath(drvPath));
                     }
 
