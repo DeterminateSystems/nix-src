@@ -340,6 +340,8 @@ public:
           users in `build-users-group`.
 
           UIDs are allocated starting at 872415232 (0x34000000) on Linux and 56930 on macOS.
+
+          On Linux, sandboxed builds also get a private range of GIDs. If `build-users-group` is set, builds are also a member of that group, so that they can access files owned by it (e.g. in `extra-sandbox-paths`). Inside the sandbox, this group has GID 65536 and name `build-users`.
         )",
         {},
         true,

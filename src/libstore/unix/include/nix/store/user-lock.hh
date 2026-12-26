@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <sys/types.h>
 
@@ -33,6 +34,18 @@ struct UserLock
     virtual gid_t getGID() = 0;
 
     virtual std::vector<gid_t> getSupplementaryGIDs() = 0;
+
+    /**
+     * If the build has a private GID (i.e. `getGID()` is not the GID
+     * of `build-users-group`), the GID of `build-users-group`. The
+     * sandbox makes the builder a member of this group, so that the
+     * builder can access files owned by it (e.g. in
+     * `extra-sandbox-paths`).
+     */
+    virtual std::optional<gid_t> getBuildUsersGID()
+    {
+        return std::nullopt;
+    }
 };
 
 /**

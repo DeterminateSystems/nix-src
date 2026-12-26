@@ -144,6 +144,7 @@ struct AutoUserLock : UserLock
     uid_t firstUid = 0;
     gid_t firstGid = 0;
     uid_t nrIds = 1;
+    std::optional<gid_t> buildUsersGid;
 
     uid_t getUID() override
     {
@@ -165,6 +166,11 @@ struct AutoUserLock : UserLock
     std::vector<gid_t> getSupplementaryGIDs() override
     {
         return {};
+    }
+
+    std::optional<gid_t> getBuildUsersGID() override
+    {
+        return buildUsersGid;
     }
 
     static std::unique_ptr<UserLock> acquire(
@@ -205,9 +211,32 @@ struct AutoUserLock : UserLock
                 auto lock = std::make_unique<AutoUserLock>();
                 lock->fdUserLock = std::move(fd);
                 lock->firstUid = firstUid;
-                if (useUserNamespace)
+                if (useUserNamespace) {
+                    /* Give the build a private range of GIDs, and
+                       make it a member of the build users group
+                       (if any), so that it can access files owned by
+                       that group (e.g. in `extra-sandbox-paths`). */
                     lock->firstGid = firstUid;
-                else {
+                    if (buildUsersGroup != "") {
+                        if (auto gr = getGroupByName(buildUsersGroup)) {
+                            if (gr->gid == 0)
+                                throw Error(
+                                    "the group '%s' specified in 'build-users-group' has GID 0, which is not allowed",
+                                    buildUsersGroup);
+                            if (gr->gid >= lock->firstGid && gr->gid - lock->firstGid < maxIdsPerBuild)
+                                throw Error(
+                                    "the GID %d of the group '%s' specified in 'build-users-group' clashes with the auto-allocated GIDs",
+                                    gr->gid,
+                                    buildUsersGroup);
+                            lock->buildUsersGid = gr->gid;
+                        } else
+                            debug(
+                                "the group '%s' specified in 'build-users-group' does not exist, not adding it to the sandbox",
+                                buildUsersGroup);
+                    }
+                } else {
+                    /* We have to use a GID that has write access to
+                       the Nix store. */
                     auto gr = getGroupByName(buildUsersGroup);
                     if (!gr)
                         throw Error("the group '%s' specified in 'build-users-group' does not exist", buildUsersGroup);

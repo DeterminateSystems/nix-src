@@ -49,7 +49,7 @@
 
       # Auto-allocated UIDs, sandbox.
       host.succeed("nix build --auto-allocate-uids --sandbox -L --offline --impure --file ${./id-test.nix} --argstr name id-test-3")
-      host.succeed("[[ $(cat ./result) = 'uid=1000(nixbld) gid=100(nixbld) groups=100(nixbld)' ]]")
+      host.succeed("[[ $(cat ./result) = 'uid=1000(nixbld) gid=100(nixbld) groups=100(nixbld),65536(build-users)' ]]")
 
       # Auto-allocated UIDs, no sandbox.
       host.succeed("nix build --auto-allocate-uids --no-sandbox -L --offline --impure --file ${./id-test.nix} --argstr name id-test-4")
@@ -57,10 +57,27 @@
 
       # Auto-allocated UIDs, UID range, sandbox.
       host.succeed("nix build --auto-allocate-uids --sandbox -L --offline --impure --file ${./id-test.nix} --argstr name id-test-5 --arg uidRange true")
-      host.succeed("[[ $(cat ./result) = 'uid=0(root) gid=0(root) groups=0(root)' ]]")
+      host.succeed("[[ $(cat ./result) = 'uid=0(root) gid=0(root) groups=0(root),65536(build-users)' ]]")
 
       # Auto-allocated UIDs, UID range, no sandbox.
       host.fail("nix build --auto-allocate-uids --no-sandbox -L --offline --impure --file ${./id-test.nix} --argstr name id-test-6 --arg uidRange true")
+
+      # Test that files owned by the build users group in
+      # `extra-sandbox-paths` are accessible to the build
+      # (https://github.com/NixOS/nix/issues/9276).
+      host.succeed("echo secret > /run/nixbld-secret && chown root:nixbld /run/nixbld-secret && chmod 0640 /run/nixbld-secret")
+
+      # Existing UIDs.
+      host.succeed("nix build --no-auto-allocate-uids --sandbox --option extra-sandbox-paths /run/nixbld-secret -L --offline --impure --file ${./secret-test.nix} --argstr name secret-test-1 --argstr secret /run/nixbld-secret")
+      host.succeed("[[ $(cat ./result) = $'nixbld\\nsecret' ]]")
+
+      # Auto-allocated UIDs.
+      host.succeed("nix build --auto-allocate-uids --sandbox --option extra-sandbox-paths /run/nixbld-secret -L --offline --impure --file ${./secret-test.nix} --argstr name secret-test-2 --argstr secret /run/nixbld-secret")
+      host.succeed("[[ $(cat ./result) = $'build-users\\nsecret' ]]")
+
+      # Auto-allocated UIDs, UID range.
+      host.succeed("nix build --auto-allocate-uids --sandbox --option extra-sandbox-paths /run/nixbld-secret -L --offline --impure --file ${./secret-test.nix} --argstr name secret-test-3 --argstr secret /run/nixbld-secret --arg uidRange true")
+      host.succeed("[[ $(cat ./result) = $'build-users\\nsecret' ]]")
 
       # Run systemd-nspawn in a Nix build.
       host.succeed("nix build --auto-allocate-uids --sandbox -L --offline --impure --file ${./systemd-nspawn.nix} --argstr nixpkgs ${nixpkgs}")
