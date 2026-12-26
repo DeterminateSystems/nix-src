@@ -28,4 +28,8 @@ The `CPU` column shows the CPU time used, and the `RSS` column shows the residen
 For a build, the memory is taken from the build's cgroup if available (on Linux with cgroups enabled).
 Otherwise it's the sum of the memory of its processes, which overestimates memory usage because memory shared between processes is counted multiple times.
 
+With `--json`, each build also has a `resourceUsage` object with statistics from its cgroup, like the result of `nix build --json`:
+its peak memory usage (`memoryPeak`) and swap usage (`memorySwapPeak`), the bytes it read from and wrote to block devices (`ioReadBytes` and `ioWriteBytes`), and how many of its processes the kernel killed for running out of memory (`oomKilledProcessCount`).
+Statistics that aren't available are left out, so without cgroups the object is empty.
+
 )"

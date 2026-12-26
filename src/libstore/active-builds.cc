@@ -149,6 +149,10 @@ ActiveBuildInfo adl_serializer<ActiveBuildInfo>::from_json(const json & j)
     info.utime = parseDuration(j, "utime");
     info.stime = parseDuration(j, "stime");
     info.rss = parseOptionalUInt64(j, "rss");
+    // Optional because older daemons don't send it.
+    if (j.contains("resourceUsage") && !j.at("resourceUsage").is_null())
+        for (auto & [name, value] : getObject(j.at("resourceUsage")))
+            info.resourceUsage.insert_or_assign(name, getUnsigned(value));
     return info;
 }
 
@@ -159,6 +163,7 @@ void adl_serializer<ActiveBuildInfo>::to_json(json & j, const ActiveBuildInfo & 
     j["utime"] = printDuration(build.utime);
     j["stime"] = printDuration(build.stime);
     j["rss"] = build.rss;
+    j["resourceUsage"] = build.resourceUsage;
 }
 
 } // namespace nlohmann

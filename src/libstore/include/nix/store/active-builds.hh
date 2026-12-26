@@ -5,6 +5,7 @@
 #include "nix/store/path.hh"
 
 #include <chrono>
+#include <map>
 #include <sys/types.h>
 
 namespace nix {
@@ -64,6 +65,10 @@ struct ActiveBuildInfo : ActiveBuild
 
     // Resident memory in bytes for the entire cgroup, if available.
     std::optional<uint64_t> rss;
+
+    // Resource usage of the entire cgroup, keyed by name, like
+    // `BuildResult::resourceUsageByStatisticName`.
+    std::map<std::string, uint64_t> resourceUsage;
 
     std::vector<ProcessInfo> processes;
 };
