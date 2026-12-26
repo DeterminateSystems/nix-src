@@ -54,6 +54,18 @@ static void builtinFetchurl(const BuiltinBuilderContext & ctx)
             }
 #endif
 
+#if NIX_WITH_GCS_AUTH
+            if (request.uri.scheme() == "gs") {
+                /* Use the token resolved by the parent; the ADC chain
+                 * can't work in the sandbox. No token means anonymous
+                 * access (e.g. a public bucket).
+                 */
+                request.bearerTokenProvider = makeFixedBearerTokenProvider(ctx.gcpAccessToken);
+                if (ctx.gcpAccessToken)
+                    debug("[pid=%d] Using pre-resolved GCP access token from parent process", getpid());
+            }
+#endif
+
             auto decompressor = makeDecompressionSink(
                 unpack && hasSuffix(mainUrl, ".xz") ? CompressionAlgo::xz : CompressionAlgo::none, sink);
             fileTransfer->download(std::move(request), *decompressor);

@@ -143,12 +143,19 @@ protected:
 
     void checkEnabled();
 
+    /**
+     * Whether a failed request means that the file is not in the
+     * cache. By default a 403 counts too, since S3 returns 403 for a
+     * missing file in a bucket that the caller cannot list.
+     */
+    virtual bool isMissingFile(const FileTransferError & e) const;
+
     bool fileExists(const std::string & path) override;
 
     void upsertFile(
         const std::string & path, RestartableSource & source, const std::string & mimeType, uint64_t sizeHint) override;
 
-    FileTransferRequest makeRequest(std::string_view path);
+    virtual FileTransferRequest makeRequest(std::string_view path);
 
     /**
      * Uploads data to the binary cache.

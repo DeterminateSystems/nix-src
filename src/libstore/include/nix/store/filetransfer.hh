@@ -248,6 +248,44 @@ enum class PauseTransfer : bool {
     Yes = true,
 };
 
+/**
+ * Supplies OAuth2 bearer tokens, sent as `Authorization: Bearer <token>`.
+ */
+struct BearerTokenProvider
+{
+    virtual ~BearerTokenProvider();
+
+    /**
+     * The current token, or `std::nullopt` to send the request
+     * unauthenticated. May block; FileTransfer calls it on the thread
+     * that enqueues the request.
+     */
+    virtual std::optional<std::string> getToken() = 0;
+
+    /**
+     * Whether a request rejected with a 401 should be retried with a
+     * token from `refreshToken()`.
+     */
+    virtual bool canRefresh() const
+    {
+        return true;
+    }
+
+    /**
+     * A fresh token after a request was rejected with `staleToken`.
+     * Must not block, since FileTransfer calls it on its worker
+     * thread. The future yields `std::nullopt` if no token could be
+     * obtained.
+     */
+    virtual std::shared_future<std::optional<std::string>> refreshToken(const std::string & staleToken) = 0;
+};
+
+/**
+ * A provider that always returns `token` and can't refresh it, e.g. for
+ * a token obtained by another process.
+ */
+ref<BearerTokenProvider> makeFixedBearerTokenProvider(std::optional<std::string> token);
+
 struct FileTransferRequest
 {
     VerbatimURL uri;
@@ -318,6 +356,14 @@ struct FileTransferRequest
     std::optional<std::string> preResolvedAwsSessionToken;
 #endif
 
+    /**
+     * Supplies the `Authorization: Bearer` token. If the server
+     * rejects it with a 401, the request is retried once with a
+     * refreshed token. For `gs://` requests, defaults to the
+     * FileTransfer's Application Default Credentials.
+     */
+    std::shared_ptr<BearerTokenProvider> bearerTokenProvider;
+
     FileTransferRequest(VerbatimURL uri)
         : uri(std::move(uri))
         , parentAct(getCurActivity())
@@ -368,6 +414,7 @@ struct FileTransferRequest
     }
 
     void setupForS3();
+    void setupForGCS();
 
 private:
     friend struct curlFileTransfer;

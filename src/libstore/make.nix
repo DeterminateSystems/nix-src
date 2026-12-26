@@ -55,6 +55,8 @@ nixMake.mkComponent {
       # macOS has <sys/xattr.h>, but not llistxattr.
       NIX_SUPPORT_ACL = onLinux;
       NIX_WITH_AWS_AUTH = nixMake.config.awsAuth;
+      # Meson enables this whenever OpenSSL is found, which it always is.
+      NIX_WITH_GCS_AUTH = 1;
     };
     "store-config-private.hh" = {
       # Hard links to symlinks fail on macOS.
