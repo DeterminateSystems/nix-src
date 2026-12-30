@@ -652,6 +652,12 @@ public:
             throw UsageError("--all cannot be used with package names or regular expressions.");
         }
 
+        /* Packages can have a numeric name, so only treat a number as an index if there is no such package. */
+        for (auto & matcher : _matchers)
+            if (auto m = matcher.dynamic_pointer_cast<NameMatcher>(); m && !manifest.elements.contains(m->name))
+                if (auto n = string2Int<size_t>(m->name))
+                    throw Error("'nix profile' no longer supports indices ('%d')", *n);
+
         if (manifest.elements.empty()) {
             warn("There are no packages in the profile.");
             return {};
@@ -667,10 +673,6 @@ public:
                 }
             }
             if (!foundMatch) {
-                /* Packages can have a numeric name, so only treat a number as an index if there is no such package. */
-                if (auto m = matcher.dynamic_pointer_cast<NameMatcher>())
-                    if (auto n = string2Int<size_t>(m->name))
-                        throw Error("'nix profile' no longer supports indices ('%d')", *n);
                 warn("%s does not match any packages in the profile.", matcher->getTitle());
             }
         }

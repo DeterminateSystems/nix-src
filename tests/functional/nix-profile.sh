@@ -330,3 +330,7 @@ nix profile list | grep 'Name:.*0'
 expectStderr 1 nix profile remove 1 | grepQuiet "no longer supports indices ('1')"
 nix profile upgrade 0
 nix profile remove 0 2>&1 | grep 'removed 1 packages, kept 0 packages'
+
+# Indices are also rejected if the profile is empty.
+expectStderr 1 nix profile remove 0 | grepQuiet "no longer supports indices ('0')"
+expectStderr 1 nix profile upgrade 0 | grepQuiet "no longer supports indices ('0')"
