@@ -16,6 +16,7 @@ static const std::regex lastPathSegmentRegex(".*/(" + pathSegmentPattern + ")");
 static const std::regex secondPathSegmentRegex("(?:" + pathSegmentPattern + ")/(" + pathSegmentPattern + ")(?:/.*)?");
 static const std::regex gitProviderRegex("github|gitlab|sourcehut");
 static const std::regex gitSchemeRegex("git($|\\+.*)");
+static const std::regex httpSchemeRegex("(tarball\\+)?https?");
 
 std::optional<std::string> getNameFromURL(const ParsedURL & url)
 {
@@ -39,6 +40,12 @@ std::optional<std::string> getNameFromURL(const ParsedURL & url)
     /* If this is a github/gitlab/sourcehut flake, use the repo name */
     if (std::regex_match(url.scheme, gitProviderRegex) && std::regex_match(path, match, secondPathSegmentRegex))
         return match.str(1);
+
+    /* If this is a FlakeHub flake (https://flakehub.com/f/<org>/<flake>[/<version>]), use the flake name
+       rather than the version constraint. */
+    if (std::regex_match(url.scheme, httpSchemeRegex) && url.authority && url.authority->host == "flakehub.com"
+        && url.path.size() >= 4 && url.path[1] == "f" && !url.path[3].empty())
+        return url.path[3];
 
     /* If it is a regular git flake, use the directory name */
     if (std::regex_match(url.scheme, gitSchemeRegex) && std::regex_match(path, match, lastPathSegmentRegex))
