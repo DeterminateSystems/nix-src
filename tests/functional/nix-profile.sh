@@ -319,3 +319,14 @@ git -C "$gitFlakeDir" add .
 git -C "$gitFlakeDir" commit -m 'Add flake'
 nix profile add "git+file://$gitFlakeDir"
 nix profile upgrade --all 2>&1 | grepQuietInverse upgrading
+
+# Packages with a numeric name can be upgraded and removed by name, but indices are not supported.
+nix profile remove --all
+numericFlakeDir=$TEST_ROOT/numeric/0
+mkdir -p "$numericFlakeDir"
+cp "$gitFlakeDir"/* "$numericFlakeDir"/
+nix profile add "path:$numericFlakeDir"
+nix profile list | grep 'Name:.*0'
+expectStderr 1 nix profile remove 1 | grepQuiet "no longer supports indices ('1')"
+nix profile upgrade 0
+nix profile remove 0 2>&1 | grep 'removed 1 packages, kept 0 packages'

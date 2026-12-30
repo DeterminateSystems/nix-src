@@ -625,9 +625,7 @@ public:
              .optional = true,
              .handler = {[this](std::vector<std::string> args) {
                  for (auto & arg : args) {
-                     if (auto n = string2Int<size_t>(arg)) {
-                         throw Error("'nix profile' no longer supports indices ('%d')", *n);
-                     } else if (getStore()->isStorePath(arg)) {
+                     if (getStore()->isStorePath(arg)) {
                          _matchers.push_back(make_ref<StorePathMatcher>(getStore()->parseStorePath(arg)));
                      } else {
                          _matchers.push_back(make_ref<NameMatcher>(arg));
@@ -669,6 +667,10 @@ public:
                 }
             }
             if (!foundMatch) {
+                /* Packages can have a numeric name, so only treat a number as an index if there is no such package. */
+                if (auto m = matcher.dynamic_pointer_cast<NameMatcher>())
+                    if (auto n = string2Int<size_t>(m->name))
+                        throw Error("'nix profile' no longer supports indices ('%d')", *n);
                 warn("%s does not match any packages in the profile.", matcher->getTitle());
             }
         }
