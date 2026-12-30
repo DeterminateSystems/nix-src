@@ -73,6 +73,18 @@ TEST(getNameFromURL, getNameFromURL)
             parseURL("http://github.com/NixOS/nix/archive/refs/tags/2.18.1.tar.gz#packages.x86_64-linux.pv")),
         "pv");
 
+    ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/DeterminateSystems/fh")), "fh");
+    ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/DeterminateSystems/fh/0")), "fh");
+    ASSERT_EQ(
+        getNameFromURL(parseURL("https://flakehub.com/f/DeterminateSystems/fh/0.1#packages.x86_64-linux.default")),
+        "fh");
+    ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/DeterminateSystems/fh/*")), "fh");
+    ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/DeterminateSystems/fh/0.1.tar.gz")), "fh");
+    ASSERT_EQ(getNameFromURL(parseURL("tarball+https://flakehub.com/f/DeterminateSystems/fh/0")), "fh");
+    ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/NixOS/nixpkgs/0#packages.x86_64-linux.hello")), "hello");
+    ASSERT_EQ(getNameFromURL(parseURL("https://FlakeHub.com/f/DeterminateSystems/fh/0")), "fh");
+    ASSERT_EQ(getNameFromURL(parseURL("https://example.com/f/DeterminateSystems/fh/0")), "0");
+
     ASSERT_EQ(getNameFromURL(parseURL("file:///home/user/project?ref=fa1e2d23a22")), "project");
     ASSERT_EQ(getNameFromURL(parseURL("file+file:///home/user/project?ref=fa1e2d23a22")), "project");
     ASSERT_EQ(getNameFromURL(parseURL("file+http://not-even-real#packages.x86_64-linux.hello")), "hello");

@@ -625,9 +625,7 @@ public:
              .optional = true,
              .handler = {[this](std::vector<std::string> args) {
                  for (auto & arg : args) {
-                     if (auto n = string2Int<size_t>(arg)) {
-                         throw Error("'nix profile' no longer supports indices ('%d')", *n);
-                     } else if (getStore()->isStorePath(arg)) {
+                     if (getStore()->isStorePath(arg)) {
                          _matchers.push_back(make_ref<StorePathMatcher>(getStore()->parseStorePath(arg)));
                      } else {
                          _matchers.push_back(make_ref<NameMatcher>(arg));
@@ -653,6 +651,12 @@ public:
             && _matchers.size() > 1) {
             throw UsageError("--all cannot be used with package names or regular expressions.");
         }
+
+        /* Packages can have a numeric name, so only treat a number as an index if there is no such package. */
+        for (auto & matcher : _matchers)
+            if (auto m = matcher.dynamic_pointer_cast<NameMatcher>(); m && !manifest.elements.contains(m->name))
+                if (auto n = string2Int<size_t>(m->name))
+                    throw Error("'nix profile' no longer supports indices ('%d')", *n);
 
         if (manifest.elements.empty()) {
             warn("There are no packages in the profile.");
