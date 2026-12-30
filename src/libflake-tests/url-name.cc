@@ -81,6 +81,7 @@ TEST(getNameFromURL, getNameFromURL)
     ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/NixOS/nixpkgs/0.1.tar.gz")), "nixpkgs");
     ASSERT_EQ(getNameFromURL(parseURL("tarball+https://flakehub.com/f/NixOS/nixpkgs/0")), "nixpkgs");
     ASSERT_EQ(getNameFromURL(parseURL("https://flakehub.com/f/NixOS/nixpkgs/0#packages.x86_64-linux.hello")), "hello");
+    ASSERT_EQ(getNameFromURL(parseURL("https://FlakeHub.com/f/NixOS/nixpkgs/0")), "nixpkgs");
     ASSERT_EQ(getNameFromURL(parseURL("https://example.com/f/NixOS/nixpkgs/0")), "0");
 
     ASSERT_EQ(getNameFromURL(parseURL("file:///home/user/project?ref=fa1e2d23a22")), "project");

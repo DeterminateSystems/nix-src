@@ -5,6 +5,7 @@
 #include "nix/flake/url-name.hh"
 #include "nix/util/strings.hh"
 #include "nix/util/url.hh"
+#include "nix/util/util.hh"
 
 namespace nix {
 
@@ -43,7 +44,7 @@ std::optional<std::string> getNameFromURL(const ParsedURL & url)
 
     /* If this is a FlakeHub flake (https://flakehub.com/f/<org>/<flake>[/<version>]), use the flake name
        rather than the version constraint. */
-    if (std::regex_match(url.scheme, httpSchemeRegex) && url.authority && url.authority->host == "flakehub.com"
+    if (std::regex_match(url.scheme, httpSchemeRegex) && url.authority && toLower(url.authority->host) == "flakehub.com"
         && url.path.size() >= 4 && url.path[1] == "f" && !url.path[3].empty())
         return url.path[3];
 
